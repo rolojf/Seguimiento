@@ -1,4 +1,9 @@
-module Env exposing (userOneKeyHash, userTwoKeyHash)
+module Env exposing (apiReadKeyHash, userOneKeyHash, userTwoKeyHash)
+
+
+apiReadKeyHash : String
+apiReadKeyHash =
+    ""
 
 
 userOneKeyHash : String

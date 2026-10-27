@@ -77,6 +77,15 @@ type SaveState
     | Saving
 
 
+
+-- Box pauses visibility without replacing approval, completion or process links.
+
+
+type Location
+    = OnBoard
+    | InBox
+
+
 type alias Ref =
     { id : String, version : Int }
 
@@ -119,6 +128,7 @@ type alias Opportunity =
     , createdAt : String
     , updatedAt : String
     , review : Review
+    , location : Location
     }
 
 
@@ -166,6 +176,7 @@ type alias Pending =
     , updatedAt : String
     , position : Int
     , origin : PendingOrigin
+    , location : Location
     }
 
 
@@ -265,6 +276,11 @@ type Change
     | CompleteProcess Ref
     | PurgeProcess Ref
     | SaveTaskNotes Ref String String
+    | BoxOpportunity Ref
+    | BoxPending Ref
+    | ReactivateOpportunity Ref
+    | ReactivatePending Ref
+    | ReactivateAll Int
 
 
 empty : Board
@@ -285,12 +301,15 @@ emptyArchive =
 
 opportunityActive : Opportunity -> Bool
 opportunityActive item =
-    case item.status of
-        ActiveOpportunity _ ->
-            True
+    item.location
+        == OnBoard
+        && (case item.status of
+                ActiveOpportunity _ ->
+                    True
 
-        _ ->
-            False
+                _ ->
+                    False
+           )
 
 
 opportunityDiscarded : Opportunity -> Bool
@@ -379,9 +398,18 @@ orderedPending owner board =
 completedPending : Owner -> Board -> List Pending
 completedPending owner board =
     Dict.values board.pending
-        |> List.filter (\item -> not item.deleted && pendingIsComplete item.fields.content && item.fields.owner == owner)
+        |> List.filter (\item -> item.location == OnBoard && not item.deleted && pendingIsComplete item.fields.content && item.fields.owner == owner)
         |> List.sortBy (\item -> ( item.updatedAt, item.id ))
         |> List.reverse
+
+
+
+-- Reserve boxed positions in orderedPending; only the visible subset is rendered.
+
+
+visiblePending : Owner -> Board -> List Pending
+visiblePending owner board =
+    orderedPending owner board |> List.filter (\item -> item.location == OnBoard)
 
 
 userName : User -> String

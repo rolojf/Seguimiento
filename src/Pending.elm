@@ -103,6 +103,7 @@ type Msg
     | DiscardEdit
     | RestoreEdit
     | PurgeEdit
+    | SendBox Ref
     | Toggle Ref
     | ReviewClick Ref Float
     | ReviewElapsed ReviewWait
@@ -268,6 +269,8 @@ canReview user reference board =
                 Domain.ref item
                     == reference
                     && not item.deleted
+                    && item.location
+                    == Domain.OnBoard
                     && Domain.pendingReview item.fields.content
                     == NeedsReview user
             )
@@ -351,6 +354,9 @@ updateReady msg board model =
 
         ( PurgeEdit, Editing draft ) ->
             editorAction Discarded PurgePending draft model
+
+        ( SendBox reference, Browsing ) ->
+            ( model, Just (BoxPending reference) )
 
         ( Toggle reference, Browsing ) ->
             ( model, Just (TogglePending reference) )
@@ -793,7 +799,7 @@ view : SaveState -> User -> Board -> Model -> Html Msg
 view state user board model =
     let
         items =
-            Dict.values board.pending
+            Dict.values board.pending |> List.filter (\item -> item.location == Domain.OnBoard)
 
         discarded =
             List.filter .deleted items |> List.sortBy (\item -> ( item.updatedAt, item.id )) |> List.reverse
@@ -908,7 +914,7 @@ groupView : SaveState -> User -> Board -> Model -> Owner -> Html Msg
 groupView state user board model owner =
     let
         items =
-            Domain.orderedPending owner board
+            Domain.visiblePending owner board
 
         ids =
             List.map .id items
@@ -1101,7 +1107,14 @@ itemActions state item =
             reviewButton state (DeleteSeparator (Domain.ref item)) ("Borrar definitivamente " ++ itemLabel item) "✕"
 
         PendingTask _ _ ->
-            editButton state item
+            Html.div [ A.class "flex shrink-0 flex-col items-end gap-1" ]
+                [ editButton state item
+                , if not item.deleted && not (Domain.pendingIsComplete item.fields.content) then
+                    reviewButton state (SendBox (Domain.ref item)) ("Mover a Box: " ++ itemLabel item) "▣"
+
+                  else
+                    Html.text ""
+                ]
 
 
 dragHandle : SaveState -> Int -> List String -> Domain.Pending -> Html Msg

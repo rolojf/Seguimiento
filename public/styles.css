@@ -616,10 +616,6 @@ body {
   left: 0px;
 }
 
-.left-1\/2 {
-  left: 50%;
-}
-
 .left-full {
   left: 100%;
 }
@@ -651,6 +647,11 @@ body {
 .mx-auto {
   margin-left: auto;
   margin-right: auto;
+}
+
+.my-2 {
+  margin-top: 0.5rem;
+  margin-bottom: 0.5rem;
 }
 
 .my-4 {
@@ -747,6 +748,10 @@ body {
   display: grid;
 }
 
+.hidden {
+  display: none;
+}
+
 .h-2 {
   height: 0.5rem;
 }
@@ -769,10 +774,6 @@ body {
 
 .h-\[10px\] {
   height: 10px;
-}
-
-.h-\[440px\] {
-  height: 440px;
 }
 
 .h-full {
@@ -819,25 +820,16 @@ body {
   width: 100%;
 }
 
-.w-max {
-  width: -moz-max-content;
-  width: max-content;
-}
-
 .min-w-0 {
   min-width: 0px;
 }
 
-.min-w-\[600px\] {
-  min-width: 600px;
+.min-w-\[840px\] {
+  min-width: 840px;
 }
 
 .max-w-7xl {
   max-width: 80rem;
-}
-
-.max-w-\[130px\] {
-  max-width: 130px;
 }
 
 .max-w-xl {
@@ -908,6 +900,10 @@ body {
 
 .items-start {
   align-items: flex-start;
+}
+
+.items-end {
+  align-items: flex-end;
 }
 
 .items-center {
@@ -1019,6 +1015,12 @@ body {
   overflow-y: auto;
 }
 
+.truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .whitespace-pre-wrap {
   white-space: pre-wrap;
 }
@@ -1084,19 +1086,9 @@ body {
   border-style: dashed;
 }
 
-.border-amber-700 {
-  --tw-border-opacity: 1;
-  border-color: rgb(180 83 9 / var(--tw-border-opacity, 1));
-}
-
 .border-emerald-300 {
   --tw-border-opacity: 1;
   border-color: rgb(110 231 183 / var(--tw-border-opacity, 1));
-}
-
-.border-emerald-700 {
-  --tw-border-opacity: 1;
-  border-color: rgb(4 120 87 / var(--tw-border-opacity, 1));
 }
 
 .border-gray-300 {
@@ -1181,11 +1173,6 @@ body {
   background-color: rgb(254 243 199 / var(--tw-bg-opacity, 1));
 }
 
-.bg-amber-200 {
-  --tw-bg-opacity: 1;
-  background-color: rgb(253 230 138 / var(--tw-bg-opacity, 1));
-}
-
 .bg-amber-50 {
   --tw-bg-opacity: 1;
   background-color: rgb(255 251 235 / var(--tw-bg-opacity, 1));
@@ -1194,11 +1181,6 @@ body {
 .bg-amber-600 {
   --tw-bg-opacity: 1;
   background-color: rgb(217 119 6 / var(--tw-bg-opacity, 1));
-}
-
-.bg-emerald-200 {
-  --tw-bg-opacity: 1;
-  background-color: rgb(167 243 208 / var(--tw-bg-opacity, 1));
 }
 
 .bg-emerald-50 {
@@ -2062,6 +2044,26 @@ body {
 
 .app-shell [role="tooltip"] .text-slate-200 {
   color: #d6dfed;
+}
+
+/* Urgency is independent of category and adapts to both application palettes. */
+
+.app-shell .map-time {
+  background: var(--positive-soft);
+  color: var(--positive-ink);
+  border-color: var(--positive-ink);
+}
+
+.app-shell .map-near {
+  background: var(--warning-soft);
+  color: var(--warning-ink);
+  border-color: var(--warning-ink);
+}
+
+.app-shell .map-critical {
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+  border-color: var(--danger-ink);
 }
 
 .focus-within\:z-20:focus-within {

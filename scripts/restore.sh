@@ -46,6 +46,8 @@ if [[ -f "$snapshot_path" ]]; then
     backup_state before-restore
 fi
 mv -f -- "$candidate" "$snapshot_path"
+# Model hashes already certify that this snapshot uses the current Box schema.
+: >"$box_schema"
 trap - EXIT
 printf 'Datos restaurados. Iniciando Lamdera y Tailwind…\n'
 

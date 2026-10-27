@@ -1,9 +1,31 @@
-module Access exposing (user, verify)
+module Access exposing (ReadAccess, user, verify, verifyReadKey)
 
 import Crypto.Hash
 import Domain exposing (User(..))
 import Env
 import Types exposing (Session)
+
+
+type ReadAccess
+    = DotReadAccess
+
+
+verifyReadKey : String -> Maybe ReadAccess
+verifyReadKey key =
+    -- An empty configuration denies access without sharing browser credentials.
+    if
+        String.length Env.apiReadKeyHash
+            == 64
+            && String.length key
+            == 43
+            && String.all keyChar key
+            && Crypto.Hash.sha256 key
+            == Env.apiReadKeyHash
+    then
+        Just DotReadAccess
+
+    else
+        Nothing
 
 
 verify : String -> String -> Maybe Session

@@ -5,6 +5,7 @@
   "main": "index.js",
   "scripts": {
     "start": "run-pty % bash scripts/live.sh % tailwindcss -i ./src/styles.css -o ./public/styles.css --watch",
+    "backup": "bash scripts/backup.sh",
     "restore": "bash scripts/restore.sh",
     "build:css": "tailwindcss -i ./src/styles.css -o ./public/styles.css",
     "check": "lamdera check",

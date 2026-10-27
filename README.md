@@ -160,6 +160,18 @@ tres secciones tienen también textos con su propio matiz de color.
 Acadia y SQLite no forman parte del proyecto; la aplicación JavaScript anterior
 se conserva en `../Seguimiento/`.
 
+## API de consulta para agentes LLM
+
+El primer avance de lectura está implementado, **no desplegado ni activado**.
+La credencial independiente identifica a Dot y permite consultar todo el tablero;
+no hay endpoints de escritura. `Env.apiReadKeyHash` está vacío y deniega acceso.
+La [guía de la API](docs/API_LLM.md) detalla POST RPC experimental, filtros,
+paginación, estados, errores y uso seguro de la credencial. La prueba HTTP aislada
+local no verifica producción: el cliente debe validar JSON y su sobre, no solo
+HTTP `200`; `LDEBUG` puede registrar peticiones y solo debe usarse con datos y
+credenciales ficticios. Configurar secretos externos y publicar requieren
+autorización separada del usuario.
+
 ## Arranque local
 
 Requisitos: Linux/WSL con Bash, `flock`, `pgrep`, GNU tar/coreutils, Node.js con npm
@@ -181,8 +193,9 @@ node scripts/setup-access.mjs
 
 El generador guarda las claves de ambos usuarios en `.local/access.txt`, con
 permisos privados y excluido de Git. No las imprime en la consola. Escribe solo
-sus hashes en `src/Env.elm`. En esta copia ya se ejecutó: abre el archivo local
-para copiar cada clave a tu gestor de contraseñas.
+sus hashes en `src/Env.elm`, conservando `apiReadKeyHash` (lo añade vacío si falta
+en un `Env` legado). No genera ni rota la credencial API. En esta copia ya se
+ejecutó: abre el archivo local para copiar cada clave a tu gestor de contraseñas.
 
 Iniciar la aplicación:
 
@@ -192,8 +205,9 @@ npm start
 
 `npm start` (equivalente a `npm run start`) ejecuta Lamdera y Tailwind mediante
 `run-pty`. La aplicación se abre en <http://localhost:8000>. No hay generación
-previa de fuentes. Lamdera se inicia a través de `scripts/live.sh`, que crea el
-respaldo al terminar; ejecutar `lamdera live` directamente omite ese respaldo.
+previa de fuentes. Lamdera se inicia a través de `scripts/live.sh`, sin crear
+respaldos adicionales al arrancar ni al cerrar. Para hacer una copia local
+manualmente, usa `npm run backup` después de detener el servidor.
 
 Con npm 12 se autoriza únicamente el script de instalación revisado de
 `node-pty`. En esta máquina, una instalación limpia puede usar las cabeceras Node
@@ -205,7 +219,10 @@ Para regenerar solo los estilos:
 npm run build:css
 ```
 
-## Respaldos automáticos del desarrollo local
+## Respaldos manuales del desarrollo local
+
+La aplicación de uso real está alojada en Lamdera. Estos comandos solo conservan
+el entorno local de desarrollo: **no descargan ni respaldan los datos de la nube**.
 
 `lamdera live` lee y escribe el estado local en
 `elm-stuff/lamdera/.lamdera-bem-dev`, dentro de la carpeta que contiene `elm.json`.
@@ -222,9 +239,17 @@ Para trabajar y respaldar:
 3. En la terminal de `run-pty`, pulsa **Ctrl+Z** para ver su panel y luego
    **Ctrl+C una vez** para cerrar Lamdera y Tailwind. Si ya estás en el panel,
    basta Ctrl+C.
-4. Espera el mensaje **«Respaldo guardado: …»**. El envoltorio espera a que
-   Lamdera termine antes de copiar el archivo. Si cierras solo el comando de
-   Lamdera, también respalda; Tailwind puede continuar hasta que lo cierres.
+4. Espera a que los comandos terminen y vuelva el prompt. Lamdera guarda su
+   snapshot de trabajo; no se crea ninguna copia en `respaldos/`.
+5. Solo cuando quieras conservar una copia adicional, ejecuta:
+
+   ```sh
+   npm run backup
+   ```
+
+   Espera el mensaje **«Respaldo guardado: …»**. El comando exige que el servidor
+   local esté detenido y que exista un snapshot guardado; no arranca ni detiene
+   Lamdera. También puedes usar `bash scripts/backup.sh`.
 
 Los respaldos se guardan en `respaldos/`, fuera de `elm-stuff` y excluidos de Git.
 Cada carpeta tiene fecha UTC y un identificador:
@@ -248,13 +273,13 @@ dependencias, `.local/` y el CSS generado, que Tailwind reconstruye al arrancar.
 Los respaldos tienen permisos privados porque contienen datos, sesiones y hashes.
 No copies esta carpeta a `public/` ni la publiques en Git.
 
-Si Lamdera no reescribe el snapshot al cerrar, el script avisa y conserva los
-respaldos anteriores. **Un cierre forzado, SIGKILL o un corte de energía puede
-impedir tanto el guardado como el respaldo.** No fuerces el cierre con varios
-Ctrl+C seguidos ni cierres la terminal antes del mensaje de respaldo. Controla
-el cierre mediante `run-pty`, no enviando señales directamente al PID del script
-Bash. Esta protección tampoco recupera cambios que aún no llegaron al servidor
-ni sustituye una copia en otro disco.
+Si Lamdera no reescribe el snapshot al cerrar, el script avisa: un respaldo manual
+solo podrá copiar el archivo anterior, si existe. **Un cierre forzado, SIGKILL o
+un corte de energía puede impedir el guardado de los últimos cambios.** No fuerces
+el cierre con varios Ctrl+C seguidos ni cierres la terminal antes de que terminen
+los comandos. Controla el cierre mediante `run-pty`, no enviando señales directamente
+al PID del script Bash. Esta protección tampoco recupera cambios que aún no llegaron
+al servidor ni sustituye una copia en otro disco.
 
 ### Restaurar y arrancar
 
@@ -289,14 +314,23 @@ La selección se copia a un temporal antes de la rotación, por lo que puede
 restaurarse aunque fuera el respaldo más antiguo. Abre de nuevo
 <http://localhost:8000> después del arranque.
 
-Los scripts comparten un bloqueo para evitar dos arranques o una restauración
-simultánea, y detectan una instancia `lamdera live` ejecutada directamente en este
+Los scripts comparten un bloqueo para impedir arranques, respaldos y restauraciones
+simultáneos, y detectan una instancia `lamdera live` ejecutada directamente en este
 proyecto. Usa siempre estos comandos: una instancia manual no participa en el
 bloqueo. La validación comprueba el archivo y sus huellas; no ejecuta el
-decodificador Elm. Si los archivos del modelo difieren entre arranque y cierre, la
-copia se conserva para recuperación manual y el script no la restaura: el
-backend podría haber seguido funcionando con una compilación anterior. El archivo
-de código refleja los archivos al cerrar, no necesariamente esa compilación.
+decodificador Elm.
+
+Al cerrar, `scripts/live.sh` solo registra una huella privada en
+`.local/snapshot-signature`, no una copia de los datos. Relaciona el snapshot con
+el modelo y la versión del compilador, siempre que estos no hayan cambiado entre
+arranque y cierre. Se invalida al iniciar la siguiente sesión. Al ejecutar
+`npm run backup`, se comprueba que la copia todavía coincide con esa huella.
+Si falta o difiere, el respaldo se conserva **solo para recuperación manual**:
+no se certifican datos antiguos con el código actual. Esto incluye snapshots
+anteriores a este mecanismo o guardados tras un cierre forzado. Los respaldos
+restaurables anteriores siguen admitidos por `npm run restore`.
+El archivo de código refleja los archivos al respaldar, no necesariamente la
+compilación con la que se guardó el snapshot.
 Lamdera puede reiniciar un modelo que no logra decodificar, como muestra su
 [código de recuperación](https://github.com/lamdera/compiler/blob/lamdera-next/extra/LocalDev/runtime-src/Lamdera/Live.elm).
 
@@ -339,8 +373,8 @@ datos que ya habían recibido no se pueden recuperar del navegador.
 
 `lamdera live` ejecuta también el backend en el navegador y dispone de herramientas
 de inspección y depuración de mensajes. Estas claves son para desarrollo local,
-no deben reutilizarse como claves de producción. No se ha desplegado la aplicación.
-Para un despliegue, generar otras claves y configurar `userOneKeyHash` y
+no deben reutilizarse como claves de producción.
+En producción, usar claves propias y configurar `userOneKeyHash` y
 `userTwoKeyHash` como valores secretos de Lamdera; su compilador impide usarlos
 en el frontend. Fuera de localhost el acceso requiere HTTPS.
 
@@ -353,7 +387,7 @@ respaldo compatible. El archivo local disponible es una instantánea del 14 de
 octubre de 2026, no una lectura del sitio actual.
 
 El backend acepta `seguimiento-d1-backup`, versión 1, y
-`seguimiento-lamdera-backup`, versiones 2, 3 y 4, hasta 5 MB. Comprueba todas las tablas
+`seguimiento-lamdera-backup`, versiones 2, 3, 4 y 5, hasta 5 MB. Comprueba todas las tablas
 y filas antes de modificar el estado.
 Solo permite importar sobre un tablero vacío y sin historial previo; no reemplaza
 datos existentes. Se conservan identificadores, versiones, fechas, posiciones,
@@ -362,7 +396,7 @@ Las tablas antiguas `checks` y `process_snapshots` se guardan como archivo hist�
 en el backend, no se convierten en tareas activas duplicadas.
 
 «Descargar respaldo» exporta las cinco tablas, incluido ese archivo histórico,
-en el formato Lamdera versión 4. Este conserva el tipo, posición, aprobación y
+en el formato Lamdera versión 5. Este añade la ubicación de Box y conserva el tipo, posición, aprobación y
 confirmación de cumplimiento de cada pendiente, su vínculo con una actividad,
 el cumplimiento por responsable de cada tarea, las notas y estado de cada proceso,
 el estado y sugerencias de completado del mapa, y el siguiente identificador,
@@ -393,13 +427,15 @@ de tipos, conserva también una exportación JSON desde «Descargar respaldo».
 - `src/Backup.elm`: importación de respaldos D1 v1 y Lamdera v2/v3/v4; exportación v4.
 - `src/Opportunities.elm`, `src/Processes.elm`, `src/Pending.elm`: vistas y
   formularios de cada sección, con Tailwind.
-- `src/Dashboard.elm`: reúne esas tres secciones y sus avisos de guardado.
+- `src/Dashboard.elm`: reúne las secciones y sus avisos de guardado.
+- `src/Box.elm`: vista de espera con contador y reactivación individual o total.
 - `src/Frontend.elm`: acceso, estado de pantalla e importación/descarga de archivos.
 - `src/Types.elm`: modelos y mensajes de Lamdera.
 - `src/Backend.elm`: estado persistente, conexiones y autorización de cada operación.
 - `src/Access.elm`, `src/Env.elm`: validación de claves y sus hashes.
 - `scripts/setup-access.mjs`: generador local de claves con `node:crypto`.
-- `scripts/live.sh`: arranque local y respaldo después de cerrar Lamdera.
+- `scripts/live.sh`: arranque local y registro de compatibilidad al cerrar, sin respaldo.
+- `scripts/backup.sh`: respaldo local manual, con Lamdera detenido.
 - `scripts/restore.sh`: selección, comprobación y restauración antes del arranque.
 - `scripts/persistence.sh`: bloqueo, copia privada y retención de cinco respaldos.
 - `src/styles.css`, `tailwind.config.js`, `public/styles.css`: estilos Tailwind.
@@ -426,20 +462,186 @@ Por indicación del usuario, no se añadieron tests ni se ejecutaron pruebas del
 tablero. La revisión de reglas, autorización y vínculos fue estática; no se probaron
 los flujos nuevos de la interfaz en navegador ni se modificaron datos locales.
 El nuevo `TaskState` y el origen de pendientes cambian el modelo persistido; un
-snapshot local anterior no constituye una migración al nuevo formato. Para datos
-que deban conservarse se requiere exportar JSON con el código anterior e importarlo
-sobre un tablero vacío con el nuevo. En este cambio el usuario indicó que no
-necesita conservar los datos locales anteriores.
+snapshot local anterior no constituye una migración al nuevo formato. Los respaldos
+JSON con procesos de Entregas de 23 actividades tampoco son compatibles con las
+9 actividades actuales: el importador exige los identificadores de la plantilla
+actual. No se convierten automáticamente sus avances.
 
-El remoto `lamdera` está asociado a `seguimiento`. La consulta pública de versión
-indica `v = 0`: todavía no hay un primer despliegue. `lamdera check` compila y
-regenera el snapshot `src/Evergreen/V1/`; no corresponde crear una migración V2.
-Después se detiene al comprobar configuración porque falta autenticación de CLI
-(`lamdera login`). La comprobación completa y el despliegue siguen pendientes.
+El remoto `lamdera` está asociado a `seguimiento`. La consulta pública del
+19 de octubre de 2026 confirmó la versión publicada V1. La migración
+`src/Evergreen/Migrate/V2.elm` prepara el reinicio completo autorizado por el
+usuario: `ModelReset` lleva el backend y el frontend a sus respectivos `init`.
+Al desplegar V2 se vacían el tablero, el historial y las sesiones; será necesario
+iniciar sesión otra vez con las mismas claves configuradas en Lamdera. Los mensajes
+V1 en tránsito se descartan para que no reapliquen operaciones ni datos anteriores.
+Este reinicio corresponde a la transición V1 → V2, no a cada arranque.
+
+`src/Evergreen/V1/` conserva los tipos anteriores y `src/Evergreen/V2/` contiene
+la nueva instantánea generada por Lamdera. Ejecutar `lamdera check` verifica la
+migración sin desplegarla ni borrar datos. No ejecutar `lamdera reset` para esta
+transición: ese comando limpia la persistencia y las cachés locales, no prepara
+la migración de producción.
+
+La comprobación de V2 se ejecutó en una copia temporal: pasaron la compilación de
+la aplicación, la migración Evergreen y la compilación optimizada. Se detuvo en
+la configuración con `No CLI auth, please run lamdera login`. Falta autenticar
+la CLI y repetir `lamdera check` antes del despliegue. No se desplegó V2 ni se
+reiniciaron datos.
 
 Se usó el compilador nativo ya instalado y una caché dentro de
 `node_modules/.cache/elm`, mediante `ELM_HOME`, sin instalar herramientas globales.
 Las futuras migraciones `src/Evergreen/` deben revisarse y conservarse en Git.
+
+## Box y nueva gráfica (V3)
+
+Box es una ubicación independiente del estado del registro. «▣ Mover a Box»
+retira una tarea pendiente, oportunidad o responsabilidad de las vistas activas;
+no la completa ni cambia aprobaciones, sugerencias, responsable o vínculos.
+Box conserva su contador al plegarse. «Reactivar» devuelve un registro y
+«Reactivar todos» devuelve todos mediante una operación con revisión del tablero.
+Las posiciones de pendientes en Box quedan reservadas: el arrastre y el desplazamiento
+numérico ordenan los elementos visibles sin ocupar esos lugares.
+Los separadores no se envían a Box. Los procesos y sus casillas conservan sus reglas;
+un pendiente vinculado en Box sigue impidiendo completar el proceso prematuramente.
+Para editar o completar un registro en Box, primero hay que reactivarlo.
+
+La gráfica coloca facilidad (`x`) en horizontal y el potencial existente (`z`) en
+vertical. La cercanía (`y`) se conserva y controla el color: 1–2 verde (hay tiempo),
+3–4 amarillo (se acerca), 5 rojo (crítico). Cambiar la posición modifica `x`/`z`,
+nunca la cercanía. Las etiquetas tienen tamaño fijo y se separan dentro de cada fila
+de potencial; la altura crece con su cantidad. Los nombres largos se abrevian
+visualmente y se leen completos al seleccionar el detalle, mediante el título o
+con lector de pantalla. El mapa se desplaza horizontalmente en pantallas pequeñas.
+Los colores usan las paletas clara y oscura existentes.
+
+### Actualizar a Box
+
+La consulta del 23 de octubre de 2026 identifica producción como V2.
+`src/Evergreen/Migrate/V3.elm` conserva tablero, archivo histórico, sesiones,
+identificadores, versiones, orden, aprobaciones, revisiones, vínculos y estados de
+procesos; añade `OnBoard` a los registros existentes sin convertir `y` en `z`.
+El frontend pide volver a entrar y descarta mensajes V2 en tránsito: un arrastre
+antiguo significaba cercanía en vertical y no debe reinterpretarse como potencial.
+No se ha desplegado V3. La migración V2 con reinicio pertenece a la versión
+histórica ya publicada; no se utiliza para la transición V2 → V3.
+
+**La migración Evergreen no convierte el snapshot de `lamdera live`.** El primer
+arranque con un snapshot local anterior a Box queda bloqueado por `scripts/live.sh`;
+no se modifica ese archivo. La marca privada `.local/box-schema-v1` solo se crea
+al arrancar sin snapshot anterior, restaurar una copia con los mismos tipos o
+activar una conversión binaria verificada.
+No crear esa marca manualmente para saltarse el bloqueo ni usar `lamdera reset`.
+La conversión local usa `scripts/convert-box.mjs` y el worker privado
+`scripts/SnapshotBox.elm`; no usa el respaldo JSON, que omite ciertos avisos.
+El worker decodifica V2 con los codecs generados por Lamdera, aplica la migración
+V3 y vuelve a decodificar el resultado con los tipos actuales. Compara todos los
+campos anteriores (incluidos revisiones, sesiones, historial, orden, vínculos y
+`x`/`y`/`z`), las representaciones binarias de ida y vuelta y los recuentos.
+Solo admite `OnBoard` como ubicación inicial. Si alguna comparación falla, no
+emite un snapshot convertido. No cambiar la autenticación ni instalar paquetes
+para ejecutar esta herramienta.
+
+Preparación sin reemplazar datos ni arrancar servidores:
+
+```sh
+node scripts/convert-box.mjs
+```
+
+La herramienta muestra una carpeta privada nueva en `.local/box-conversion-*`.
+Contiene `snapshot.original`, `snapshot.converted`, `comparison.json` y el código
+con el que se compiló el conversor. No sobrescribe carpetas existentes. El informe
+incluye IDs y huellas; estos archivos son privados y no deben copiarse a `public/`
+ni incorporarse a Git. Puede indicarse otro archivo con `--snapshot` para trabajar
+exclusivamente sobre una copia. No se tocan los respaldos de `respaldos/`.
+
+Procedimiento de activación **pendiente de autorización**:
+
+1. Revisar `comparison.json` y conservar el código anterior compatible. La copia
+   preparada para esta actualización incluye `code-before-box.tar.gz`; corresponde
+   al código Git anterior a Box, que estaba sin cambios de código al empezar.
+   El cambio previo de README permanece en el repositorio actual.
+2. Cerrar normalmente cualquier instancia del proyecto y sus pestañas antiguas.
+   Si el snapshot cambió desde la preparación, volver a ejecutar la conversión.
+3. Comprobar, sin activar, usando la ruta exacta mostrada por el conversor:
+
+   ```sh
+   node scripts/activate-box.mjs .local/box-conversion-<fecha>
+   ```
+
+4. Solo después de aprobar el reemplazo local:
+
+   ```sh
+   node scripts/activate-box.mjs .local/box-conversion-<fecha> --activate
+   npm start
+   ```
+
+El activador comparte `.local/persistence.lock`, exige que Lamdera esté detenido,
+comprueba el original, el candidato y las huellas de los tipos, y conserva una
+copia adicional del snapshot y del código actual en `.local/box-activation-*`.
+No rota los respaldos anteriores. Reemplaza el snapshot mediante un archivo
+preparado y un renombrado, y crea la marca de compatibilidad. No inicia el servidor.
+Si falta la marca tras una interrupción, el arranque queda bloqueado.
+La comprobación de `lamdera login` es independiente de esta activación local.
+
+Reversión: cerrar normalmente el servidor nuevo y conservar también el snapshot
+con cualquier trabajo posterior. Extraer `code-before-box.tar.gz` en **otra carpeta
+privada**, nunca encima del repositorio actual; allí colocar `snapshot.original`
+en `elm-stuff/lamdera/.lamdera-bem-dev` y reutilizar las dependencias ya instaladas
+mediante un enlace `node_modules` al del proyecto (sin instalar otras). Arrancar
+esa copia con `ELM_HOME` apuntando a la caché existente y `npm start` recupera el
+punto anterior a Box. No mezclar un snapshot V2 con el código V3 ni extraer el
+README antiguo sobre el actual. Una vez cerrado el servidor nuevo y conservado
+su snapshot, la recuperación en otra carpeta se prepara así (sustituir la fecha):
+
+```sh
+proyecto="$PWD"
+copia="$proyecto/.local/box-conversion-<fecha>"
+recuperacion=$(mktemp -d "$proyecto/.local/box-recovery.XXXXXX")
+tar -xzf "$copia/code-before-box.tar.gz" -C "$recuperacion"
+mkdir -p "$recuperacion/elm-stuff/lamdera"
+cp -p "$copia/snapshot.original" "$recuperacion/elm-stuff/lamdera/.lamdera-bem-dev"
+ln -s "$proyecto/node_modules" "$recuperacion/node_modules"
+cd "$recuperacion"
+ELM_HOME="$proyecto/node_modules/.cache/elm" npm start
+```
+
+Estos comandos no reemplazan el código ni los datos de la carpeta original. El trabajo posterior a la activación solo queda
+en la copia nueva que se conservó; revertir no lo convierte de vuelta a V2.
+No arrancar directamente `lamdera live` sobre los datos previos ni usar
+`lamdera reset`.
+
+### Verificación de Box
+
+Se ejecutó `lamdera check` en una copia temporal: pasaron la aplicación,
+la migración V3 y la compilación optimizada. Se detuvo en configuración por
+`No CLI auth, please run lamdera login`; no se desplegó ni se hizo push.
+También pasaron `npm run build:css`, `elm-format`, `bash -n` de los tres scripts
+y `git diff --check`. No se instaló ninguna dependencia ni se añadió una suite
+de tests, de acuerdo con las instrucciones del proyecto.
+
+Se revisaron recorridos en Chromium con credenciales y registros ficticios:
+Box individual y total para pendientes y mapa, exclusión en vistas y filtros,
+retorno conservando aprobación/sugerencia y posiciones reservadas, movimiento
+numérico y arrastre, edición desde Completados y reapertura, aprobación y revisión
+de cumplimiento con espera de tres segundos, y casillas/vínculos de Entregas.
+Box y el proceso persistieron al cerrar y reiniciar esa copia. Se revisaron
+etiquetas coincidentes sin solapamiento, colores claros/oscuros y vista de 390 px
+sin desbordamiento de página (el mapa tiene desplazamiento horizontal).
+Los recorridos de interfaz solo utilizaron datos ficticios. Se completaron además
+el arrastre de etiquetas (cambia facilidad/potencial, conserva cercanía/color),
+la concurrencia entre Rolo y Dot (edición obsoleta rechazada tras enviar a Box),
+un temporizador invalidado por otra edición y otro cancelado que no adelantó una
+revisión nueva. Esa revisión nueva terminó después de su propio plazo de tres
+segundos.
+
+La copia del snapshot local anterior pasó la conversión binaria y la comparación
+íntegra; el original y los respaldos permanecieron intactos. Otro snapshot
+sintético cubrió cinco oportunidades y varios estados de pendientes, procesos,
+revisiones y vínculos para comprobar también campos ausentes en los datos reales.
+La activación y la restitución del snapshot se ensayaron únicamente en un clon
+con datos ficticios, conservando tanto el original como el convertido. El activador
+real solo se ejecutó en modo de comprobación: no se activó el candidato ni se
+arrancó el entorno de uso real. Producción no se modificó.
 
 ## Auditoría de dependencias
 

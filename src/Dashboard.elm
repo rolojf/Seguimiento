@@ -1,5 +1,6 @@
 module Dashboard exposing (Model, Msg, init, isLocal, isModal, isReview, isWaiting, notice, settle, subscriptions, update, view)
 
+import Box
 import Domain exposing (Board, Change, SaveState(..), User)
 import Html exposing (Html)
 import Html.Attributes as A
@@ -13,6 +14,7 @@ type Section
     = MapSection
     | ProcessSection
     | PendingSection
+    | BoxSection
 
 
 type alias Model =
@@ -21,6 +23,7 @@ type alias Model =
     , pending : Pending.Model
     , active : Maybe Section
     , message : Maybe (Result String String)
+    , boxOpen : Bool
     }
 
 
@@ -28,6 +31,7 @@ type Msg
     = OpportunityMsg Opportunities.Msg
     | ProcessMsg Processes.Msg
     | PendingMsg Pending.Msg
+    | BoxMsg Box.Msg
 
 
 init : Model
@@ -37,6 +41,7 @@ init =
     , pending = Pending.init
     , active = Nothing
     , message = Nothing
+    , boxOpen = False
     }
 
 
@@ -84,6 +89,18 @@ subscriptions model =
 update : User -> Msg -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
 update user msg board model =
     case msg of
+        BoxMsg action ->
+            case action of
+                Box.Toggle ->
+                    ( { model | boxOpen = not model.boxOpen }, Cmd.none, Nothing )
+
+                _ ->
+                    let
+                        change =
+                            Box.change action
+                    in
+                    ( markActive BoxSection change model, Cmd.none, change )
+
         OpportunityMsg action ->
             let
                 ( section, cmd, change ) =
@@ -133,6 +150,9 @@ settle result model =
                 Just PendingSection ->
                     { model | pending = Pending.settle result model.pending }
 
+                Just BoxSection ->
+                    model
+
                 Nothing ->
                     model
     in
@@ -164,6 +184,8 @@ view state user board model =
 
             Nothing ->
                 Html.text ""
+        , Html.div [ A.property "inert" (Encode.bool (isModal model)) ]
+            [ Html.map BoxMsg (Box.view model.boxOpen sectionState board) ]
         , Html.div [ A.property "inert" (Encode.bool (isModal model)) ]
             [ Html.map OpportunityMsg (Opportunities.view sectionState user board model.opportunities) ]
         , Html.map ProcessMsg (Processes.view sectionState user board model.processes)

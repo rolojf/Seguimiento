@@ -68,6 +68,45 @@ apply actor now change board =
 changeBoard : User -> String -> Change -> Board -> Result String Board
 changeBoard actor now change board =
     case change of
+        BoxOpportunity reference ->
+            activeOpportunity reference board
+                |> Result.map (\item -> { board | opportunities = Dict.insert item.id (touch now { item | location = InBox }) board.opportunities })
+
+        BoxPending reference ->
+            active reference board.pending
+                |> Result.andThen
+                    (\item ->
+                        if pendingCompletion item.fields.content == Nothing || pendingIsComplete item.fields.content then
+                            Err "Solo se pueden enviar tareas pendientes a Box."
+
+                        else
+                            Ok { board | pending = Dict.insert item.id (touch now { item | location = InBox }) board.pending }
+                                |> Result.map (advancePendingOrder board)
+                    )
+
+        ReactivateOpportunity reference ->
+            current reference board.opportunities
+                |> Result.andThen (reactivateItem now)
+                |> Result.map (\item -> { board | opportunities = Dict.insert item.id item board.opportunities })
+
+        ReactivatePending reference ->
+            current reference board.pending
+                |> Result.andThen (reactivateItem now)
+                |> Result.map (\item -> { board | pending = Dict.insert item.id item board.pending })
+                |> Result.map (advancePendingOrder board)
+
+        ReactivateAll revision ->
+            if revision /= board.revision then
+                Err "El tablero cambió. Revisa Box antes de reactivar todos."
+
+            else
+                Ok
+                    { board
+                        | opportunities = Dict.map (\_ -> reactivateIfBoxed now) board.opportunities
+                        , pending = Dict.map (\_ -> reactivateIfBoxed now) board.pending
+                    }
+                    |> Result.map (advancePendingOrder board)
+
         SaveOpportunity target fields ->
             validateOpportunity fields
                 |> Result.andThen (\_ -> saveOpportunity actor now target fields board)
@@ -81,7 +120,7 @@ changeBoard actor now change board =
                             fields =
                                 item.fields
                         in
-                        { item | fields = { fields | x = placement.x, y = placement.y }, dx = placement.dx, dy = placement.dy }
+                        { item | fields = { fields | x = placement.x, z = placement.y }, dx = placement.dx, dy = placement.dy }
                     )
                     board
 
@@ -101,7 +140,7 @@ changeBoard actor now change board =
             current reference board.opportunities
                 |> Result.andThen
                     (\item ->
-                        if opportunityDiscarded item then
+                        if item.location == OnBoard && opportunityDiscarded item then
                             Ok { board | opportunities = Dict.insert item.id (touch now { item | status = ActiveOpportunity NoCompletionProposal }) board.opportunities }
 
                         else
@@ -305,7 +344,7 @@ saveOpportunity actor now target fields board =
                 (\item ->
                     let
                         offset =
-                            if item.fields.x == fields.x && item.fields.y == fields.y then
+                            if item.fields.x == fields.x && item.fields.z == fields.z then
                                 Offset item.dx item.dy
 
                             else
@@ -324,7 +363,7 @@ saveOpportunity actor now target fields board =
                     nextOffset fields Nothing board
 
                 item =
-                    Opportunity id fields offset.dx offset.dy (ActiveOpportunity NoCompletionProposal) initialVersion now now (NeedsReview (otherUser actor))
+                    Opportunity id fields offset.dx offset.dy (ActiveOpportunity NoCompletionProposal) initialVersion now now (NeedsReview (otherUser actor)) OnBoard
             in
             Ok { board | opportunities = Dict.insert id item board.opportunities, nextId = nextId }
 
@@ -351,7 +390,7 @@ savePending actor now target fields move completionEdit board =
                                                         freshId board
 
                                                     item =
-                                                        Pending id updatedFields False initialVersion now now (List.length (orderedPending updatedFields.owner board)) Standalone
+                                                        Pending id updatedFields False initialVersion now now (List.length (orderedPending updatedFields.owner board)) Standalone OnBoard
 
                                                     saved =
                                                         { board | pending = Dict.insert id item board.pending, nextId = nextId }
@@ -637,7 +676,7 @@ discardPending now reference board =
 
 restorePending : User -> String -> Ref -> Board -> Result String Board
 restorePending actor now reference board =
-    current reference board.pending
+    onBoard reference board.pending
         |> Result.andThen
             (\item ->
                 if item.deleted then
@@ -672,7 +711,7 @@ restorePending actor now reference board =
 
 purgePending : Ref -> Board -> Result String Board
 purgePending reference board =
-    current reference board.pending
+    onBoard reference board.pending
         |> Result.andThen
             (\item ->
                 if item.deleted then
@@ -701,7 +740,7 @@ purgeCompleted owner reference board =
 
 purgeSeparator : Ref -> Board -> Result String Board
 purgeSeparator reference board =
-    current reference board.pending
+    onBoard reference board.pending
         |> Result.andThen
             (\item ->
                 case item.fields.content of
@@ -777,7 +816,7 @@ shiftPending : Pending -> Int -> Board -> Board
 shiftPending item steps board =
     let
         ids =
-            orderedPending item.fields.owner board |> List.map .id
+            visiblePending item.fields.owner board |> List.map .id
 
         position =
             ids |> List.indexedMap Tuple.pair |> List.filter (\( _, id ) -> id == item.id) |> List.head |> Maybe.map Tuple.first
@@ -798,7 +837,50 @@ shiftPending item steps board =
                 board
 
             else
-                setPendingOrder (List.take destination remaining ++ [ item.id ] ++ List.drop destination remaining) board
+                setVisibleOrder item.fields.owner (List.take destination remaining ++ [ item.id ] ++ List.drop destination remaining) board
+
+
+
+-- Replace visible slots only, leaving every boxed record in its reserved slot.
+
+
+setVisibleOrder : Owner -> List String -> Board -> Board
+setVisibleOrder owner visible board =
+    let
+        replace item ( remaining, result ) =
+            if item.location == InBox then
+                ( remaining, item.id :: result )
+
+            else
+                case remaining of
+                    next :: rest ->
+                        ( rest, next :: result )
+
+                    [] ->
+                        ( [], item.id :: result )
+
+        ( _, reversed ) =
+            List.foldl replace ( visible, [] ) (orderedPending owner board)
+    in
+    setPendingOrder (List.reverse reversed) board
+
+
+reactivateItem : String -> { a | location : Location, version : Int, updatedAt : String } -> Result String { a | location : Location, version : Int, updatedAt : String }
+reactivateItem now item =
+    if item.location == InBox then
+        Ok (reactivateIfBoxed now item)
+
+    else
+        Err "El elemento ya no está en Box."
+
+
+reactivateIfBoxed : String -> { a | location : Location, version : Int, updatedAt : String } -> { a | location : Location, version : Int, updatedAt : String }
+reactivateIfBoxed now item =
+    if item.location == InBox then
+        touch now { item | location = OnBoard }
+
+    else
+        item
 
 
 normalizePending : Owner -> Board -> Board
@@ -822,7 +904,7 @@ advancePendingOrder : Board -> Board -> Board
 advancePendingOrder previous updated =
     let
         order board =
-            List.map (\owner -> orderedPending owner board |> List.map .id) [ Rolando, Dot, Others ]
+            List.map (\owner -> orderedPending owner board |> List.map (\item -> ( item.id, item.location ))) [ Rolando, Dot, Others ]
     in
     if order previous == order updated then
         updated
@@ -927,7 +1009,7 @@ nextOffset fields excluding board =
     let
         occupied =
             Dict.values board.opportunities
-                |> List.filter (\item -> opportunityActive item && item.fields.x == fields.x && item.fields.y == fields.y && Just item.id /= excluding)
+                |> List.filter (\item -> opportunityActive item && item.fields.x == fields.x && item.fields.z == fields.z && Just item.id /= excluding)
 
         first =
             Offset (negate cornerOffset) (negate cornerOffset)
@@ -1002,7 +1084,7 @@ purgeOpportunity actor reference board =
         current reference board.opportunities
             |> Result.andThen
                 (\item ->
-                    if opportunityComplete item then
+                    if item.location == OnBoard && opportunityComplete item then
                         -- The retained sequence prevents a deleted identifier from being reused.
                         Ok { board | opportunities = Dict.remove item.id board.opportunities }
 
@@ -1112,7 +1194,7 @@ sendOwnerPending actor now process task owner board =
                     PendingFields (PendingTask title (initialApproval actor owner)) owner
 
                 item =
-                    Pending id fields False initialVersion now now (List.length (orderedPending owner board)) (ProcessTask process.id task.id)
+                    Pending id fields False initialVersion now now (List.length (orderedPending owner board)) (ProcessTask process.id task.id) OnBoard
             in
             { board | pending = Dict.insert id item board.pending, nextId = nextId }
                 |> normalizePending owner
@@ -1444,13 +1526,29 @@ current reference items =
                 Err "El registro cambió en otro dispositivo. Revisa la versión actual antes de aplicar tu cambio."
 
 
-active : Ref -> Dict String { a | id : String, version : Int, deleted : Bool } -> Result String { a | id : String, version : Int, deleted : Bool }
+onBoard : Ref -> Dict String { a | id : String, version : Int, location : Location } -> Result String { a | id : String, version : Int, location : Location }
+onBoard reference items =
+    current reference items
+        |> Result.andThen
+            (\item ->
+                if item.location == OnBoard then
+                    Ok item
+
+                else
+                    Err "Reactiva el registro desde Box antes de modificarlo."
+            )
+
+
+active : Ref -> Dict String { a | id : String, version : Int, deleted : Bool, location : Location } -> Result String { a | id : String, version : Int, deleted : Bool, location : Location }
 active reference items =
     current reference items
         |> Result.andThen
             (\item ->
                 if item.deleted then
                     Err "El registro está eliminado."
+
+                else if item.location == InBox then
+                    Err "Reactiva el registro desde Box antes de modificarlo."
 
                 else
                     Ok item

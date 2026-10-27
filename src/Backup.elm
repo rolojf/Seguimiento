@@ -15,7 +15,7 @@ formatName =
 
 formatVersion : Int
 formatVersion =
-    4
+    5
 
 
 singleOwnerVersion : Int
@@ -57,6 +57,7 @@ type RowFormat
     = LegacyRows
     | CurrentRows
     | MultiOwnerRows
+    | BoxRows
 
 
 decode : String -> Result String ( Board, Archive )
@@ -70,6 +71,9 @@ backupDecoder =
         |> D.andThen
             (\( format, version ) ->
                 if format == formatName && version == formatVersion then
+                    currentBackup BoxRows (rows (pendingDecoder BoxRows pendingContent) |> verified validPendingOrder)
+
+                else if format == formatName && version == 4 then
                     currentBackup MultiOwnerRows (rows (pendingDecoder MultiOwnerRows pendingContent) |> verified validPendingOrder)
 
                 else if format == formatName && version == singleOwnerVersion then
@@ -146,12 +150,63 @@ tablesDecoder rowFormat pendingRows =
             (D.field "process_snapshots" (archiveRows snapshotDecoder))
             |> verified
                 (\( board, _ ) ->
-                    if rowFormat == MultiOwnerRows then
+                    if hasLinks rowFormat then
                         validateLinks board
 
                     else
                         Ok ()
                 )
+        )
+
+
+hasLinks : RowFormat -> Bool
+hasLinks format =
+    format == MultiOwnerRows || format == BoxRows
+
+
+locationFields : RowFormat -> List String
+locationFields format =
+    if format == BoxRows then
+        [ "location" ]
+
+    else
+        []
+
+
+withLocation : RowFormat -> Decoder { a | location : Location } -> Decoder { a | location : Location }
+withLocation format decoder =
+    if format == BoxRows then
+        D.map2 (\item location -> { item | location = location }) decoder (D.field "location" locationDecoder)
+
+    else
+        decoder
+
+
+locationDecoder : Decoder Location
+locationDecoder =
+    D.string
+        |> D.andThen
+            (\value ->
+                case value of
+                    "board" ->
+                        D.succeed OnBoard
+
+                    "box" ->
+                        D.succeed InBox
+
+                    _ ->
+                        D.fail "La ubicación debe ser board o box."
+            )
+
+
+encodeLocation : Location -> E.Value
+encodeLocation location =
+    E.string
+        (if location == InBox then
+            "box"
+
+         else
+            "board"
         )
 
 
@@ -168,10 +223,10 @@ opportunityDecoder format =
     in
     strict
         [ "id", "title", "category", "kind", "x", "y", "z", "dx", "dy", "notes", "source", "proposed", "version", "deleted", "created_at", "updated_at" ]
-        extra
+        (extra ++ locationFields format)
         (D.map8
             (\id fields dx dy status version createdAt updatedAt ->
-                Opportunity id fields dx dy status version createdAt updatedAt Reviewed
+                Opportunity id fields dx dy status version createdAt updatedAt Reviewed OnBoard
             )
             (D.field "id" identifier)
             opportunityFields
@@ -181,6 +236,7 @@ opportunityDecoder format =
             (D.field "version" positiveInt)
             (D.field "created_at" timestampDecoder)
             (D.field "updated_at" timestampDecoder)
+            |> withLocation format
         )
 
 
@@ -271,7 +327,7 @@ legacyPending =
         []
         (D.map6
             (\id fields deleted version createdAt updatedAt ->
-                Pending id fields deleted version createdAt updatedAt 0 Standalone
+                Pending id fields deleted version createdAt updatedAt 0 Standalone OnBoard
             )
             (D.field "id" identifier)
             (D.map3 (\title owner status -> PendingFields (PendingTask title status) owner)
@@ -291,15 +347,15 @@ pendingDecoder : RowFormat -> Decoder PendingContent -> Decoder Pending
 pendingDecoder format contentDecoder =
     strict
         ([ "id", "content", "owner", "position", "version", "deleted", "created_at", "updated_at" ]
-            ++ (if format == MultiOwnerRows then
+            ++ (if hasLinks format then
                     [ "origin" ]
 
                 else
                     []
                )
         )
-        []
-        (D.map8 Pending
+        (locationFields format)
+        (D.map8 (\id fields deleted version createdAt updatedAt position origin -> Pending id fields deleted version createdAt updatedAt position origin OnBoard)
             (D.field "id" identifier)
             (D.map2 PendingFields
                 (D.field "content" contentDecoder)
@@ -311,12 +367,13 @@ pendingDecoder format contentDecoder =
             (D.field "created_at" timestampDecoder)
             (D.field "updated_at" timestampDecoder)
             (D.field "position" nonnegativeInt)
-            (if format == MultiOwnerRows then
+            (if hasLinks format then
                 D.field "origin" originDecoder
 
              else
                 D.succeed Standalone
             )
+            |> withLocation format
         )
 
 
@@ -524,6 +581,9 @@ processDecoder format =
                     -- Earlier version 3 exports did not include a process status.
                     ( [ "status" ], optional "status" processStatus |> D.map (Maybe.withDefault ActiveProcess) )
 
+                BoxRows ->
+                    ( [ "status" ], D.field "status" processStatus )
+
                 MultiOwnerRows ->
                     ( [ "status" ], D.field "status" processStatus )
     in
@@ -610,7 +670,7 @@ statesDecoder format kind =
 
 taskDecoder : RowFormat -> Task -> Decoder TaskState
 taskDecoder format task =
-    if format == MultiOwnerRows then
+    if hasLinks format then
         strict [ "applicability", "completions", "notes" ]
             [ "evidence" ]
             (D.map4
@@ -1297,6 +1357,7 @@ encodeOpportunity item =
                     "responsibility"
                 )
            )
+         , ( "location", encodeLocation item.location )
          , ( "x", E.int (rating item.fields.x) )
          , ( "y", E.int (rating item.fields.y) )
          , ( "z", E.int (rating item.fields.z) )
@@ -1330,6 +1391,7 @@ encodePending : Pending -> E.Value
 encodePending item =
     E.object
         ([ ( "id", E.string item.id )
+         , ( "location", encodeLocation item.location )
          , ( "content", encodePendingContent item.fields.content )
          , ( "owner", E.string (ownerLabel item.fields.owner) )
          , ( "origin", encodeOrigin item.origin )

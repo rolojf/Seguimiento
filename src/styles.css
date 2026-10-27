@@ -386,3 +386,22 @@
 .app-shell [role="tooltip"] .text-slate-200 {
   color: #d6dfed;
 }
+
+/* Urgency is independent of category and adapts to both application palettes. */
+.app-shell .map-time {
+  background: var(--positive-soft);
+  color: var(--positive-ink);
+  border-color: var(--positive-ink);
+}
+
+.app-shell .map-near {
+  background: var(--warning-soft);
+  color: var(--warning-ink);
+  border-color: var(--warning-ink);
+}
+
+.app-shell .map-critical {
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+  border-color: var(--danger-ink);
+}

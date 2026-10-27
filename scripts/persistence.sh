@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared by live.sh and restore.sh; snapshots never belong in Git or public/.
+# Shared by local start, backup and restore; snapshots never belong in Git or public/.
 
 set -euo pipefail
 umask 077
@@ -8,6 +8,8 @@ project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 backup_dir="$project_dir/respaldos"
 snapshot_path="$project_dir/elm-stuff/lamdera/.lamdera-bem-dev"
 backup_limit=5
+box_schema="$project_dir/.local/box-schema-v1"
+snapshot_stamp="$project_dir/.local/snapshot-signature"
 export LC_ALL=C
 
 fail() {
@@ -22,7 +24,7 @@ done
 lock_project() {
     mkdir -p -- "$project_dir/.local"
     exec 9>"$project_dir/.local/persistence.lock"
-    flock -n 9 || fail 'Hay otro arranque o restauración en curso. Detén Lamdera primero.'
+    flock -n 9 || fail 'Hay otro arranque, respaldo o restauración en curso. Detén Lamdera primero.'
 }
 
 require_stopped() {
@@ -44,6 +46,11 @@ compiler_version() {
 model_files() {
     # These files define BackendModel and all of its project-owned field types.
     (cd -- "$project_dir" && sha256sum -- elm.json src/Types.elm src/Domain.elm)
+}
+
+snapshot_signature() {
+    # Bind the saved bytes to their model and compiler, even if backup happens later.
+    { sha256sum <"$1"; printf '%s\n' "$2" "$3"; } | sha256sum
 }
 
 valid_snapshot() {
@@ -81,7 +88,7 @@ backup_state() (
     trap '[[ -z "$staging" ]] || rm -rf -- "$staging"' EXIT
 
     cp -- "$snapshot_path" "$staging/.lamdera-bem-dev"
-    if [[ "$reason" == shutdown ]]; then
+    if [[ "$reason" != before-restore ]]; then
         valid_snapshot "$staging/.lamdera-bem-dev" || fail 'El archivo no tiene el formato esperado de un snapshot Lamdera. Se conservan los respaldos anteriores.'
     fi
 
@@ -95,9 +102,11 @@ backup_state() (
     if [[ "$reason" == before-restore ]]; then
         # The existing file may predate this code; preserve it without certifying it.
         printf 'manual\n' >"$staging/restauracion.txt"
-    elif [[ "${session_model:-}" != "$(cat -- "$staging/modelo.sha256")" ]]; then
+    elif [[ ! -s "$snapshot_stamp" ]] || ! cmp -s "$snapshot_stamp" <(
+        snapshot_signature "$staging/.lamdera-bem-dev" "$(cat -- "$staging/modelo.sha256")" "$(cat -- "$staging/lamdera-version.txt")"
+    ); then
         printf 'manual\n' >"$staging/restauracion.txt"
-        printf 'Aviso: los archivos del modelo difieren entre arranque y cierre; esta copia exige recuperación manual.\n' >&2
+        printf 'Aviso: falta una firma de cierre compatible con el snapshot, modelo y compilador actuales; esta copia exige recuperación manual.\n' >&2
     else
         printf 'automatic\n' >"$staging/restauracion.txt"
     fi

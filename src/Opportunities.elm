@@ -54,6 +54,7 @@ type Intent
     | RestoreItem String
     | CompleteItem String
     | PurgeItem String
+    | BoxItem String
     | ChangeItem
 
 
@@ -123,6 +124,7 @@ type Msg
     | Save
     | Validate Ref
     | Confirm Ref
+    | SendBox Ref
     | Discard Ref
     | Restore Ref
     | Suggest Ref CompletionProposal
@@ -298,6 +300,9 @@ updateReady msg board model =
         Confirm ref ->
             submit ChangeItem (ConfirmOpportunity ref) model
 
+        SendBox ref ->
+            submit (BoxItem ref.id) (BoxOpportunity ref) model
+
         Discard ref ->
             submit (DeleteItem ref.id) (RemoveOpportunity ref) model
 
@@ -440,6 +445,9 @@ settle result model =
                         PurgeItem _ ->
                             { ready | panel = Closed, undo = Nothing }
 
+                        BoxItem _ ->
+                            { ready | panel = Closed, undo = Nothing }
+
                         ChangeItem ->
                             ready
 
@@ -528,7 +536,7 @@ setRating axis rating fields =
 
 placement : Opportunity -> Placement
 placement item =
-    { x = item.fields.x, y = item.fields.y, dx = item.dx, dy = item.dy }
+    { x = item.fields.x, y = item.fields.z, dx = item.dx, dy = item.dy }
 
 
 startDrag : String -> Int -> Point -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
@@ -704,6 +712,7 @@ view saveState user board model =
 
         items =
             Dict.values board.opportunities
+                |> List.filter (\item -> item.location == Domain.OnBoard)
                 |> List.filter
                     (case model.status of
                         ActiveOnly ->
@@ -738,7 +747,7 @@ view saveState user board model =
                     [ Html.text
                         (case model.status of
                             ActiveOnly ->
-                                "Más fácil y más directa, hacia arriba a la derecha."
+                                "Más fácil y con mayor potencial, hacia arriba a la derecha."
 
                             CompletedOnly ->
                                 "Elementos completados, del más reciente al más antiguo."
@@ -769,7 +778,7 @@ view saveState user board model =
                 (String.fromInt (List.length visible)
                     ++ (case model.status of
                             ActiveOnly ->
-                                " elementos · Verde: Ventex · Ámbar: Contratista · R: responsabilidad · Borde punteado: por validar"
+                                " elementos · Cercanía: verde 1–2 (hay tiempo), amarillo 3–4 (se acerca), rojo 5 (crítico) · Borde punteado: por validar"
 
                             CompletedOnly ->
                                 " elementos completados"
@@ -881,16 +890,17 @@ viewDiscarded state items =
 viewMap : SaveState -> User -> List Opportunity -> Model -> Html Msg
 viewMap state user items model =
     Html.div [ Attr.class "min-w-0" ]
-        [ Html.p [ Attr.class "mb-2 text-sm text-stone-600" ] [ Html.text "Beneficio cercano ↑ · 5: directa / corto plazo" ]
+        [ Html.p [ Attr.class "mb-2 text-sm text-stone-600" ] [ Html.text "Beneficio potencial ↑ · 5: mayor potencial" ]
         , Html.div [ Attr.class "overflow-x-auto pb-4" ]
-            [ Html.div [ Attr.class "grid min-w-[600px] grid-cols-[1.5rem_minmax(0,1fr)]" ]
-                [ Html.div [ Attr.class "grid h-[440px] grid-rows-5 items-center text-sm text-stone-500" ]
+            [ Html.div [ Attr.class "grid min-w-[840px] grid-cols-[1.5rem_minmax(0,1fr)]" ]
+                [ Html.div [ Attr.class "grid grid-rows-5 items-center text-sm text-stone-500", Attr.style "height" (mapHeight items) ]
                     (List.map (\number -> Html.span [] [ Html.text (String.fromInt number) ]) [ 5, 4, 3, 2, 1 ])
                 , Html.div
                     ([ Attr.id plotId
-                     , Attr.class "relative h-[440px] rounded-lg bg-stone-50"
+                     , Attr.class "relative rounded-lg bg-stone-50"
+                     , Attr.style "height" (mapHeight items)
                      , Attr.attribute "role" "group"
-                     , Attr.attribute "aria-label" "Mapa. Facilidad horizontal del 1 al 5; beneficio cercano vertical del 1 al 5."
+                     , Attr.attribute "aria-label" "Mapa. Facilidad horizontal del 1 al 5; potencial vertical del 1 al 5."
                      ]
                         ++ mapEvents state
                     )
@@ -914,7 +924,7 @@ viewMap state user items model =
                                 [ Html.p [ Attr.class "pointer-events-none absolute inset-x-6 top-44 text-center text-base text-stone-500" ] [ Html.text "No hay elementos en este filtro. Añade uno o cambia los filtros." ] ]
 
                             else
-                                List.map (viewBubble state user model) items
+                                List.map (viewLabel state user items model) items
                            )
                     )
                 , Html.div [] []
@@ -928,12 +938,46 @@ viewMap state user items model =
             , Html.span [] [ Html.text "5: fácil / simple" ]
             ]
         , Html.p [ Attr.id "opportunity-map-help", Attr.class "mt-4 border-t border-stone-100 pt-3 text-sm leading-relaxed text-stone-500" ]
-            [ Html.text "Tamaño = potencial de comisión. Arrastra dentro del mapa para cambiar facilidad y cercanía; salir del mapa cancela. Flechas: una celda. Mayús + flechas: ajuste fino. Cambia el potencial en Editar." ]
+            [ Html.text "Posición = facilidad y potencial; color = cercanía. Las etiquetas se separan dentro de cada fila sin cambiar calificaciones. Arrastra para cambiar facilidad y potencial; salir cancela. Flechas: una celda. Mayús + flechas: ajuste fino. Cambia la cercanía en Editar. En pantallas pequeñas, desplaza el mapa horizontalmente." ]
         ]
 
 
-viewBubble : SaveState -> User -> Model -> Opportunity -> Html Msg
-viewBubble state user model item =
+
+-- One lane per label in a potential row prevents overlaps, even at identical scores.
+
+
+rowSize : List Opportunity -> Float
+rowSize items =
+    List.range 1 5
+        |> List.map (\level -> List.filter (\item -> Domain.rating item.fields.z == level) items |> List.length)
+        |> List.maximum
+        |> Maybe.withDefault 0
+        |> (\count -> max 96 (toFloat count * 48 + 24))
+
+
+mapHeight : List Opportunity -> String
+mapHeight items =
+    String.fromFloat (rowSize items * 5) ++ "px"
+
+
+labelTop : List Opportunity -> Opportunity -> Placement -> Float
+labelTop items item point =
+    let
+        peers =
+            List.filter (\other -> other.fields.z == item.fields.z) items
+                |> List.sortBy (\other -> ( other.dy, Domain.rating other.fields.x, other.id ))
+
+        index =
+            peers |> List.indexedMap Tuple.pair |> List.filter (\( _, other ) -> other.id == item.id) |> List.head |> Maybe.map Tuple.first |> Maybe.withDefault 0
+
+        lane =
+            (toFloat index + 0.5) / toFloat (max 1 (List.length peers))
+    in
+    (5 - toFloat (Domain.rating point.y) + lane + point.dy * 12 / rowSize items) * 20
+
+
+viewLabel : SaveState -> User -> List Opportunity -> Model -> Opportunity -> Html Msg
+viewLabel state user items model item =
     let
         point =
             case model.drag of
@@ -947,19 +991,18 @@ viewBubble state user model item =
                 _ ->
                     placement item
 
-        size =
-            String.fromInt (24 + Domain.rating item.fields.z * 6) ++ "px"
-
         description =
             item.fields.title ++ ". " ++ Domain.kindLabel item.fields.kind ++ ". " ++ Domain.categoryLabel item.fields.category ++ ". Facilidad " ++ String.fromInt (Domain.rating item.fields.x) ++ ", cercanía " ++ String.fromInt (Domain.rating item.fields.y) ++ ", potencial " ++ String.fromInt (Domain.rating item.fields.z) ++ " de 5."
 
         color =
-            case item.fields.category of
-                Ventex ->
-                    "border-emerald-700 bg-emerald-200 text-emerald-900"
+            if Domain.rating item.fields.y == 5 then
+                "map-critical"
 
-                Contractor ->
-                    "border-amber-700 bg-amber-200 text-amber-900"
+            else if Domain.rating item.fields.y >= 3 then
+                "map-near"
+
+            else
+                "map-time"
 
         selected =
             case model.panel of
@@ -977,16 +1020,16 @@ viewBubble state user model item =
     in
     Html.div
         [ Attr.class "absolute z-10 -translate-x-1/2 -translate-y-1/2 hover:z-20 focus-within:z-20"
-        , Attr.style "left" (percent ((toFloat (Domain.rating point.x) - 0.5 + point.dx) * 20))
-        , Attr.style "top" (percent ((5.5 - toFloat (Domain.rating point.y) + point.dy) * 20))
-        , Attr.style "width" size
-        , Attr.style "height" size
+        , Attr.style "left" ("clamp(110px, " ++ percent ((toFloat (Domain.rating point.x) - 0.5 + point.dx) * 20) ++ ", calc(100% - 134px))")
+        , Attr.style "top" (percent (labelTop items item point))
+        , Attr.style "width" "200px"
+        , Attr.style "height" "32px"
         ]
         [ Html.button
             ([ Attr.type_ "button"
              , Attr.disabled (state == Saving)
              , Attr.class
-                ("relative h-full w-full cursor-grab rounded-full border-2 text-sm focus:outline-none focus:ring-4 focus:ring-emerald-200 disabled:cursor-wait "
+                ("relative h-full w-full cursor-grab rounded-md border-2 px-2 text-sm focus:outline-none focus:ring-4 focus:ring-emerald-200 disabled:cursor-wait "
                     ++ color
                     ++ (if selected then
                             " ring-2 ring-stone-800 ring-offset-2"
@@ -1039,15 +1082,7 @@ viewBubble state user model item =
                         []
                    )
             )
-            [ Html.text
-                (if item.fields.kind == Responsibility then
-                    "R"
-
-                 else
-                    ""
-                )
-            , Html.span [ Attr.class "pointer-events-none absolute left-1/2 top-full mt-1 w-max max-w-[130px] -translate-x-1/2 rounded bg-white/90 px-1 text-center text-sm leading-tight" ]
-                [ Html.text (item.fields.title |> String.words |> List.take 2 |> String.join " ") ]
+            [ Html.span [ Attr.class "block truncate" ] [ Html.text item.fields.title ]
             , Html.span [ Attr.class "pointer-events-none absolute -right-1 -top-1" ]
                 [ reviewBadge user item.review ]
             ]
@@ -1313,7 +1348,10 @@ viewDetail state user board id =
 
 detailActions : SaveState -> User -> Opportunity -> Html Msg
 detailActions state user item =
-    if Domain.opportunityComplete item then
+    if item.location == Domain.InBox then
+        Html.p [ Attr.class "text-base text-stone-600" ] [ Html.text "En Box. Reactiva el elemento desde Box para continuar." ]
+
+    else if Domain.opportunityComplete item then
         Html.div [ Attr.class "space-y-3" ]
             [ Html.p [ Attr.class "font-medium text-emerald-700" ] [ Html.text "Completado" ]
             , if user == UserOne then
@@ -1333,6 +1371,7 @@ detailActions state user item =
         Html.div [ Attr.class "space-y-4" ]
             [ viewReview state user item
             , button state (Edit item.id) "Editar calificaciones y datos" (primary ++ " w-full")
+            , button state (SendBox (Domain.ref item)) "▣ Mover a Box" secondary
             , if Domain.completionSuggested item then
                 Html.p [ Attr.class "text-base font-medium text-emerald-700" ] [ Html.text "Dot sugiere completar este elemento." ]
 
