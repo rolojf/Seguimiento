@@ -1,5 +1,6 @@
 module Types exposing (ActiveSession, BackendModel, BackendMsg(..), FrontendModel, FrontendMsg(..), LoginForm, LoginState(..), PrivateData, Session, Theme(..), ToBackend(..), ToFrontend(..), Work(..))
 
+import BoardApi
 import Browser exposing (UrlRequest)
 import Browser.Navigation exposing (Key)
 import Dashboard
@@ -104,6 +105,7 @@ type BackendMsg
     = OnConnect SessionId ClientId
     | OnDisconnect SessionId ClientId
     | ApplyChange SessionId ClientId Session Int Domain.Change Time.Posix
+    | ApplyApiWrite String BoardApi.WriteRequest Time.Posix
     | ApplyImport SessionId ClientId Session Int String
     | PrepareExport SessionId ClientId Session Int Time.Posix
 

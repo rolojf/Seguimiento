@@ -2,6 +2,7 @@ module Backend exposing (app)
 
 import Access
 import Backup
+import BoardApi
 import BoardStore
 import Dict
 import Domain exposing (User)
@@ -49,6 +50,22 @@ update msg model =
 
             else
                 denied cid model
+
+        ApplyApiWrite hash request now ->
+            if Access.writeCurrent hash then
+                case BoardApi.applyWrite (BoardStore.timestamp now) request model.board of
+                    Ok board ->
+                        let
+                            updated =
+                                { model | board = board }
+                        in
+                        ( updated, sendPrivate (BoardChanged board) updated )
+
+                    Err _ ->
+                        ( model, Cmd.none )
+
+            else
+                ( model, Cmd.none )
 
         ApplyImport sid cid session request source ->
             if not (sameSession sid session model) then

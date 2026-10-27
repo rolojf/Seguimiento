@@ -1,5 +1,6 @@
-module BoardApi exposing (Endpoint(..), Query, QueryError(..), decode, run)
+module BoardApi exposing (Endpoint(..), Query, QueryError(..), WriteEndpoint(..), WriteError(..), WriteRequest, applyWrite, checkWrite, decode, decodeWrite, receivedWrite, run)
 
+import BoardStore
 import Dict
 import Domain
 import Json.Decode as Decode
@@ -60,6 +61,34 @@ type OpportunityView
 type QueryError
     = InvalidQuery String
     | StalePage { expected : Int, actual : Int }
+
+
+type WriteEndpoint
+    = NewPendingEndpoint
+    | DonePendingEndpoint
+    | NewProcessEndpoint
+    | NewOpportunityEndpoint
+    | SuggestDoneEndpoint
+
+
+type WriteRequest
+    = WriteRequest Int WriteOperation
+
+
+type WriteOperation
+    = NewPending Domain.PendingFields
+    | DonePending Domain.Ref
+    | NewProcess Domain.ProcessFields
+    | NewOpportunity Domain.OpportunityFields
+    | SuggestDone Domain.Ref
+
+
+type WriteError
+    = InvalidWrite
+    | StaleBoard { expected : Int, actual : Int }
+    | StaleRecord
+    | MissingRecord
+    | RejectedWrite String
 
 
 type PageSize
@@ -356,6 +385,231 @@ choice opciones =
                     |> Maybe.map (Tuple.second >> Decode.succeed)
                     |> Maybe.withDefault (Decode.fail "Valor no admitido.")
             )
+
+
+decodeWrite : WriteEndpoint -> Encode.Value -> Result WriteError WriteRequest
+decodeWrite endpoint value =
+    let
+        ( campos, decoder ) =
+            case endpoint of
+                NewPendingEndpoint ->
+                    ( [ "titulo", "responsable" ], Decode.map NewPending pendingFieldsDecoder )
+
+                DonePendingEndpoint ->
+                    ( [ "id", "version" ], Decode.map DonePending referenceDecoder )
+
+                NewProcessEndpoint ->
+                    ( [ "cliente", "tipo", "fechaInicio", "contexto" ], Decode.map NewProcess processFieldsDecoder )
+
+                NewOpportunityEndpoint ->
+                    ( [ "titulo", "categoria", "tipo", "facilidad", "cercania", "potencial", "notas", "fuente", "propuesta" ]
+                    , Decode.map NewOpportunity opportunityInput
+                    )
+
+                SuggestDoneEndpoint ->
+                    ( [ "id", "version" ], Decode.map SuggestDone referenceDecoder )
+    in
+    Decode.decodeValue
+        (strictObject ("revisionEsperada" :: campos)
+            (Decode.map2 WriteRequest
+                (Decode.field "revisionEsperada" (boundedInt 0))
+                decoder
+            )
+        )
+        value
+        |> Result.mapError (\_ -> InvalidWrite)
+
+
+pendingFieldsDecoder : Decode.Decoder Domain.PendingFields
+pendingFieldsDecoder =
+    Decode.map2
+        (\titulo responsable ->
+            { content = Domain.PendingTask titulo Domain.Approved, owner = responsable }
+        )
+        (Decode.field "titulo" Decode.string)
+        (Decode.field "responsable"
+            (choice
+                [ ( "rolo", Domain.Rolando )
+                , ( "dot", Domain.Dot )
+                , ( "otros", Domain.Others )
+                ]
+            )
+        )
+
+
+processFieldsDecoder : Decode.Decoder Domain.ProcessFields
+processFieldsDecoder =
+    Decode.map4 Domain.ProcessFields
+        (Decode.field "cliente" Decode.string)
+        (Decode.field "tipo" (choice [ ( "nueva-oti", Domain.NewOti ), ( "entregas", Domain.Deliveries ) ]))
+        (Decode.field "fechaInicio" Decode.string)
+        (optionalField "contexto" "" Decode.string)
+
+
+opportunityInput : Decode.Decoder Domain.OpportunityFields
+opportunityInput =
+    Decode.map7
+        (\titulo categoria tipo ( facilidad, cercania, potencial ) notas fuente propuesta ->
+            { title = titulo
+            , category = categoria
+            , kind = tipo
+            , x = facilidad
+            , y = cercania
+            , z = potencial
+            , notes = notas
+            , source = fuente
+            , proposed = propuesta
+            }
+        )
+        (Decode.field "titulo" Decode.string)
+        (Decode.field "categoria" (choice [ ( "ventex", Domain.Ventex ), ( "contratista", Domain.Contractor ) ]))
+        (Decode.field "tipo" (choice [ ( "oportunidad", Domain.OpportunityKind ), ( "responsabilidad", Domain.Responsibility ) ]))
+        (Decode.map3 (\x y z -> ( x, y, z ))
+            (Decode.field "facilidad" ratingDecoder)
+            (Decode.field "cercania" ratingDecoder)
+            (Decode.field "potencial" ratingDecoder)
+        )
+        (optionalField "notas" "" Decode.string)
+        (optionalField "fuente" "" Decode.string)
+        (optionalField "propuesta" False Decode.bool)
+
+
+ratingDecoder : Decode.Decoder Domain.Rating
+ratingDecoder =
+    Decode.int
+        |> Decode.andThen
+            (\valor ->
+                case valor of
+                    1 ->
+                        Decode.succeed Domain.One
+
+                    2 ->
+                        Decode.succeed Domain.Two
+
+                    3 ->
+                        Decode.succeed Domain.Three
+
+                    4 ->
+                        Decode.succeed Domain.Four
+
+                    5 ->
+                        Decode.succeed Domain.Five
+
+                    _ ->
+                        Decode.fail "La puntuación debe ser un entero entre 1 y 5."
+            )
+
+
+referenceDecoder : Decode.Decoder Domain.Ref
+referenceDecoder =
+    Decode.map2 Domain.Ref
+        (Decode.field "id" identifierDecoder)
+        (Decode.field "version" (boundedInt 0))
+
+
+checkWrite : WriteRequest -> Domain.Board -> Result WriteError ()
+checkWrite (WriteRequest revision operacion) board =
+    if revision /= board.revision then
+        Err (StaleBoard { expected = revision, actual = board.revision })
+
+    else
+        case operacion of
+            NewPending fields ->
+                BoardStore.validatePending fields |> Result.mapError RejectedWrite
+
+            DonePending reference ->
+                writeRecord reference board.pending |> Result.map (\_ -> ())
+
+            NewProcess fields ->
+                BoardStore.validateProcess fields |> Result.mapError RejectedWrite
+
+            NewOpportunity fields ->
+                BoardStore.validateOpportunity fields |> Result.mapError RejectedWrite
+
+            SuggestDone reference ->
+                writeRecord reference board.opportunities |> Result.map (\_ -> ())
+
+
+writeRecord : Domain.Ref -> Dict.Dict String { a | version : Int } -> Result WriteError { a | version : Int }
+writeRecord reference items =
+    case Dict.get reference.id items of
+        Nothing ->
+            Err MissingRecord
+
+        Just item ->
+            if reference.version == item.version then
+                Ok item
+
+            else
+                Err StaleRecord
+
+
+applyWrite : String -> WriteRequest -> Domain.Board -> Result WriteError Domain.Board
+applyWrite now ((WriteRequest _ operacion) as request) board =
+    checkWrite request board
+        |> Result.andThen
+            (\_ ->
+                let
+                    change =
+                        case operacion of
+                            NewPending fields ->
+                                Ok (Domain.SavePending Domain.New fields Domain.KeepPosition Domain.KeepCompletion)
+
+                            DonePending reference ->
+                                -- Los campos vigentes no provienen del cliente ni del acuse de recepción.
+                                writeRecord reference board.pending
+                                    |> Result.map
+                                        (\item ->
+                                            Domain.SavePending (Domain.Existing reference) item.fields Domain.KeepPosition (Domain.ChangeCompletion Domain.Done)
+                                        )
+
+                            NewProcess fields ->
+                                Ok (Domain.CreateProcess fields)
+
+                            NewOpportunity fields ->
+                                Ok (Domain.SaveOpportunity Domain.New fields)
+
+                            SuggestDone reference ->
+                                Ok (Domain.SuggestCompletion reference Domain.CompletionProposed)
+                in
+                change
+                    |> Result.andThen
+                        (\command ->
+                            BoardStore.apply Domain.UserTwo now command board
+                                |> Result.mapError RejectedWrite
+                        )
+            )
+
+
+receivedWrite : WriteRequest -> Encode.Value
+receivedWrite (WriteRequest revision operacion) =
+    let
+        ( nombre, recurso, identificador ) =
+            case operacion of
+                NewPending _ ->
+                    ( "crear-pendiente", "pendientes", Nothing )
+
+                DonePending reference ->
+                    ( "completar-pendiente", "pendientes", Just reference.id )
+
+                NewProcess _ ->
+                    ( "crear-proceso", "procesos", Nothing )
+
+                NewOpportunity _ ->
+                    ( "crear-oportunidad", "oportunidades", Nothing )
+
+                SuggestDone reference ->
+                    ( "sugerir-completado", "oportunidades", Just reference.id )
+    in
+    Encode.object
+        [ ( "version", Encode.int apiVersion )
+        , ( "estado", Encode.string "recibida" )
+        , ( "operacion", Encode.string nombre )
+        , ( "recurso", Encode.string recurso )
+        , ( "revisionEsperada", Encode.int revision )
+        , ( "id", encodeMaybe Encode.string identificador )
+        , ( "mensaje", Encode.string "Recibir la solicitud no confirma que se haya aplicado. Consulta el tablero para comprobar el resultado." )
+        ]
 
 
 run : Query -> Domain.Board -> Result QueryError Encode.Value
@@ -677,6 +931,7 @@ encodeTask board proceso actividad =
 
 encodeOpportunity : Domain.Opportunity -> Encode.Value
 encodeOpportunity item =
+    -- Label offsets stay in the model, outside this API (Lamdera 1.4.0 RPC limit).
     Encode.object
         [ ( "id", Encode.string item.id )
         , ( "version", Encode.int item.version )
@@ -704,8 +959,6 @@ encodeOpportunity item =
         , ( "facilidad", Encode.int (Domain.rating item.fields.x) )
         , ( "cercania", Encode.int (Domain.rating item.fields.y) )
         , ( "potencial", Encode.int (Domain.rating item.fields.z) )
-        , ( "desplazamientoX", Encode.float item.dx )
-        , ( "desplazamientoY", Encode.float item.dy )
         , ( "notas", Encode.string item.fields.notes )
         , ( "fuente", Encode.string item.fields.source )
         , ( "propuesta", Encode.bool item.fields.proposed )

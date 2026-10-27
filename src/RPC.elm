@@ -7,25 +7,35 @@ import Domain
 import Json.Decode as Decode
 import Json.Encode as Encode
 import LamderaRPC exposing (HttpBody(..), StatusCode(..))
+import Task
+import Time
 import Types
+
+
+type Route
+    = ReadRoute BoardApi.Endpoint
+    | WriteRoute BoardApi.WriteEndpoint
 
 
 type ApiError
     = Unauthorized
+    | Forbidden
     | UnknownEndpoint
     | UnsupportedBody
     | InvalidBody
     | QueryRejected BoardApi.QueryError
+    | WriteRejected BoardApi.WriteError
 
 
 lamdera_handleEndpoints : Encode.Value -> LamderaRPC.HttpRequest -> Types.BackendModel -> ( LamderaRPC.RPCResult, Types.BackendModel, Cmd Types.BackendMsg )
 lamdera_handleEndpoints _ request model =
-    ( authenticate request.headers
-        |> Result.andThen (\access -> dispatch access request model.board)
-        |> toResponse
-    , model
-    , Cmd.none
-    )
+    case authenticate request.headers |> Result.andThen (\access -> dispatch access request model.board) of
+        Ok ( status, body, command ) ->
+            -- ResultRaw discards model changes; only Backend applies queued writes.
+            ( toResponse status body, model, command )
+
+        Err error ->
+            ( toResponse (errorStatus error) (errorBody error), model, Cmd.none )
 
 
 authenticate : LamderaRPC.Headers -> Result ApiError Access.ReadAccess
@@ -65,35 +75,72 @@ headerValues name headers =
         |> List.map Tuple.second
 
 
-dispatch : Access.ReadAccess -> LamderaRPC.HttpRequest -> Domain.Board -> Result ApiError Encode.Value
+dispatch : Access.ReadAccess -> LamderaRPC.HttpRequest -> Domain.Board -> Result ApiError ( StatusCode, Encode.Value, Cmd Types.BackendMsg )
 dispatch _ request board =
     route request.endpoint
         |> Result.andThen
             (\endpoint ->
-                jsonBody request
-                    |> Result.andThen
-                        (BoardApi.decode endpoint
-                            >> Result.mapError QueryRejected
-                        )
-            )
-        |> Result.andThen
-            (\query ->
-                BoardApi.run query board
-                    |> Result.mapError QueryRejected
+                case endpoint of
+                    ReadRoute readEndpoint ->
+                        jsonBody request
+                            |> Result.andThen (BoardApi.decode readEndpoint >> Result.mapError QueryRejected)
+                            |> Result.andThen (\query -> BoardApi.run query board |> Result.mapError QueryRejected)
+                            |> Result.map (\value -> ( StatusOK, value, Cmd.none ))
+
+                    WriteRoute writeEndpoint ->
+                        writeAccess request.headers
+                            |> Result.andThen
+                                (\access ->
+                                    jsonBody request
+                                        |> Result.andThen (BoardApi.decodeWrite writeEndpoint >> Result.mapError WriteRejected)
+                                        |> Result.andThen
+                                            (\write ->
+                                                BoardApi.checkWrite write board
+                                                    |> Result.mapError WriteRejected
+                                                    |> Result.map
+                                                        (\_ ->
+                                                            ( StatusAccepted
+                                                            , BoardApi.receivedWrite write
+                                                            , Task.perform (Types.ApplyApiWrite (Access.writeHash access) write) Time.now
+                                                            )
+                                                        )
+                                            )
+                                )
             )
 
 
-route : String -> Result ApiError BoardApi.Endpoint
+writeAccess : LamderaRPC.Headers -> Result ApiError Access.WriteAccess
+writeAccess headers =
+    bearerToken headers
+        |> Result.andThen (Access.verifyWriteKey >> Result.fromMaybe Forbidden)
+
+
+route : String -> Result ApiError Route
 route endpoint =
     case endpoint of
         "pendientes" ->
-            Ok BoardApi.PendingEndpoint
+            Ok (ReadRoute BoardApi.PendingEndpoint)
 
         "procesos" ->
-            Ok BoardApi.ProcessEndpoint
+            Ok (ReadRoute BoardApi.ProcessEndpoint)
 
         "oportunidades" ->
-            Ok BoardApi.OpportunityEndpoint
+            Ok (ReadRoute BoardApi.OpportunityEndpoint)
+
+        "crear-pendiente" ->
+            Ok (WriteRoute BoardApi.NewPendingEndpoint)
+
+        "completar-pendiente" ->
+            Ok (WriteRoute BoardApi.DonePendingEndpoint)
+
+        "crear-proceso" ->
+            Ok (WriteRoute BoardApi.NewProcessEndpoint)
+
+        "crear-oportunidad" ->
+            Ok (WriteRoute BoardApi.NewOpportunityEndpoint)
+
+        "sugerir-completado" ->
+            Ok (WriteRoute BoardApi.SuggestDoneEndpoint)
 
         _ ->
             Err UnknownEndpoint
@@ -129,17 +176,8 @@ jsonBody request =
             Err UnsupportedBody
 
 
-toResponse : Result ApiError Encode.Value -> LamderaRPC.RPCResult
-toResponse result =
-    let
-        ( status, body ) =
-            case result of
-                Ok value ->
-                    ( StatusOK, value )
-
-                Err error ->
-                    ( errorStatus error, errorBody error )
-    in
+toResponse : StatusCode -> Encode.Value -> LamderaRPC.RPCResult
+toResponse status body =
     LamderaRPC.resultWith status
         [ ( "Content-Type", "application/json" )
         , ( "Cache-Control", "no-store" )
@@ -152,6 +190,9 @@ errorStatus error =
     case error of
         Unauthorized ->
             StatusUnauthorized
+
+        Forbidden ->
+            StatusForbidden
 
         UnknownEndpoint ->
             StatusNotFound
@@ -168,6 +209,21 @@ errorStatus error =
         QueryRejected (BoardApi.StalePage _) ->
             StatusConflict
 
+        WriteRejected BoardApi.InvalidWrite ->
+            StatusBadRequest
+
+        WriteRejected (BoardApi.RejectedWrite _) ->
+            StatusBadRequest
+
+        WriteRejected BoardApi.MissingRecord ->
+            StatusNotFound
+
+        WriteRejected (BoardApi.StaleBoard _) ->
+            StatusConflict
+
+        WriteRejected BoardApi.StaleRecord ->
+            StatusConflict
+
 
 errorBody : ApiError -> Encode.Value
 errorBody error =
@@ -176,6 +232,9 @@ errorBody error =
             case error of
                 Unauthorized ->
                     ( "no_autorizado", "Se requiere una credencial de lectura válida." )
+
+                Forbidden ->
+                    ( "escritura_no_permitida", "Se requiere una credencial de escritura válida." )
 
                 UnknownEndpoint ->
                     ( "endpoint_desconocido", "La ruta de consulta no existe." )
@@ -191,6 +250,21 @@ errorBody error =
 
                 QueryRejected (BoardApi.StalePage _) ->
                     ( "pagina_obsoleta", "La revisión cambió; reinicia desde la primera página." )
+
+                WriteRejected BoardApi.InvalidWrite ->
+                    ( "escritura_invalida", "Los campos de la escritura no son válidos." )
+
+                WriteRejected (BoardApi.RejectedWrite reason) ->
+                    ( "validacion_rechazada", reason )
+
+                WriteRejected BoardApi.MissingRecord ->
+                    ( "registro_inexistente", "El registro no existe." )
+
+                WriteRejected (BoardApi.StaleBoard _) ->
+                    ( "revision_obsoleta", "La revisión del tablero cambió; consulta el estado antes de decidir otra escritura." )
+
+                WriteRejected BoardApi.StaleRecord ->
+                    ( "version_obsoleta", "La versión del registro cambió; consulta su estado antes de decidir otra escritura." )
     in
     Encode.object
         [ ( "error", Encode.string code )

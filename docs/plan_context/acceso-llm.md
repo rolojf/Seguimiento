@@ -20,9 +20,18 @@ La entrega se divide en un primer avance de lectura y otro de escrituras
 permitidas. La prueba breve será manual, aislada y con datos ficticios; no autoriza
 pruebas sobre producción ni una suite automatizada. El primer avance de lectura
 está implementado, compilado y comprobado por HTTP en una copia aislada; no está
-desplegado ni activado con una credencial real. Las escrituras siguen pendientes.
+desplegado ni activado con una credencial real. El segundo avance de escrituras
+también está implementado y comprobado en una copia ficticia, con HTTP 202 y el
+contrato simplificado sin desplazamientos visuales.
 Las tareas están en [PLAN.md](../../PLAN.md); configurar secretos y publicar
 requiere autorización separada. El contrato operativo está en [API_LLM.md](../API_LLM.md).
+
+El primer avance y Box quedaron en el commit local `64e436e`. Rolo confirmó que
+**todavía no hizo push a Lamdera ni aplicó la migración pendiente**. Conservar las
+funciones de `src/Evergreen/Migrate/V2.elm` y `V3.elm` y sus tipos congelados; no
+borrarlos, sustituirlos por un reinicio ni dar V3 por publicada. Cualquier cambio
+posterior de tipos exige revisar la transición desde la versión realmente
+publicada, sin ejecutar migraciones ni conversiones locales por iniciativa propia.
 
 ## Evidencia y límites de Lamdera
 
@@ -179,34 +188,110 @@ Reglas de implementación y uso:
   no inventar una sugerencia persistida de cierre de proceso que hoy no existe.
 - Las mutaciones de un registro existente exigen ID y versión esperada. Un
   conflicto obliga a releer y revisar la intención, no a forzar la operación.
-- Diseñar claves de idempotencia para las altas y reintentos: misma credencial,
-  clave y petición devuelve el resultado ya aceptado, sin duplicar registros;
-  misma clave con otro contenido se rechaza. Definir retención y respuesta a
-  claves expiradas, sin prometer deduplicación ilimitada ni basada solo en memoria.
-- La aceptación de la operación y su registro de idempotencia deben ser coherentes.
-  Si eso exige cambiar `BackendModel`, discutir el diseño y preparar una migración
-  Evergreen que preserve los datos; la promesa de no cambiar tipos solo aplica
-  al avance de lectura.
-- Resolver cómo obtener la hora del servidor y responder tras aplicar el cambio
-  con RPC. No devolver éxito cuando solo se haya encolado una operación. Si el
-  mecanismo no lo permite de forma fiable, detener esa parte y reportar el bloqueo.
+- **Decisión posterior de Rolo:** no añadir identificadores de solicitudes ni un
+  historial persistente de idempotencia. Usar la revisión existente del tablero
+  como precondición de las escrituras, además de la versión del registro cuando
+  corresponda. El nombre propuesto del campo JSON es `revisionEsperada`.
+- Comprobar esa revisión contra el tablero actual justo al aplicar el cambio,
+  no solo al recibir o encolar la petición. Un cambio aceptado incrementa la
+  revisión mediante `BoardStore.apply`; una revisión distinta rechaza la escritura
+  sin efectos. Esto permite aplicar como máximo una escritura sobre esa revisión,
+  no recuperar automáticamente la respuesta anterior.
+- Ante respuesta perdida, repetir exactamente la petición con la misma revisión
+  y versión esperadas. Nunca refrescar esas precondiciones para volver a intentar
+  automáticamente un alta dudosa. Si la primera ejecución ocurrió, el reintento
+  encuentra una revisión diferente y no vuelve a crear.
+- Cualquier otro cambio del tablero también puede provocar conflicto. Consultar
+  entonces los registros y su estado; el conflicto no demuestra por sí solo que
+  la primera petición se ejecutó. Si persiste la incertidumbre, informar a Rolo.
+  Una coincidencia de título no identifica inequívocamente la creación.
+- La protección depende de que las revisiones no retrocedan: las importaciones
+  actuales las incrementan y la migración V3 las conserva. No prometer la misma
+  protección después de restaurar un estado antiguo o reiniciar datos. Cualquier
+  cambio de tipos o de esta propiedad debe discutirse y conservar las migraciones
+  pendientes; este diseño no añade un registro persistente de solicitudes.
+- **Decisión de Rolo:** responder HTTP 202 con «recibida, todavía no confirmada»
+  y consultar después. RPC devuelve el modelo original y encola la obtención de
+  `Time.now`; `Backend` recibe la hora, revalida credencial y revisión y aplica
+  la operación mediante `BoardStore.apply`. No presentar 202 como cambio aplicado.
+- La recepción no garantiza la ejecución: entre ambas puede cambiar el tablero,
+  revocarse la clave o fallar una regla del dominio. Un rechazo posterior no se
+  convierte en una nueva respuesta de esa petición HTTP. Consultar el estado
+  real y avisar si no permite resolver la incertidumbre; no inventar un historial
+  de solicitudes ni un endpoint de estado por identificador de operación.
 - Una escritura aceptada debe actualizar también a los clientes autenticados del
   tablero. Los reintentos no vuelven a modificar datos ni a emitir la operación.
 
+## Viabilidad del transporte y respuesta de recepción acordada
+
+La investigación con crew confirmó dos límites del auxiliar RPC oficial publicado.
+Después, la prueba HTTP local mostró que solo se transmite el primer segmento:
+`/_r/pendientes/crear` llega como `pendientes`. Las escrituras usan por eso nombres
+planos (`crear-pendiente`, `completar-pendiente`, `crear-proceso`,
+`crear-oportunidad`, `sugerir-completado`), no subrutas REST. No se aplicó ninguna
+escritura antes de detectar y corregir ese enrutamiento.
+
+La incidencia oficial [#108](https://github.com/lamdera/compiler/issues/108)
+explica además que el CLI 1.4.0 rechaza decimales y negativos en respuestas JSON.
+La corrección [#109](https://github.com/lamdera/compiler/pull/109) está fusionada,
+pero el canal nativo aún anuncia `0.19.1-1.4.0`. Los ensayos aislados de BodyString
+y BodyBytes no conservaron el contrato JSON y se revirtieron.
+
+**Decisión de Rolo:** omitir `desplazamientoX` y `desplazamientoY` únicamente del
+JSON del API. Son ajustes visuales, no facilidad, cercanía ni potencial. Se
+conservan en Domain, los datos guardados, los respaldos, la gráfica y las
+migraciones. Así el contrato no necesita esos valores decimales ni un formato
+alternativo. La comprobación HTTP acordada pasó después de esta simplificación;
+no equivale a una suite completa ni a una verificación de producción.
+
+Límites del auxiliar:
+
+- `Time.now` es una tarea. El handler RPC produce una respuesta inmediata y
+  `LamderaRPC.process` la emite junto con los comandos mediante `Cmd.batch`, que
+  no espera sus resultados. No hay una continuación ni una hora de recepción
+  fiable documentadas que permitan obtener la hora y confirmar luego esa misma
+  petición. El canal nativo de `Backend` sí aplica ese patrón asíncrono, pero no
+  proporciona por sí solo una respuesta HTTP diferida.
+- La rama `ResultRaw` de `src/LamderaRPC.elm` devuelve el modelo anterior, no
+  `newUserModel`. `resultWith` usa esa rama incluso para HTTP 200, por lo que no
+  sirve para aplicar una mutación síncrona con este auxiliar. Sus comandos sí se
+  emiten. Las consultas actuales no se ven afectadas: devuelven el modelo original
+  y `Cmd.none` deliberadamente.
+
+La copia local y el auxiliar oficial enlazado tienen la misma huella SHA256:
+`83b9858bccbaae1d7ce14ff17155bf7cfac472502460f70d6d7fde5183d15374`.
+[Fuente inmutable](https://gist.githubusercontent.com/supermario/94de87fc4f79c379f3bbc3a9bdb31f99/raw/0ee009a617169a1afd903f35a7ff7de59ac4f3b0/LamderaRPC.elm).
+La documentación indica que producción reemplaza ese auxiliar; no se verificó
+su implementación ni una garantía de confirmación durable antes de responder.
+
+Rolo eligió explícitamente responder HTTP 202 «recibida, todavía no confirmada»
+y consultar después. El modelo no se modifica en el handler: los comandos llevan
+la operación al flujo nativo de `Backend`, que obtiene la hora y comprueba de
+nuevo la autorización y revisión antes de aplicar. Así no se depende de que
+`ResultRaw` conserve una mutación síncrona ni se parchea el auxiliar oficial.
+
+La consulta posterior observa el tablero, no un historial de solicitudes. No se
+promete recuperar la respuesta original ni identificar siempre el resultado de
+un alta. Si persiste la duda, el agente avisa y no renueva la revisión para repetir
+la creación. El flujo está implementado y comprobado localmente; las funciones
+de migración siguen intactas. Los tipos destino V3 incorporan el nuevo mensaje,
+pero BackendModel conserva exactamente sus campos.
+
 ## Organización de lectura y ampliación prevista
 
-El desglose de funciones con sus firmas está en los subítems de [PLAN.md](../../PLAN.md).
-Los tipos auxiliares, visibilidad y responsabilidades del primer avance están en
-[api-lectura-firmas.md](api-lectura-firmas.md) y reflejan la implementación de lectura;
-no anticipan las firmas ni la persistencia de las escrituras.
+Las firmas del primer avance se conservan en el [historial del plan](../PLAN_LOG.md)
+y su diseño en [api-lectura-firmas.md](api-lectura-firmas.md). El segundo avance está
+descrito en [api-escritura-firmas.md](api-escritura-firmas.md); las tareas actuales
+están en [PLAN.md](../../PLAN.md). La guía operativa y el código son la referencia
+vigente, no las firmas privadas anteriores a la ampliación.
 
 - `src/BoardApi.elm`: filtros tipados, consultas y codificación JSON de pendientes,
   procesos y oportunidades. Las consultas son puras y no producen un modelo
   actualizado ni comandos. En el segundo avance, decodificar un tipo cerrado de
   operaciones de Dot, separado de las consultas y sin duplicar reglas de negocio.
 - `src/RPC.elm`: adaptación al transporte, autenticación, permisos y errores.
-  En consultas devuelve el modelo recibido y `Cmd.none`; las escrituras siguen
-  el flujo de aplicación confirmado que se acuerde, no mutaciones ad hoc.
+  En consultas devuelve el modelo recibido y `Cmd.none`; las escrituras responden
+  202 y producen un comando, sin modificar el modelo ni confirmar aplicación.
 - `src/Backend.elm` y `src/BoardStore.elm`: reutilizar el límite de aplicación de
   cambios y la notificación a clientes autenticados para que HTTP y el tablero
   compartan reglas. Revisar la revocación también al ejecutar operaciones encoladas.
@@ -217,9 +302,35 @@ no anticipan las firmas ni la persistencia de las escrituras.
 - `docs/API_LLM.md`: guía operativa para el agente, con ejemplos y reglas de uso.
 - `README.md`: resumen de la integración, configuración y enlace a la guía.
 
-No se prevén cambios persistidos para las consultas. Los que puedan necesitar
-las escrituras, como el registro de idempotencia, se diseñarán y migrarán por
-separado; no añadirlos anticipadamente a la entrega de lectura.
+No se prevén cambios persistidos para las consultas ni un historial de solicitudes
+para las escrituras. La ejecución diferida necesita llevar una operación al
+`BackendMsg` que recibirá `Time.now`; cualquier cambio de tipos debe revisarse
+antes de programarlo y conservar la migración de datos aún no publicada.
+
+### Reutilización del dominio verificada
+
+Las cinco escrituras admitidas pueden traducirse a constructores existentes y
+pasar por `BoardStore.apply UserTwo`; no necesitan inventar nuevas transiciones:
+
+| Escritura | Constructor existente |
+| --- | --- |
+| Alta de pendiente independiente | `SavePending New fields KeepPosition KeepCompletion`; el almacén impone la aprobación de Rolo. |
+| Alta de proceso | `CreateProcess fields`; plantillas y estados iniciales del dominio. |
+| Alta de oportunidad o responsabilidad | `SaveOpportunity New fields`; conserva revisión por Rolo y sin sugerencia de completado. |
+| Completar pendiente | `SavePending (Existing ref) item.fields KeepPosition (ChangeCompletion Done)`; campos leídos del servidor, nunca `TogglePending`. |
+| Sugerir completado | `SuggestCompletion ref CompletionProposed`; no cierre final ni retirada implícita de la sugerencia. |
+
+Dot puede completar pendientes aprobados de cualquier responsable conforme a las
+reglas actuales. Guardar `Done` otra vez no reconoce revisiones. Crear un pendiente
+por esta vía siempre genera `Standalone`; no aceptar origen ni IDs de actividad
+como si fueran campos libres. `SendToPending` puede crear varios pendientes por
+actividad y no forma parte de estas cinco operaciones.
+
+La revisión global debe comprobarse fuera del `apply` actual, que no la recibe,
+y contra el tablero vigente justo antes de invocarlo. `Ref.version` sigue siendo
+necesaria para modificar un registro. Referencias principales: `BoardStore.elm`,
+funciones `apply`, `savePending`, `applyCompletionEdit`, `initialApproval`,
+`saveOpportunity`, `createProcess` y la rama `SuggestCompletion`.
 
 ## Documentación que recibirá el LLM
 
@@ -235,14 +346,16 @@ La guía debe permitir trabajar sin conocer el código Elm e incluir:
 3. Ejemplos completos y ficticios de curl, petición y respuesta para consultar
    las tres secciones, crear cada tipo y completar un pendiente aprobado.
 4. Flujo de trabajo: consultar, identificar por ID, revisar estado y versión,
-   realizar una acción autorizada, leer el resultado y comprobar el estado final.
-   No elegir por un nombre ambiguo ni inventar responsables, valores o identificadores.
+   enviar una acción autorizada, distinguir 202 recibido de cambio aplicado y
+   consultar el estado posterior. No elegir por un nombre ambiguo, inventar
+   responsables, valores o identificadores, ni presentar como confirmada una
+   creación cuyo resultado siga siendo incierto.
 5. Cómo distinguir un cambio aplicado de un cumplimiento pendiente de revisión;
    cómo sugerir completar una oportunidad y cuándo pedir a Rolo actuar en el
    tablero, incluidos los cierres de procesos y las aprobaciones pendientes.
-6. Uso y retención de claves de idempotencia, consulta tras un timeout, rechazo de
-   claves reutilizadas con otro contenido y prohibición de reintentar un alta
-   con una clave nueva sin determinar el resultado anterior.
+6. Uso de revisión global y versión de registro, reintento con las mismas
+   precondiciones tras un timeout, consulta ante conflicto y prohibición de
+   actualizar la revisión para repetir un alta cuyo resultado siga siendo incierto.
 7. Errores estables con instrucciones de recuperación: autenticación, permisos,
    datos inválidos, conflicto de versión, aprobación pendiente y estado incompatible.
    Releer ante conflictos; no eludirlos ni repetir una mutación a ciegas.
@@ -268,8 +381,9 @@ que efectivamente se haya recorrido por HTTP.
 
 Segundo avance: compilar y realizar un recorrido breve de creación de pendiente,
 proceso y oportunidad, completar un pendiente aprobado y observar su revisión
-pendiente cuando corresponda. Comprobar un reintento sin duplicados, un conflicto
-de versión y el rechazo de una operación exclusiva de Rolo o de una credencial
+pendiente cuando corresponda. Comprobar que el reintento con la misma revisión
+se rechaza sin duplicar, un conflicto por cambio ajeno, un conflicto de versión
+y el rechazo de una operación exclusiva de Rolo o de una credencial
 solo de lectura. Verificar la actualización del tablero y los ejemplos de la guía.
 No sustituir las aprobaciones del dominio por atajos para que pase la prueba.
 
@@ -278,10 +392,12 @@ pendiente y qué archivos cambiaron. Detenerse para la revisión y commit de Rol
 no preparar ni ejecutar el commit. Una prueba breve no acredita todos los casos
 ni producción; si aparece un bloqueo, reportarlo sin anunciar éxito.
 
-Antes de publicar, revisar todos los cambios del checkout: contiene trabajo de
-Box/gráfica y V3 aún sujeto a revisión. No enviar accidentalmente esos cambios
-por publicar la API ni reemplazar sus migraciones. Las herramientas de conversión
-y respaldo local no migran la nube y no son un requisito de esta entrega.
+Antes de publicar, revisar la versión desplegada y todos los cambios acumulados:
+el commit local incluye Box/gráfica y V3, pero Rolo no ha hecho push a Lamdera.
+Conservar las funciones de migración y los tipos históricos; no dar por aplicada
+V3 ni crear otra transición suponiendo que ya se publicó. No sustituir la migración
+pendiente por `ModelReset`. Las herramientas de conversión y respaldo local no
+migran la nube y no son un requisito de esta entrega.
 
 Completar `lamdera check` y resolver con el usuario cualquier falta de login o
 configuración. Solicitar autorización separada para escribir configuración
@@ -319,6 +435,42 @@ a haber probado producción; `lamdera check` completo y la publicación siguen e
 las tareas separadas del plan. Lamdera descargó a la caché cuatro paquetes ya
 declarados durante una compilación del worker; no se ejecutaron instaladores ni
 se añadieron versiones de dependencias.
+
+## Evidencia del segundo avance
+
+Implementación con crew y comprobación final del 27 de octubre de 2026:
+
+- Compilaron Frontend, Backend, RPC y Evergreen.Migrate.V3, normal y optimizado.
+  Pasaron elm-format, node --check y la revisión estática de seguridad/concurrencia.
+- Las cinco escrituras se aplicaron en una copia privada con credenciales y datos
+  ficticios. Se verificaron 202 sin falsa confirmación, aprobación de Rolo al crear,
+  cumplimiento pendiente de su revisión, creación de procesos y sugerencias sin
+  cierre final. El navegador autenticado recibió los cambios.
+- Pasaron rechazos 401, 403, 400, 404 y 409. El reintento con la misma revisión no
+  duplicó el alta; dos creaciones concurrentes devolvieron 202/409 y apareció solo
+  una. Completar sin aprobación o en Box recibió 202 pero no alteró los registros.
+- La ruta con subsegmentos se corrigió tras observar su truncamiento. Después se
+  reprodujo el fallo oficial #108 con desplazamientos -0.3. Los ensayos aislados
+  BodyString/BodyBytes tampoco conservaron el contrato y se revirtieron. No se
+  parcheó el auxiliar ni se instaló otro compilador.
+- Tras la omisión de los dos campos visuales aprobada por Rolo, pasó el recorrido
+  completo crear → leer → sugerir → leer una oportunidad nueva (revisiones 48–50).
+  Se conservaron exactamente comillas, barra invertida, salto de línea, ñ y emoji,
+  además de valoraciones, propuesta y revisión humana; se recibieron JSON/no-store.
+- La consulta de impedimentos reunió activos del tablero y Box en revisión 50 y
+  detectó el pendiente vinculado de la fixture todavía pendiente de revisión.
+- La revocación al ejecutar se revisó estáticamente; no se simuló una rotación de
+  clave en tránsito por HTTP. La comprobación breve no cubre todos los casos.
+- Las funciones de migración V2/V3 conservaron sus huellas y el snapshot real no
+  cambió. Solo se ampliaron los tipos destino V3 de mensajes y operaciones; no se
+  añadieron campos a BackendModel. Las credenciales API reales siguen vacías.
+
+La evidencia ficticia está en `/tmp/seguimiento-api-write.YEtlYX/`, incluidos
+`http-report-before-float-fix.json`, `remaining-report.json`,
+`final-flow-report.json` y `closure-query-report.json`; puede desaparecer.
+No se ejecutaron scripts de persistencia reales, migraciones sobre datos reales,
+login, push ni despliegues. La verificación de producción y lamdera check completo
+siguen sujetos a las tareas y autorizaciones pendientes.
 
 ## Fuera del alcance acordado
 

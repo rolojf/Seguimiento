@@ -1,4 +1,4 @@
-module Access exposing (ReadAccess, user, verify, verifyReadKey)
+module Access exposing (ReadAccess, WriteAccess, user, verify, verifyReadKey, verifyWriteKey, writeCurrent, writeHash)
 
 import Crypto.Hash
 import Domain exposing (User(..))
@@ -8,6 +8,10 @@ import Types exposing (Session)
 
 type ReadAccess
     = DotReadAccess
+
+
+type WriteAccess
+    = DotWriteAccess String
 
 
 verifyReadKey : String -> Maybe ReadAccess
@@ -25,7 +29,44 @@ verifyReadKey key =
         Just DotReadAccess
 
     else
+        verifyWriteKey key |> Maybe.map (\_ -> DotReadAccess)
+
+
+verifyWriteKey : String -> Maybe WriteAccess
+verifyWriteKey key =
+    if String.length key == 43 && String.all keyChar key then
+        let
+            hash =
+                Crypto.Hash.sha256 key
+        in
+        if writeCurrent hash then
+            Just (DotWriteAccess hash)
+
+        else
+            Nothing
+
+    else
         Nothing
+
+
+writeHash : WriteAccess -> String
+writeHash (DotWriteAccess hash) =
+    hash
+
+
+writeCurrent : String -> Bool
+writeCurrent hash =
+    -- Recheck both revocation and credential separation before queued writes run.
+    String.length hash
+        == 64
+        && hash
+        == Env.apiWriteKeyHash
+        && hash
+        /= Env.apiReadKeyHash
+        && hash
+        /= Env.userOneKeyHash
+        && hash
+        /= Env.userTwoKeyHash
 
 
 verify : String -> String -> Maybe Session

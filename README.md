@@ -160,17 +160,25 @@ tres secciones tienen también textos con su propio matiz de color.
 Acadia y SQLite no forman parte del proyecto; la aplicación JavaScript anterior
 se conserva en `../Seguimiento/`.
 
-## API de consulta para agentes LLM
+## API de lectura y escritura para agentes LLM
 
-El primer avance de lectura está implementado, **no desplegado ni activado**.
-La credencial independiente identifica a Dot y permite consultar todo el tablero;
-no hay endpoints de escritura. `Env.apiReadKeyHash` está vacío y deniega acceso.
-La [guía de la API](docs/API_LLM.md) detalla POST RPC experimental, filtros,
-paginación, estados, errores y uso seguro de la credencial. La prueba HTTP aislada
-local no verifica producción: el cliente debe validar JSON y su sobre, no solo
-HTTP `200`; `LDEBUG` puede registrar peticiones y solo debe usarse con datos y
-credenciales ficticios. Configurar secretos externos y publicar requieren
-autorización separada del usuario.
+La [guía de la API](docs/API_LLM.md) documenta POST RPC experimental como Dot:
+consultar el tablero; crear pendientes, procesos y oportunidades/responsabilidades;
+completar pendientes y sugerir completado de oportunidades.
+Las claves API son independientes del navegador; escritura también permite lectura.
+
+HTTP `202` solo reconoce recepción, no guardado. Tras pérdida de respuesta o
+conflicto, consultar; reintentar con la misma revisión/versión, sin renovarlas
+automáticamente. Si persiste la incertidumbre, avisar; no declarar éxito por título.
+Las altas devuelven `id:null`, sin reservar ID ni mantener historial de solicitudes.
+
+`desplazamientoX` y `desplazamientoY` se omiten solo del JSON del API; se conservan
+en Domain, datos guardados, gráfica y migraciones. Las tres valoraciones siguen disponibles.
+
+Implementado y comprobado localmente con datos ficticios; no equivale a una suite
+completa ni verifica producción. No está desplegado ni tiene credenciales reales
+activadas; ambos hashes API están vacíos. Configurar secretos y publicar siguen
+pendientes y requieren autorización separada.
 
 ## Arranque local
 
@@ -193,8 +201,8 @@ node scripts/setup-access.mjs
 
 El generador guarda las claves de ambos usuarios en `.local/access.txt`, con
 permisos privados y excluido de Git. No las imprime en la consola. Escribe solo
-sus hashes en `src/Env.elm`, conservando `apiReadKeyHash` (lo añade vacío si falta
-en un `Env` legado). No genera ni rota la credencial API. En esta copia ya se
+sus hashes en `src/Env.elm`, conservando `apiReadKeyHash` y `apiWriteKeyHash`
+(añade vacíos los que faltan en un `Env` legado). No genera ni rota las credenciales API. En esta copia ya se
 ejecutó: abre el archivo local para copiar cada clave a tu gestor de contraseñas.
 
 Iniciar la aplicación:

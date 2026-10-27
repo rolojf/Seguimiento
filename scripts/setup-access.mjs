@@ -17,30 +17,49 @@ function makeKey() {
   return { key, hash };
 }
 
-async function readApiHash(envPath) {
-  const source = await readFile(envPath, 'utf8').catch((error) => {
-    if (error.code === 'ENOENT') return '';
-    throw error;
-  });
+function apiHash(source, name) {
+  if (!source.includes(name)) return '';
 
-  if (!source.includes('apiReadKeyHash')) return '';
+  // Accept only one literal declaration, never an expression or an ambiguous hash.
+  const declaration = new RegExp(`^${name}[ \\t]*=`);
+  const definitions = source.split(/(?=^[a-z][A-Za-z0-9_]*[ \t]*[:=])/m)
+    .filter((block) => declaration.test(block));
+  const match = definitions.length === 1
+    ? definitions[0].match(new RegExp(`^${name}[ \\t]*=\\s*"([a-f0-9]*)"\\s*$`))
+    : null;
 
-  // Rotating browser keys must not revoke the independent API credential.
-  const match = source.match(/^apiReadKeyHash\s*=\s*"([a-f0-9]*)"[ \t]*$/m);
   if (!match || (match[1].length !== 0 && match[1].length !== HASH_HEX_LENGTH)) {
-    throw new Error('No se pudo conservar apiReadKeyHash de Env.elm. Revisa su declaración antes de generar claves.');
+    throw new Error(`No se pudo conservar ${name} de Env.elm. Revisa su declaración antes de generar claves.`);
   }
 
   return match[1];
 }
 
-function envSource(userOne, userTwo, apiReadHash) {
-  return `module Env exposing (apiReadKeyHash, userOneKeyHash, userTwoKeyHash)
+async function readApiHashes(envPath) {
+  const source = await readFile(envPath, 'utf8').catch((error) => {
+    if (error.code === 'ENOENT') return '';
+    throw error;
+  });
+
+  // Rotating browser keys must preserve both independent API credentials.
+  return {
+    read: apiHash(source, 'apiReadKeyHash'),
+    write: apiHash(source, 'apiWriteKeyHash'),
+  };
+}
+
+function envSource(userOne, userTwo, apiHashes) {
+  return `module Env exposing (apiReadKeyHash, apiWriteKeyHash, userOneKeyHash, userTwoKeyHash)
 
 
 apiReadKeyHash : String
 apiReadKeyHash =
-    "${apiReadHash}"
+    "${apiHashes.read}"
+
+
+apiWriteKeyHash : String
+apiWriteKeyHash =
+    "${apiHashes.write}"
 
 
 userOneKeyHash : String
@@ -61,7 +80,7 @@ async function configure(mode) {
   const suffix = randomUUID();
   const accessTemp = join(localDir, `.access-${suffix}.tmp`);
   const envTemp = join(PROJECT_DIR, 'src', `.Env-${suffix}.tmp`);
-  const apiReadHash = await readApiHash(envPath);
+  const apiHashes = await readApiHashes(envPath);
 
   await mkdir(localDir, { recursive: true, mode: DIRECTORY_MODE });
 
@@ -81,7 +100,7 @@ async function configure(mode) {
       flag: 'wx',
       mode: FILE_MODE,
     });
-    await writeFile(envTemp, envSource(userOne, userTwo, apiReadHash), {
+    await writeFile(envTemp, envSource(userOne, userTwo, apiHashes), {
       flag: 'wx',
       mode: FILE_MODE,
     });
@@ -109,7 +128,7 @@ async function main() {
   const args = process.argv.slice(2);
 
   if (args.length === 1 && args[0] === '--help') {
-    console.log('Uso: node scripts/setup-access.mjs [--replace]\nGenera claves locales para Rolo y Dot. --replace renueva las existentes.\nGuarda las claves en .local/access.txt y sus hashes SHA256 en src/Env.elm.\nConserva apiReadKeyHash; no genera ni rota la credencial del API.');
+    console.log('Uso: node scripts/setup-access.mjs [--replace]\nGenera claves locales para Rolo y Dot. --replace renueva las existentes.\nGuarda las claves en .local/access.txt y sus hashes SHA256 en src/Env.elm.\nConserva apiReadKeyHash y apiWriteKeyHash; no genera ni rota las credenciales del API.');
     return;
   }
 

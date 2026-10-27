@@ -3,6 +3,7 @@ module Evergreen.V3.Types exposing (..)
 import Browser
 import Browser.Navigation
 import Dict
+import Evergreen.V3.BoardApi
 import Evergreen.V3.Dashboard
 import Evergreen.V3.Domain
 import File
@@ -100,6 +101,7 @@ type BackendMsg
     = OnConnect Lamdera.SessionId Lamdera.ClientId
     | OnDisconnect Lamdera.SessionId Lamdera.ClientId
     | ApplyChange Lamdera.SessionId Lamdera.ClientId Session Int Evergreen.V3.Domain.Change Time.Posix
+    | ApplyApiWrite String Evergreen.V3.BoardApi.WriteRequest Time.Posix
     | ApplyImport Lamdera.SessionId Lamdera.ClientId Session Int String
     | PrepareExport Lamdera.SessionId Lamdera.ClientId Session Int Time.Posix
 

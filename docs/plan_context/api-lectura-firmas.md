@@ -1,10 +1,11 @@
 # Tipos y funciones del avance de lectura
 
-Detalle de los dos módulos desglosados en [PLAN.md](../../PLAN.md). Las firmas
-están en los subítems de ese plan; aquí se definen los tipos que utilizan, la
-visibilidad y las responsabilidades. El avance de lectura está implementado y
-compila con Lamdera 1.4.0, tanto normal como optimizado; no está desplegado.
-La guía operativa del contrato JSON es [API_LLM.md](../API_LLM.md).
+Diseño del avance de lectura entregado en `64e436e`. Sus firmas originales se
+conservan en el [historial del plan](../PLAN_LOG.md). Este documento refleja esa
+etapa, no las posteriores ampliaciones privadas de RPC, autenticación y comandos.
+Para el estado actual, consultar [API_LLM.md](../API_LLM.md), el código y el
+[contrato de escrituras](api-escritura-firmas.md). Las tareas pendientes están en
+[PLAN.md](../../PLAN.md).
 
 Este documento solo desarrolla las consultas. No define firmas de escritura,
 no cambia permisos y no añade campos a `Domain.Board` o `Types.BackendModel`.

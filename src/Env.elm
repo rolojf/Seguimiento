@@ -1,8 +1,13 @@
-module Env exposing (apiReadKeyHash, userOneKeyHash, userTwoKeyHash)
+module Env exposing (apiReadKeyHash, apiWriteKeyHash, userOneKeyHash, userTwoKeyHash)
 
 
 apiReadKeyHash : String
 apiReadKeyHash =
+    ""
+
+
+apiWriteKeyHash : String
+apiWriteKeyHash =
     ""
 
 
