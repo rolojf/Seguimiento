@@ -1,37 +1,28 @@
 # Intención de Seguimiento
 
-Seguimiento reúne oportunidades y responsabilidades, procesos y pendientes para que Rolo pueda organizar su trabajo y colaborar con Dot. Elm expresa los datos y las reglas; Lamdera conserva el estado compartido y valida los cambios. El tablero debe seguir siendo comprensible para Rolo, que quiere aprender y modificar su implementación.
+Seguimiento permite a Rolo organizar sus compromisos, planear su tiempo y colaborar con Dot. Está construido con Elm y Lamdera para expresar las reglas mediante tipos y conservar el estado compartido. El código debe ser comprensible y modificable por Rolo, quien también busca aprender desarrollo de backend.
 
-## Trabajo Profundo y tablero
+## Conceptos principales
 
-Trabajo Profundo es la cuarta sección para reservar tiempo de Rolo y registrar lo que efectivamente trabajó. Un trabajo tiene un vínculo obligatorio con una oportunidad, responsabilidad o proceso y se desarrolla en bloques. Los pendientes son registros independientes y pueden carecer de vínculo.
+- **Oportunidades y responsabilidades:** dan contexto y propósito al trabajo.
+- **Procesos:** organizan actividades mediante plantillas y seguimiento de avance.
+- **Pendientes:** compromisos asignados a Rolo, Dot u otros; pueden vincularse a una oportunidad, responsabilidad o proceso, o permanecer sin relación.
+- **Trabajo Profundo:** agenda exclusiva de Rolo. Cada trabajo pertenece a una sola oportunidad, responsabilidad o proceso y se programa en bloques de 20 minutos de trabajo y 10 de descanso.
 
-Las cuatro secciones empiezan colapsadas y se abre como máximo una. Box se consulta mediante las pestañas de las secciones que ya lo admiten. Trabajo Profundo tiene calendario y listado de trabajos por agendar. La planificación de varios días usa una ventana móvil de seis fechas en escritorio: una anterior, la seleccionada y cuatro posteriores, avanzando o retrocediendo un día con las flechas. La ventana se reduce a tres fechas en pantallas medianas y a la fecha seleccionada en móvil.
+Pendientes y trabajos son independientes; pueden compartir el mismo contexto. Realizar un bloque registra tiempo trabajado; terminar el trabajo es una decisión distinta que conserva lo realizado y retira lo que quedó sin realizar. Box permite apartar pendientes y oportunidades/responsabilidades conservando sus datos y recuperarlos después.
 
-El calendario debe facilitar tres acciones: reservar bloques, reorganizar la agenda y registrar bloques realizados. Completar un bloque acredita tiempo trabajado; terminar el trabajo es una decisión aparte de Rolo que conserva lo realizado y retira todos los bloques sin realizar, incluidos los pasados y los que estaban por agendar, sin confirmación adicional. Dot puede consultar y proponer cambios, sujetos a confirmación de Rolo en el calendario.
+## Colaboración y datos
 
-La selección de una sola oportunidad o responsabilidad ya filtra los pendientes, incluido Box, y atenúa todos los trabajos ajenos sin retirarlos de agenda, listado ni historial. Su nombre y «Quitar filtros» quedan accesibles por encima de las secciones. Es una selección transitoria de interfaz que no cambia reservas ni disponibilidad.
+Dot puede consultar el tablero y actuar mediante la API dentro de sus permisos. Sus propuestas de cambios a Trabajo Profundo requieren confirmación de Rolo. El backend valida permisos, versiones y transiciones; el historial realizado debe conservarse.
 
-Los tramos consecutivos comparten título, borde y menú; un selector de hora identifica el bloque de cada acción, conservando el arrastre individual. El sombreado de pasado usa el reloj real UTC−6 y se actualiza cada segundo con precisión de minutos. Box reutiliza las tres listas de Activos y permite completar sin sacar el registro de Box, conservando aprobación y revisión; reactivar conserva su estado. Filtrar por procesos o por varias relaciones queda para otra etapa. No se han solicitado sincronización con calendarios externos, alarmas, temporizadores de trabajo, trabajos recurrentes ni trabajos de Dot en Trabajo Profundo.
+Los datos reales están en Lamdera. Los datos y respaldos de desarrollo local son independientes. Los cambios de tipos persistentes deben atender las migraciones Evergreen y preservar la información existente.
 
-## Continuidad del acceso por API
+## Estado actual
 
-Acceso de un agente LLM a los datos alojados en Lamdera, sin sustituir el tablero visual.
-Identidad acordada: solo Dot; consulta todo el tablero y escribe dentro de sus permisos actuales.
-La fase anterior incorporó lectura, altas y completado permitido con comprobación HTTP local. Se autorizó a Lamdera a crear el commit de preparación de Evergreen V4 y se solicitó publicar. El primer despliegue fue rechazado porque solo incluía Evergreen; este commit incorpora la aplicación completa para repetirlo.
-Los cierres de procesos y oportunidades siguen a cargo de Rolo en el tablero; producción requiere autorización separada.
+**V4 está publicada en [Seguimiento](https://seguimiento.lamdera.app).** Se confirmó el 29 de octubre de 2026 consultando `/_i`, que respondió `"v": 4`. La preparación incluyó compilación, revisión local con Playwright y `lamdera check` satisfactorio con Lamdera 1.5.0. La comprobación posterior en producción confirmó la versión publicada.
 
-El contrato implementado se describe en [docs/API_LLM.md](docs/API_LLM.md). Las propuestas de Trabajo Profundo están implementadas localmente y requieren la credencial de escritura; no amplían automáticamente las escrituras de las demás secciones.
+## Para continuar
 
-## Documentación y estado
+Leer las instrucciones de [AGENTS.md](../AGENTS.md), este documento y [PLAN.md](PLAN.md). La próxima tarea se define con Rolo.
 
-Los cambios están implementados en la copia local, compilan y fueron revisados con Playwright. El diseño implementado conserva la evidencia de cada ronda y el plan, las tareas de publicación. El modelo quedó en `WorkPlan`/`WorkDate`; respaldo v6 y contrato de propuestas están documentados. Se confirmó V3 publicada y `lamdera check` terminó con salida 0 para V4. Lamdera creó el commit autorizado `4ac86d3` con la migración e instantáneas. El primer despliegue fue rechazado porque faltaba el código de aplicación en Git; este commit lo incorpora junto con sus recursos y documentación. La CLI actualizada a 0.19.3-1.5.0 completó nuevamente `lamdera check` con salida 0. El código completo quedó en `217dc73`; el reintento pasó las comprobaciones y se detuvo por autenticación SSH antes de enviar código. Producción sigue en V3. Falta ejecutar `lamdera deploy` desde la terminal de Rolo con su llave desbloqueada; no se cambiaron secretos de producción.
-
-- [PLAN.md](PLAN.md): trabajo pendiente y orden de ejecución.
-- [Contexto del tablero](docs/plan_context/ronda-tablero.md): Box y secciones colapsables.
-- [Trabajo Profundo](docs/plan_context/trabajo-profundo.md): requisitos acordados y ejemplos.
-- [Diseño implementado](docs/plan_context/trabajo-profundo-diseno.md): módulos, tipos, integración y comprobación.
-- [ADR del modelo](docs/adr/0001-trabajo-profundo.md) y [ADR del calendario](docs/adr/0002-calendario-elm.md): decisiones, motivos y alternativas.
-- [ADR del filtro y los tramos](docs/adr/0003-filtro-y-tramos.md): selección transitoria y agrupación visual sin cambiar identidad ni disponibilidad.
-- [Memoria](MEMORIES/trabajo-profundo.md): acuerdos duraderos y correcciones que deben conservarse.
-- [Historial del plan](docs/PLAN_LOG.md): avances anteriores, con sus firmas originales.
+Consultar según el cambio: [decisiones de arquitectura](docs/adr/), [contrato del API](docs/API_LLM.md) y [diseño implementado](docs/plan_context/trabajo-profundo-diseno.md). Los detalles de rondas anteriores quedan como referencia en esos documentos y en el [historial del plan](docs/PLAN_LOG.md); el estado vigente de publicación es el registrado aquí.
