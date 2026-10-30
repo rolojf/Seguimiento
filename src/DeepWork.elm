@@ -1,0 +1,1954 @@
+module DeepWork exposing (Model, Msg, init, initCmd, isLocal, settle, subscriptions, update, view)
+
+import Browser.Dom
+import Browser.Events
+import Calendar
+import Date exposing (Date)
+import Dict exposing (Dict)
+import Domain exposing (Board, Category(..), Change(..), Kind(..), SaveState(..), User(..))
+import Html exposing (Html)
+import Html.Attributes as A
+import Html.Events as E
+import Json.Decode as Decode
+import Json.Encode as Encode
+import Task
+import Time
+import WorkDate exposing (Day)
+import WorkPlan as W
+
+
+
+-- A single selected day drives every view; the actual clock remains independent.
+
+
+type alias Model =
+    { day : Day
+    , clock : Maybe Int
+    , scope : Calendar.Scope
+    , title : String
+    , link : String
+    , count : String
+    , editor : DraftMode
+    , viewport : { width : Int, height : Int }
+    , blocking : Bool
+    , menu : Maybe BlockMenu
+    , chosen : Maybe Drag
+    , drag : Maybe Drag
+    , moveDate : String
+    , moveTime : String
+    , lunchStart : String
+    , lunchEnd : String
+    , lunchEditing : Bool
+    , review : Maybe Review
+    , error : Maybe String
+    , showHistory : Bool
+    , parentTitle : String
+    , parentCategory : Category
+    , parentKind : Kind
+    , parentBefore : Maybe (List String)
+    , request : Request
+    }
+
+
+type DraftMode
+    = NewWork
+    | EditWork W.Ref
+    | AtSlot W.Slot Anchor
+
+
+type alias BlockMenu =
+    { work : String, block : String, selected : String, anchor : Anchor }
+
+
+type alias Anchor =
+    { x : Float, y : Float }
+
+
+type Request
+    = Idle
+    | SavingWork
+    | SavingParent
+
+
+type Drag
+    = WholeWork String
+    | OneBlock String String
+
+
+type alias GridData =
+    { confirmed : Dict String (List ( W.Work, W.Block ))
+    , proposed : Dict String (List ( String, String, W.Slot ))
+    , realized : Dict String (List W.Snapshot)
+    }
+
+
+type alias Review =
+    { id : String
+    , revision : Int
+    , moves : List W.Edit
+    , work : String
+    , block : String
+    , day : String
+    , time : String
+    }
+
+
+type Msg
+    = Tick Time.Posix
+    | Navigate Int
+    | PickDate String
+    | Today
+    | Scope Calendar.Scope
+    | Title String
+    | Link String
+    | Count String
+    | Save
+    | Resize Int Int
+    | Viewport Browser.Dom.Viewport
+    | ClickSlot W.Slot Anchor
+    | ToggleBlocking
+    | Menu String String Anchor
+    | MenuBlock String
+    | Focused (Result Browser.Dom.Error ())
+    | CloseOverlay
+    | Edit String
+    | Cancel
+    | Choose Drag
+    | StartDrag Drag
+    | EndDrag
+    | Drop W.Slot
+    | MoveDate String
+    | MoveTime String
+    | Place
+    | Unplace
+    | Do W.Command
+    | Delete String
+    | ToggleSlot W.Slot
+    | ToggleDay
+    | LunchStart String
+    | LunchEnd String
+    | SaveLunch
+    | ReviewProposal String
+    | ReviewWork String
+    | ReviewBlock String
+    | ReviewDate String
+    | ReviewTime String
+    | AddResolution
+    | ClearResolutions
+    | Accept
+    | Reject String
+    | History
+    | ParentTitle String
+    | ParentCategory Category
+    | ParentKind Kind
+    | CreateParent
+    | Ignore
+
+
+init : Model
+init =
+    { day = WorkDate.today 0
+    , clock = Nothing
+    , scope = Calendar.Week
+    , title = ""
+    , link = ""
+    , count = "1"
+    , editor = NewWork
+    , viewport = { width = 1280, height = 800 }
+    , blocking = False
+    , menu = Nothing
+    , chosen = Nothing
+    , drag = Nothing
+    , moveDate = ""
+    , moveTime = "first"
+    , lunchStart = "15"
+    , lunchEnd = "18"
+    , lunchEditing = False
+    , review = Nothing
+    , error = Nothing
+    , showHistory = False
+    , parentTitle = ""
+    , parentCategory = Ventex
+    , parentKind = OpportunityKind
+    , parentBefore = Nothing
+    , request = Idle
+    }
+
+
+initCmd : Cmd Msg
+initCmd =
+    Cmd.batch [ Task.perform Tick Time.now, Task.perform Viewport Browser.Dom.getViewport ]
+
+
+subscriptions : Model -> Sub Msg
+subscriptions _ =
+    Sub.batch
+        [ Time.every 1000 Tick
+        , Browser.Events.onResize Resize
+        , Browser.Events.onKeyDown
+            (Decode.field "key" Decode.string
+                |> Decode.andThen
+                    (\key ->
+                        if key == "Escape" then
+                            Decode.succeed CloseOverlay
+
+                        else
+                            Decode.fail "Not Escape"
+                    )
+            )
+        ]
+
+
+isLocal : Msg -> Bool
+isLocal msg =
+    case msg of
+        Tick _ ->
+            True
+
+        EndDrag ->
+            True
+
+        Resize _ _ ->
+            True
+
+        Viewport _ ->
+            True
+
+        Focused _ ->
+            True
+
+        CloseOverlay ->
+            True
+
+        Ignore ->
+            True
+
+        _ ->
+            False
+
+
+settle : Result String () -> Model -> Model
+settle result model =
+    case result of
+        Err error ->
+            { model | error = Just error, parentBefore = Nothing, request = Idle }
+
+        Ok () ->
+            if model.request == SavingParent then
+                { model | error = Nothing, request = Idle }
+
+            else
+                { model | title = "", editor = NewWork, chosen = Nothing, drag = Nothing, menu = Nothing, review = Nothing, error = Nothing, lunchEditing = False, request = Idle }
+
+
+update : User -> Msg -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
+update user msg board model =
+    let
+        local next =
+            ( next, Cmd.none, Nothing )
+
+        send command =
+            ( { model | error = Nothing, drag = Nothing, menu = Nothing, request = SavingWork }, Cmd.none, Just (WorkChange command) )
+
+        editCommand edit =
+            if user == UserOne then
+                send (W.Apply edit)
+
+            else
+                send (W.Propose [ edit ])
+
+        fail message =
+            local { model | error = Just message }
+    in
+    case msg of
+        Tick now ->
+            let
+                millis =
+                    Time.posixToMillis now
+
+                selected =
+                    case model.clock of
+                        Nothing ->
+                            WorkDate.today millis
+
+                        Just _ ->
+                            model.day
+
+                newParent =
+                    model.parentBefore
+                        |> Maybe.andThen (\before -> Dict.keys board.opportunities |> List.filter (\id -> not (List.member id before) && (Dict.get id board.opportunities |> Maybe.map (\opportunity -> opportunity.fields.title == String.trim model.parentTitle && opportunity.fields.category == model.parentCategory && opportunity.fields.kind == model.parentKind) |> Maybe.withDefault False)) |> List.head)
+
+                next =
+                    { model
+                        | clock = Just millis
+                        , day = selected
+                        , link = newParent |> Maybe.map (\id -> "o:" ++ id) |> Maybe.withDefault model.link
+                        , parentBefore =
+                            if newParent /= Nothing then
+                                Nothing
+
+                            else
+                                model.parentBefore
+                        , parentTitle =
+                            if newParent /= Nothing then
+                                ""
+
+                            else
+                                model.parentTitle
+                    }
+            in
+            local
+                (if model.lunchEditing then
+                    next
+
+                 else
+                    selectDay board selected next
+                )
+
+        Navigate offset ->
+            local (selectDay board (WorkDate.shift offset model.day) model)
+
+        PickDate value ->
+            case WorkDate.parse value of
+                Just day ->
+                    local (selectDay board day model)
+
+                Nothing ->
+                    local model
+
+        Today ->
+            local (selectDay board (model.clock |> Maybe.map WorkDate.today |> Maybe.withDefault model.day) model)
+
+        Scope scope ->
+            local { model | scope = scope }
+
+        Title title ->
+            local { model | title = title }
+
+        Link link ->
+            local { model | link = link }
+
+        Count count ->
+            local { model | count = count }
+
+        Viewport viewport ->
+            local { model | viewport = { width = round viewport.viewport.width, height = round viewport.viewport.height } }
+
+        Resize width height ->
+            local { model | viewport = { width = width, height = height } }
+
+        CloseOverlay ->
+            let
+                next =
+                    { model | menu = Nothing, error = Nothing }
+            in
+            case model.editor of
+                AtSlot slot _ ->
+                    ( { next | editor = NewWork, title = "", link = "" }, Task.attempt Focused (Browser.Dom.focus (cellId slot)), Nothing )
+
+                _ ->
+                    local next
+
+        Focused _ ->
+            local model
+
+        Menu work block anchor ->
+            local
+                { model
+                    | menu =
+                        if menuOpen model work block then
+                            Nothing
+
+                        else
+                            Just { work = work, block = block, selected = firstPending board work block, anchor = anchor }
+                }
+
+        MenuBlock block ->
+            local { model | menu = Maybe.map (\menu -> { menu | selected = block }) model.menu }
+
+        ToggleBlocking ->
+            if user == UserOne then
+                local { model | blocking = not model.blocking, chosen = Nothing, editor = NewWork, menu = Nothing }
+
+            else
+                local model
+
+        ClickSlot slot anchor ->
+            if model.chosen /= Nothing then
+                update user (Drop slot) board model
+
+            else if List.member slot.index (W.blocked board.workPlan slot.day) then
+                if user == UserOne then
+                    update user (ToggleSlot slot) board model
+
+                else
+                    local model
+
+            else if model.blocking && user == UserOne then
+                update user (ToggleSlot slot) board model
+
+            else
+                ( { model | editor = AtSlot slot anchor, title = "", link = "", count = "1", error = Nothing, menu = Nothing }, Task.attempt Focused (Browser.Dom.focus "work-cell-title"), Nothing )
+
+        Save ->
+            case parseLink model.link of
+                Nothing ->
+                    fail "Elige la oportunidad, responsabilidad o proceso de este trabajo."
+
+                Just link ->
+                    case model.editor of
+                        EditWork ref ->
+                            editCommand (W.Update ref model.title link)
+
+                        AtSlot slot _ ->
+                            editCommand (W.CreateAt { title = model.title, link = link, count = 1 } slot)
+
+                        NewWork ->
+                            case String.toInt model.count of
+                                Just count ->
+                                    editCommand (W.Create { title = model.title, link = link, count = count })
+
+                                Nothing ->
+                                    fail "Escribe una cantidad entera de bloques."
+
+        Edit id ->
+            case Dict.get id board.workPlan.works of
+                Just work ->
+                    local { model | title = work.title, link = linkValue work.link, editor = EditWork (refOf work), error = Nothing, menu = Nothing }
+
+                Nothing ->
+                    local model
+
+        Cancel ->
+            let
+                next =
+                    { model | title = "", link = "", editor = NewWork, chosen = Nothing, review = Nothing, menu = Nothing, error = Nothing }
+            in
+            case model.editor of
+                AtSlot slot _ ->
+                    ( next, Task.attempt Focused (Browser.Dom.focus (cellId slot)), Nothing )
+
+                _ ->
+                    local next
+
+        Choose drag ->
+            local { model | chosen = Just drag, blocking = False, editor = NewWork, menu = Nothing, moveDate = WorkDate.iso model.day, moveTime = "first" }
+
+        StartDrag drag ->
+            local { model | drag = Just drag, blocking = False, editor = NewWork, menu = Nothing }
+
+        EndDrag ->
+            local { model | drag = Nothing }
+
+        Drop slot ->
+            case model.drag of
+                Just drag ->
+                    case placement board drag slot of
+                        Just edit ->
+                            editCommand edit
+
+                        Nothing ->
+                            local { model | drag = Nothing }
+
+                Nothing ->
+                    case model.chosen |> Maybe.andThen (\drag -> placement board drag slot) of
+                        Just edit ->
+                            editCommand edit
+
+                        Nothing ->
+                            local model
+
+        MoveDate value ->
+            local { model | moveDate = value }
+
+        MoveTime value ->
+            local { model | moveTime = value }
+
+        Place ->
+            case ( model.chosen, WorkDate.parse model.moveDate ) of
+                ( Just drag, Just day ) ->
+                    case drag of
+                        OneBlock workId blockId ->
+                            case Dict.get workId board.workPlan.works of
+                                Just work ->
+                                    if model.moveTime == "first" then
+                                        editCommand (W.MoveToDate (refOf work) blockId day)
+
+                                    else
+                                        case String.toInt model.moveTime of
+                                            Just index ->
+                                                editCommand (W.Move (refOf work) blockId { day = day, index = index })
+
+                                            Nothing ->
+                                                fail "Elige una hora válida."
+
+                                Nothing ->
+                                    fail "El trabajo ya no está disponible."
+
+                        WholeWork _ ->
+                            let
+                                index =
+                                    if model.moveTime == "first" then
+                                        List.range 0 31 |> List.filter (\i -> W.isFree board.workPlan { day = day, index = i }) |> List.head
+
+                                    else
+                                        String.toInt model.moveTime
+                            in
+                            case index |> Maybe.andThen (\i -> placement board drag { day = day, index = i }) of
+                                Just edit ->
+                                    editCommand edit
+
+                                Nothing ->
+                                    fail "La fecha elegida está llena; el trabajo permanece por agendar."
+
+                _ ->
+                    fail "Selecciona un trabajo y una fecha válida."
+
+        Unplace ->
+            case model.chosen of
+                Just (OneBlock workId blockId) ->
+                    case Dict.get workId board.workPlan.works of
+                        Just work ->
+                            editCommand (W.Unschedule (refOf work) blockId)
+
+                        Nothing ->
+                            fail "El trabajo ya no está disponible."
+
+                _ ->
+                    local model
+
+        Do command ->
+            send command
+
+        Delete id ->
+            case Dict.get id board.workPlan.works of
+                Just work ->
+                    editCommand (W.Delete (refOf work))
+
+                Nothing ->
+                    local model
+
+        ToggleSlot slot ->
+            if user /= UserOne then
+                local model
+
+            else
+                let
+                    blocked =
+                        W.blocked board.workPlan slot.day
+
+                    indices =
+                        if List.member slot.index blocked then
+                            List.filter ((/=) slot.index) blocked
+
+                        else
+                            slot.index :: blocked
+                in
+                send (W.SetUnavailable slot.day indices)
+
+        ToggleDay ->
+            send
+                (W.SetUnavailable model.day
+                    (if List.length (W.blocked board.workPlan model.day) == 32 then
+                        []
+
+                     else
+                        List.range 0 31
+                    )
+                )
+
+        LunchStart value ->
+            local { model | lunchStart = value, lunchEditing = True }
+
+        LunchEnd value ->
+            local { model | lunchEnd = value, lunchEditing = True }
+
+        SaveLunch ->
+            case ( String.toInt model.lunchStart, String.toInt model.lunchEnd ) of
+                ( Just start, Just end ) ->
+                    if end <= start then
+                        fail "La comida debe terminar después de comenzar."
+
+                    else
+                        send (W.SetLunch model.day start end)
+
+                _ ->
+                    fail "Elige horas válidas para la comida."
+
+        ReviewProposal id ->
+            local { model | review = Just { id = id, revision = board.revision, moves = [], work = "", block = "", day = WorkDate.iso model.day, time = "0" } }
+
+        ReviewWork id ->
+            local { model | review = Maybe.map (\review -> { review | work = id, block = "" }) model.review }
+
+        ReviewBlock id ->
+            local { model | review = Maybe.map (\review -> { review | block = id }) model.review }
+
+        ReviewDate day ->
+            local { model | review = Maybe.map (\review -> { review | day = day }) model.review }
+
+        ReviewTime time ->
+            local { model | review = Maybe.map (\review -> { review | time = time }) model.review }
+
+        AddResolution ->
+            case model.review of
+                Just review ->
+                    case ( Dict.get review.work (reviewPlan board review).works, WorkDate.parse review.day, String.toInt review.time ) of
+                        ( Just work, Just day, Just index ) ->
+                            if String.isEmpty review.block then
+                                fail "Selecciona el bloque que deseas reubicar."
+
+                            else
+                                local { model | review = Just { review | moves = review.moves ++ [ W.Move (refOf work) review.block { day = day, index = index } ] } }
+
+                        _ ->
+                            fail "Selecciona un trabajo, bloque, fecha y hora para la reubicación."
+
+                Nothing ->
+                    local model
+
+        ClearResolutions ->
+            local { model | review = Maybe.map (\review -> { review | moves = [] }) model.review }
+
+        Accept ->
+            case model.review of
+                Just review ->
+                    send (W.Accept review.id review.revision review.moves)
+
+                Nothing ->
+                    local model
+
+        Reject id ->
+            send (W.Reject id)
+
+        History ->
+            local { model | showHistory = not model.showHistory }
+
+        ParentTitle value ->
+            local { model | parentTitle = value }
+
+        ParentCategory value ->
+            local { model | parentCategory = value }
+
+        ParentKind value ->
+            local { model | parentKind = value }
+
+        CreateParent ->
+            if String.isEmpty (String.trim model.parentTitle) then
+                fail "Escribe el título de la relación nueva."
+
+            else
+                ( { model | parentBefore = Just (Dict.keys board.opportunities), error = Nothing, request = SavingParent }
+                , Cmd.none
+                , Just
+                    (SaveOpportunity Domain.New
+                        { title = String.trim model.parentTitle, category = model.parentCategory, kind = model.parentKind, x = Domain.Three, y = Domain.Three, z = Domain.Three, notes = "", source = "", proposed = False }
+                    )
+                )
+
+        Ignore ->
+            local model
+
+
+selectDay : Board -> Day -> Model -> Model
+selectDay board day model =
+    let
+        meal =
+            W.lunch board.workPlan day
+
+        start =
+            List.minimum meal |> Maybe.withDefault 15
+
+        end =
+            List.maximum meal |> Maybe.map ((+) 1) |> Maybe.withDefault 18
+    in
+    { model | day = day, lunchStart = String.fromInt start, lunchEnd = String.fromInt end, lunchEditing = False }
+
+
+refOf : W.Work -> W.Ref
+refOf work =
+    { id = work.id, version = work.version }
+
+
+placement : Board -> Drag -> W.Slot -> Maybe W.Edit
+placement board drag slot =
+    case drag of
+        WholeWork id ->
+            Dict.get id board.workPlan.works |> Maybe.map (\work -> W.Schedule (refOf work) slot)
+
+        OneBlock id block ->
+            Dict.get id board.workPlan.works |> Maybe.map (\work -> W.Move (refOf work) block slot)
+
+
+linkValue : W.Link -> String
+linkValue link =
+    case link of
+        W.OpportunityLink id ->
+            "o:" ++ id
+
+        W.ProcessLink id ->
+            "p:" ++ id
+
+
+parseLink : String -> Maybe W.Link
+parseLink value =
+    if String.startsWith "o:" value && String.length value > 2 then
+        Just (W.OpportunityLink (String.dropLeft 2 value))
+
+    else if String.startsWith "p:" value && String.length value > 2 then
+        Just (W.ProcessLink (String.dropLeft 2 value))
+
+    else
+        Nothing
+
+
+links : Board -> List W.Snapshot
+links =
+    Domain.workLinks
+
+
+context : User -> Board -> Model -> W.Context
+context user board model =
+    let
+        clock =
+            Maybe.withDefault 0 model.clock
+    in
+    { actor =
+        if user == UserOne then
+            W.Rolo
+
+        else
+            W.Dot
+    , links = links board
+    , day = WorkDate.today clock
+    , minute = WorkDate.minute clock
+    , revision = board.revision
+    }
+
+
+view : SaveState -> User -> Board -> Maybe String -> Model -> Html Msg
+view state user board selected model =
+    let
+        busy =
+            state == Saving
+
+        works =
+            Dict.values board.workPlan.works
+
+        pending =
+            List.filter (\work -> work.status == W.Open && W.remaining work > 0) works
+    in
+    Html.section [ A.id "trabajo-profundo", A.class "work-section rounded-2xl border p-2 sm:p-3" ]
+        [ Html.div [ A.class "work-heading" ]
+            [ Html.div [] [ Html.h2 [ A.class "text-xl font-semibold" ] [ Html.text "Trabajo Profundo" ], Html.p [ A.class "work-muted" ] [ Html.text "Rolo · bloques de 20 minutos de trabajo + 10 de descanso · Ciudad de México" ] ]
+            , Html.span [ A.class "work-count" ] [ Html.text (String.fromInt (List.length (List.filter (\work -> work.status == W.Open) works)) ++ " trabajos abiertos") ]
+            ]
+        , case model.error of
+            Just error ->
+                Html.p [ A.class "work-error", A.attribute "role" "alert" ] [ Html.text error ]
+
+            Nothing ->
+                Html.text ""
+        , Html.fieldset [ A.disabled busy, A.class "work-fieldset" ]
+            [ editor user board model
+            , Html.div [ A.class "work-layout" ]
+                [ Html.div [ A.class "work-sidebar" ]
+                    [ Html.h3 [ A.class "font-semibold" ] [ Html.text "Trabajos por agendar" ]
+                    , Html.p [ A.class "work-muted" ] [ Html.text "Arrastra al primer horario o elige «Agendar». Los bloques restantes siguen aquí." ]
+                    , if List.isEmpty pending then
+                        Html.p [ A.class "work-empty" ] [ Html.text "No hay bloques por agendar." ]
+
+                      else
+                        Html.div [ A.class "work-pending-list" ] (List.map (workCard user board selected) pending)
+                    , manualPlacement user board model
+                    , Html.details []
+                        [ Html.summary [] [ Html.text "Todos los trabajos" ]
+                        , Html.div [ A.class "work-stack" ] (List.map (workCard user board selected) (List.filter (\work -> work.status == W.Open && W.remaining work == 0) works))
+                        ]
+                    , button History
+                        "work-link"
+                        (if model.showHistory then
+                            "Ocultar historial"
+
+                         else
+                            "Ver trabajos terminados y borrados"
+                        )
+                    , if model.showHistory then
+                        Html.div [ A.class "work-stack" ] (List.filter (\work -> work.status /= W.Open) works |> List.map (historyCard user board selected))
+
+                      else
+                        Html.text ""
+                    ]
+                , Html.div [ A.class "work-calendar" ]
+                    [ toolbar user model
+                    , if user == UserOne && (model.scope == Calendar.Day || model.scope == Calendar.Week) then
+                        availability board model
+
+                      else
+                        Html.text ""
+                    , calendarView user board selected model
+                    , legend
+                    ]
+                ]
+            , proposals user board selected model
+            , cellEditor user board model
+            ]
+        ]
+
+
+
+-- The same draft fields serve unscheduled work and an atomic create-at-cell.
+
+
+editor : User -> Board -> Model -> Html Msg
+editor user board model =
+    case model.editor of
+        AtSlot _ _ ->
+            Html.text ""
+
+        _ ->
+            Html.details [ A.class "work-editor", A.property "open" (Encode.bool (isEditing model.editor)) ]
+                [ Html.summary [ A.class "font-semibold" ]
+                    [ Html.text
+                        (if isEditing model.editor then
+                            "Editar trabajo"
+
+                         else
+                            "Nuevo trabajo"
+                        )
+                    ]
+                , draftFields user board model
+                , case model.editor of
+                    EditWork ref ->
+                        button (Delete ref.id) "work-danger" "Borrar trabajo conservando lo realizado"
+
+                    _ ->
+                        Html.text ""
+                ]
+
+
+isCellEditor : DraftMode -> Bool
+isCellEditor mode =
+    case mode of
+        AtSlot _ _ ->
+            True
+
+        _ ->
+            False
+
+
+isEditing : DraftMode -> Bool
+isEditing mode =
+    case mode of
+        EditWork _ ->
+            True
+
+        _ ->
+            False
+
+
+draftFields : User -> Board -> Model -> Html Msg
+draftFields user board model =
+    Html.div []
+        [ Html.div [ A.class "work-form" ]
+            [ field "Título del trabajo"
+                (Html.input
+                    [ A.id
+                        (if isCellEditor model.editor then
+                            "work-cell-title"
+
+                         else
+                            "work-draft-title"
+                        )
+                    , A.type_ "text"
+                    , A.value model.title
+                    , E.onInput Title
+                    , A.maxlength 90
+                    , A.required True
+                    ]
+                    []
+                )
+            , field "Oportunidad, responsabilidad o proceso" (linkSelect board model.link Link)
+            , case model.editor of
+                NewWork ->
+                    field "Bloques previstos (30 min cada uno)" (Html.input [ A.type_ "number", A.min "1", A.max "1000", A.value model.count, E.onInput Count ] [])
+
+                _ ->
+                    Html.text ""
+            ]
+        , if model.link == "new" then
+            parentForm model
+
+          else
+            Html.text ""
+        , Html.div [ A.class "work-actions" ]
+            [ button Save
+                "work-primary"
+                (if user == UserOne then
+                    "Guardar trabajo"
+
+                 else
+                    "Proponer trabajo"
+                )
+            , button Cancel "work-button" "Cancelar"
+            ]
+        ]
+
+
+parentForm : Model -> Html Msg
+parentForm model =
+    Html.div [ A.class "work-parent work-form" ]
+        [ field "Título de la relación nueva" (Html.input [ A.value model.parentTitle, E.onInput ParentTitle ] [])
+        , field "Categoría"
+            (Html.select
+                [ E.onInput
+                    (\value ->
+                        ParentCategory
+                            (if value == "ventex" then
+                                Ventex
+
+                             else
+                                Contractor
+                            )
+                    )
+                ]
+                [ option "ventex" (model.parentCategory == Ventex) "Ventex", option "contractor" (model.parentCategory == Contractor) "Contratista" ]
+            )
+        , field "Tipo"
+            (Html.select
+                [ E.onInput
+                    (\value ->
+                        ParentKind
+                            (if value == "opportunity" then
+                                OpportunityKind
+
+                             else
+                                Responsibility
+                            )
+                    )
+                ]
+                [ option "opportunity" (model.parentKind == OpportunityKind) "Oportunidad", option "responsibility" (model.parentKind == Responsibility) "Responsabilidad" ]
+            )
+        , button CreateParent "work-button" "Crear y seleccionar relación"
+        ]
+
+
+linkSelect : Board -> String -> (String -> Msg) -> Html Msg
+linkSelect board value toMsg =
+    Html.select [ A.value value, A.required True, E.onInput toMsg ]
+        (Html.option [ A.value "", A.selected (value == ""), A.disabled True, A.hidden True ] [ Html.text "Selecciona una relación obligatoria" ]
+            :: option "new" (value == "new") "Crear nueva…"
+            :: List.map (\snapshot -> option (linkValue snapshot.link) (value == linkValue snapshot.link) (colorLabel snapshot.color ++ " · " ++ snapshot.title)) (links board)
+        )
+
+
+windowDays : Model -> Int
+windowDays model =
+    if model.viewport.width <= 640 then
+        1
+
+    else if model.viewport.width < 1024 then
+        3
+
+    else
+        6
+
+
+cellEditor : User -> Board -> Model -> Html Msg
+cellEditor user board model =
+    case model.editor of
+        AtSlot slot anchor ->
+            let
+                width =
+                    min 480 (model.viewport.width - 16)
+
+                height =
+                    min 440 (model.viewport.height - 16)
+
+                left =
+                    clamp 8 (toFloat (model.viewport.width - width - 8)) anchor.x
+
+                top =
+                    clamp 8 (toFloat (model.viewport.height - height - 8)) anchor.y
+            in
+            Html.div
+                [ A.class "work-cell-editor", A.attribute "role" "dialog", A.attribute "aria-label" "Nuevo trabajo en este horario", A.style "width" (String.fromInt width ++ "px"), A.style "max-height" (String.fromInt height ++ "px"), A.style "left" (String.fromFloat left ++ "px"), A.style "top" (String.fromFloat top ++ "px") ]
+                [ Html.div [ A.class "work-heading" ]
+                    [ Html.strong [] [ Html.text ("Nuevo trabajo · " ++ WorkDate.iso slot.day ++ " · " ++ W.slotLabel slot.index) ]
+                    , icon CloseOverlay "Cerrar editor (Escape)" "×"
+                    ]
+                , draftFields user board model
+                , case model.error of
+                    Just error ->
+                        Html.p [ A.class "work-error", A.attribute "role" "alert" ] [ Html.text error ]
+
+                    Nothing ->
+                        Html.text ""
+                ]
+
+        _ ->
+            Html.text ""
+
+
+workCard : User -> Board -> Maybe String -> W.Work -> Html Msg
+workCard user board selected work =
+    Html.article [ A.classList [ ( "work-list-card", True ), ( "work-unrelated", unrelated selected work.link ) ], A.draggable "true", E.on "dragstart" (Decode.succeed (StartDrag (WholeWork work.id))), E.on "dragend" (Decode.succeed EndDrag) ]
+        [ Html.strong [] [ Html.text work.title ]
+        , Html.p [ A.class "work-muted" ] [ Html.text (parentLabel board work.link) ]
+        , Html.p [] [ Html.text (String.fromInt (W.remaining work) ++ " por agendar · " ++ String.fromInt (List.length (W.realized work)) ++ " realizados") ]
+        , Html.div [ A.class "work-actions" ]
+            [ if W.remaining work > 0 then
+                button (Choose (WholeWork work.id)) "work-button" "Agendar"
+
+              else
+                Html.text ""
+            , button (Edit work.id) "work-link" "Editar"
+            , if user == UserOne then
+                icon (Do (W.Finish (refOf work))) "Terminar trabajo" "✓"
+
+              else
+                Html.text ""
+            ]
+        ]
+
+
+historyCard : User -> Board -> Maybe String -> W.Work -> Html Msg
+historyCard user board selected work =
+    Html.article [ A.classList [ ( "work-list-card", True ), ( "work-unrelated", unrelated selected work.link ) ] ]
+        [ Html.strong [] [ Html.text work.title ]
+        , Html.p [ A.class "work-muted" ] [ Html.text (W.realized work |> List.head |> Maybe.map (Tuple.second >> .title) |> Maybe.withDefault (parentLabel board work.link)) ]
+        , Html.p []
+            [ Html.text
+                ((if work.status == W.Deleted then
+                    "Borrado"
+
+                  else
+                    "Terminado"
+                 )
+                    ++ " · "
+                    ++ String.fromInt (List.length (W.realized work))
+                    ++ " bloques realizados"
+                )
+            ]
+        , if work.status == W.Finished then
+            button (Delete work.id)
+                "work-link"
+                (if user == UserOne then
+                    "Borrar conservando historial"
+
+                 else
+                    "Proponer borrado"
+                )
+
+          else
+            Html.text ""
+        ]
+
+
+manualPlacement : User -> Board -> Model -> Html Msg
+manualPlacement user board model =
+    case model.chosen of
+        Nothing ->
+            Html.text ""
+
+        Just chosen ->
+            Html.div [ A.class "work-placement" ]
+                [ Html.h4 [ A.class "font-semibold" ] [ Html.text ("Colocar · " ++ selectionLabel board chosen) ]
+                , Html.p [ A.class "work-muted" ] [ Html.text "Elige fecha/hora o pulsa una celda. Una fecha llena conserva la ubicación original." ]
+                , field "Nueva fecha" (Html.input [ A.type_ "date", A.value model.moveDate, E.onInput MoveDate ] [])
+                , field "Hora" (timeSelect model.moveTime MoveTime)
+                , button Place
+                    "work-primary"
+                    (if user == UserOne then
+                        "Colocar"
+
+                     else
+                        "Proponer ubicación"
+                    )
+                , case chosen of
+                    OneBlock _ _ ->
+                        button Unplace
+                            "work-button"
+                            (if user == UserOne then
+                                "Devolver a por agendar"
+
+                             else
+                                "Proponer dejar por agendar"
+                            )
+
+                    WholeWork _ ->
+                        Html.text ""
+                , button Cancel "work-button" "Cancelar selección"
+                ]
+
+
+selectionLabel : Board -> Drag -> String
+selectionLabel board chosen =
+    let
+        id =
+            case chosen of
+                WholeWork workId ->
+                    workId
+
+                OneBlock workId _ ->
+                    workId
+    in
+    Dict.get id board.workPlan.works |> Maybe.map .title |> Maybe.withDefault id
+
+
+toolbar : User -> Model -> Html Msg
+toolbar user model =
+    Html.div [ A.class "work-toolbar" ]
+        [ icon (Navigate -1) "Día anterior" "‹"
+        , field "Fecha seleccionada" (Html.input [ A.type_ "date", A.value (WorkDate.iso model.day), E.onInput PickDate ] [])
+        , icon (Navigate 1) "Día siguiente" "›"
+        , button Today "work-button" "Hoy"
+        , if user == UserOne then
+            Html.button
+                [ A.type_ "button"
+                , A.class "work-button work-block-mode"
+                , A.attribute "aria-pressed"
+                    (if model.blocking then
+                        "true"
+
+                     else
+                        "false"
+                    )
+                , E.onClick ToggleBlocking
+                , A.title "Activar o desactivar el bloqueo de horarios por clic"
+                ]
+                [ Html.text
+                    (if model.blocking then
+                        "X · Bloqueo activo"
+
+                     else
+                        "X · Bloquear horarios"
+                    )
+                ]
+
+          else
+            Html.text ""
+        , Html.div [ A.class "work-scopes", A.attribute "role" "group", A.attribute "aria-label" "Vista del calendario" ]
+            (List.map
+                (\( scope, label ) ->
+                    Html.button
+                        [ A.type_ "button"
+                        , A.class "work-button"
+                        , A.attribute "aria-pressed"
+                            (if model.scope == scope then
+                                "true"
+
+                             else
+                                "false"
+                            )
+                        , E.onClick (Scope scope)
+                        ]
+                        [ Html.text label ]
+                )
+                [ ( Calendar.Day, "Día" ), ( Calendar.Week, String.fromInt (windowDays model) ++ " días" ), ( Calendar.Month, "Mes" ), ( Calendar.Year, "Año" ) ]
+            )
+        ]
+
+
+availability : Board -> Model -> Html Msg
+availability board model =
+    Html.details [ A.class "work-availability" ]
+        [ Html.summary [] [ Html.text ("Disponibilidad · " ++ WorkDate.iso model.day) ]
+        , Html.p [ A.class "work-muted" ] [ Html.text "Los cambios afectan solo esta fecha. Reubica primero los bloques de horarios que deseas bloquear; la agenda conserva su lugar si hay conflicto." ]
+        , Html.p [ A.class "work-muted" ] [ Html.text ("Comida actual: " ++ mealLabel (W.lunch board.workPlan model.day)) ]
+        , Html.div [ A.class "work-form" ]
+            [ field "Comida desde" (slotSelect model.lunchStart LunchStart)
+            , field "Comida hasta" (Html.select [ E.onInput LunchEnd ] (List.map (\index -> option (String.fromInt index) (model.lunchEnd == String.fromInt index) (endLabel index)) (List.range 1 32)))
+            , button SaveLunch "work-button" "Aplicar comida a esta fecha"
+            , button (Do (W.SetLunch model.day 0 0)) "work-button" "Quitar bloqueo de comida"
+            , button ToggleDay
+                "work-button"
+                (if List.length (W.blocked board.workPlan model.day) == 32 then
+                    "Habilitar día completo"
+
+                 else
+                    "Bloquear día completo"
+                )
+            ]
+        ]
+
+
+calendarView : User -> Board -> Maybe String -> Model -> Html Msg
+calendarView user board selected model =
+    let
+        period =
+            toDate model.day
+
+        data =
+            gridData board
+    in
+    Calendar.new { period = period, scope = model.scope }
+        |> Calendar.with24HourTime
+        |> Calendar.withWindowDays (windowDays model)
+        |> Calendar.withViewSlot (\date index -> slotView user board selected model data { day = toDay date, index = index })
+        |> Calendar.withViewDayOfWeekHeader (dayHeader model)
+        |> Calendar.withViewWeekdayHeader (\_ weekday -> Html.div [ A.class "work-weekday" ] [ Html.text (weekdayLabel weekday) ])
+        |> Calendar.withViewMonthHeader (\month -> Html.h3 [ A.class "work-month-title" ] [ Html.text (monthLabel month) ])
+        |> Calendar.withViewDayOfMonth (\_ date -> activityDay data.realized selected model date)
+        |> Calendar.withViewDayOfMonthOfYear
+            (\month date ->
+                if Date.month date == month then
+                    activityDay data.realized selected model date
+
+                else
+                    Html.div [] []
+            )
+        |> Calendar.view
+
+
+dayHeader : Model -> Date -> Html Msg
+dayHeader model date =
+    let
+        day =
+            toDay date
+
+        isToday =
+            model.clock |> Maybe.map (\clock -> WorkDate.today clock == day) |> Maybe.withDefault False
+    in
+    Html.button [ A.type_ "button", A.classList [ ( "work-day-label", True ), ( "work-selected", day == model.day ), ( "work-today", isToday ) ], E.onClick (PickDate (WorkDate.iso day)) ]
+        [ Html.text (weekdayLabel (Date.weekday date) ++ " " ++ Date.format "dd/MM" date)
+        , Html.small []
+            [ Html.text
+                ((if day == model.day then
+                    "Seleccionado"
+
+                  else
+                    ""
+                 )
+                    ++ (if isToday then
+                            " · Hoy"
+
+                        else
+                            ""
+                       )
+                )
+            ]
+        ]
+
+
+
+-- Prepare projections once per render, rather than once for each calendar cell.
+
+
+gridData : Board -> GridData
+gridData board =
+    let
+        confirmed =
+            Dict.values board.workPlan.works
+                |> List.concatMap (\work -> List.filterMap (\block -> blockSlot block |> Maybe.map (\slot -> ( W.slotKey slot, ( work, block ) ))) work.blocks)
+                |> List.foldl (\( key, value ) -> Dict.update key (\items -> Just (value :: Maybe.withDefault [] items))) Dict.empty
+
+        proposed =
+            W.proposalSlots board.workPlan
+                |> List.foldl (\(( _, _, slot ) as item) -> Dict.update (W.slotKey slot) (\items -> Just (item :: Maybe.withDefault [] items))) Dict.empty
+
+        realized =
+            Dict.values board.workPlan.works
+                |> List.concatMap W.realized
+                |> List.foldl (\( slot, snapshot ) -> Dict.update (WorkDate.iso slot.day) (\items -> Just (snapshot :: Maybe.withDefault [] items))) Dict.empty
+    in
+    { confirmed = confirmed, proposed = proposed, realized = realized }
+
+
+slotView : User -> Board -> Maybe String -> Model -> GridData -> W.Slot -> Html Msg
+slotView user board selected model data slot =
+    let
+        occupied =
+            Dict.get (W.slotKey slot) data.confirmed |> Maybe.withDefault []
+
+        proposed =
+            Dict.get (W.slotKey slot) data.proposed |> Maybe.withDefault [] |> List.take 1
+
+        blocked =
+            List.member slot.index (W.blocked board.workPlan slot.day)
+
+        label =
+            WorkDate.iso slot.day ++ " " ++ W.slotLabel slot.index
+    in
+    Html.div
+        [ A.classList [ ( "work-slot", True ), ( "work-blocked", blocked ), ( "work-selected-column", slot.day == model.day ), ( "work-past", pastSlot model slot ) ]
+        , A.attribute "data-slot" (W.slotKey slot)
+        , E.preventDefaultOn "dragover" (Decode.succeed ( Ignore, True ))
+        , E.preventDefaultOn "drop" (Decode.succeed ( Drop slot, True ))
+        ]
+        (List.map (\( work, block ) -> blockCard user board selected model work block) occupied
+            ++ List.map (\( proposal, title, _ ) -> Html.button [ A.type_ "button", A.classList [ ( "work-proposed", True ), ( "work-unrelated", proposalUnrelated selected board proposal ) ], E.onClick (ReviewProposal proposal), A.title ("Revisar propuesta: " ++ title) ] [ Html.text ("Propuesta · " ++ title) ]) proposed
+            ++ [ if List.isEmpty occupied && List.isEmpty proposed then
+                    Html.button
+                        [ A.type_ "button"
+                        , A.id (cellId slot)
+                        , A.class "work-cell-action"
+                        , E.on "click" (Decode.map2 (\x y -> ClickSlot slot { x = x, y = y }) (Decode.field "clientX" Decode.float) (Decode.field "clientY" Decode.float))
+                        , A.disabled (blocked && user /= UserOne)
+                        , A.title
+                            (label
+                                ++ (if blocked then
+                                        " · No disponible; clic para habilitar"
+
+                                    else if model.blocking then
+                                        " · Clic para bloquear"
+
+                                    else
+                                        " · Crear trabajo aquí"
+                                   )
+                            )
+                        , A.attribute "aria-label"
+                            (label
+                                ++ (if model.chosen /= Nothing then
+                                        " · Colocar selección"
+
+                                    else if blocked then
+                                        " · Habilitar horario"
+
+                                    else if model.blocking then
+                                        " · Bloquear horario"
+
+                                    else
+                                        " · Crear trabajo aquí"
+                                   )
+                            )
+                        ]
+                        [ Html.text
+                            (if blocked then
+                                "No disponible"
+
+                             else if model.chosen /= Nothing then
+                                "+"
+
+                             else
+                                ""
+                            )
+                        ]
+
+                 else
+                    Html.text ""
+               ]
+        )
+
+
+cellId : W.Slot -> String
+cellId slot =
+    "work-cell-" ++ W.slotKey slot
+
+
+menuOpen : Model -> String -> String -> Bool
+menuOpen model work block =
+    model.menu |> Maybe.map (\menu -> menu.work == work && menu.block == block) |> Maybe.withDefault False
+
+
+menuPosition : Model -> List (Html.Attribute Msg)
+menuPosition model =
+    case model.menu of
+        Just menu ->
+            let
+                width =
+                    min 224 (model.viewport.width - 16)
+
+                height =
+                    min 340 (model.viewport.height - 16)
+            in
+            [ A.style "width" (String.fromInt width ++ "px")
+            , A.style "max-height" (String.fromInt height ++ "px")
+            , A.style "left" (String.fromFloat (clamp 8 (toFloat (model.viewport.width - width - 8)) menu.anchor.x) ++ "px")
+            , A.style "top" (String.fromFloat (clamp 8 (toFloat (model.viewport.height - height - 8)) menu.anchor.y) ++ "px")
+            ]
+
+        Nothing ->
+            []
+
+
+blockSlot : W.Block -> Maybe W.Slot
+blockSlot block =
+    case block.state of
+        W.Unscheduled ->
+            Nothing
+
+        W.Scheduled slot ->
+            Just slot
+
+        W.Realized slot _ ->
+            Just slot
+
+
+
+-- Keep each row independently movable while joining consecutive rows visually.
+
+
+blockRun : W.Work -> W.Block -> List W.Block
+blockRun work block =
+    case blockSlot block of
+        Nothing ->
+            [ block ]
+
+        Just slot ->
+            List.reverse (adjacentBlocks work slot -1) ++ [ block ] ++ adjacentBlocks work slot 1
+
+
+adjacentBlocks : W.Work -> W.Slot -> Int -> List W.Block
+adjacentBlocks work slot direction =
+    let
+        next =
+            { slot | index = slot.index + direction }
+    in
+    case List.filter (\block -> blockSlot block == Just next) work.blocks |> List.head of
+        Just block ->
+            block :: adjacentBlocks work next direction
+
+        Nothing ->
+            []
+
+
+isRealized : W.Block -> Bool
+isRealized block =
+    case block.state of
+        W.Realized _ _ ->
+            True
+
+        _ ->
+            False
+
+
+firstPending : Board -> String -> String -> String
+firstPending board workId blockId =
+    Dict.get workId board.workPlan.works
+        |> Maybe.andThen
+            (\work ->
+                List.filter (\block -> block.id == blockId) work.blocks
+                    |> List.head
+                    |> Maybe.map (blockRun work)
+            )
+        |> Maybe.map
+            (\blocks ->
+                List.filter (not << isRealized) blocks
+                    |> List.head
+                    |> Maybe.map .id
+                    |> Maybe.withDefault (List.head blocks |> Maybe.map .id |> Maybe.withDefault blockId)
+            )
+        |> Maybe.withDefault blockId
+
+
+blockCard : User -> Board -> Maybe String -> Model -> W.Work -> W.Block -> Html Msg
+blockCard user board selected model work block =
+    let
+        run =
+            blockRun work block
+
+        first =
+            (List.head run |> Maybe.map .id) == Just block.id
+
+        last =
+            (List.reverse run |> List.head |> Maybe.map .id) == Just block.id
+
+        done =
+            isRealized block
+
+        color =
+            case block.state of
+                W.Realized _ snapshot ->
+                    snapshot.color
+
+                _ ->
+                    links board |> List.filter (\snapshot -> snapshot.link == work.link) |> List.head |> Maybe.map .color |> Maybe.withDefault W.ProcessColor
+
+        label =
+            work.title
+                ++ " · "
+                ++ (blockSlot block |> Maybe.map (\slot -> W.slotLabel slot.index) |> Maybe.withDefault "Por agendar")
+                ++ (if done then
+                        " · Realizado"
+
+                    else
+                        " · Pendiente"
+                   )
+    in
+    Html.article
+        [ A.classList
+            [ ( "work-block", True )
+            , ( colorClass color, True )
+            , ( "work-run-first", first )
+            , ( "work-run-last", last )
+            , ( "work-unrelated", unrelated selected work.link )
+            ]
+        , A.title label
+        , A.attribute "aria-label" label
+        , A.draggable
+            (if done || work.status /= W.Open then
+                "false"
+
+             else
+                "true"
+            )
+        , E.on "dragstart" (Decode.succeed (StartDrag (OneBlock work.id block.id)))
+        , E.on "dragend" (Decode.succeed EndDrag)
+        ]
+        [ Html.strong []
+            [ Html.text
+                (if first then
+                    work.title
+
+                 else
+                    ""
+                )
+            ]
+        , if done then
+            Html.span [ A.class "work-done-mark", A.attribute "aria-label" "Realizado" ] [ Html.text "✓" ]
+
+          else
+            Html.text ""
+        , if last then
+            Html.button
+                [ A.type_ "button"
+                , A.class "work-disclosure"
+                , A.title "Acciones del trabajo y sus bloques"
+                , A.attribute "aria-label" ("Acciones de " ++ work.title)
+                , A.attribute "aria-expanded"
+                    (if menuOpen model work.id block.id then
+                        "true"
+
+                     else
+                        "false"
+                    )
+                , E.on "click" (Decode.map2 (\x y -> Menu work.id block.id { x = x, y = y }) (Decode.field "clientX" Decode.float) (Decode.field "clientY" Decode.float))
+                ]
+                [ Html.text "▾" ]
+
+          else
+            Html.text ""
+        , if last && menuOpen model work.id block.id then
+            blockMenu user model work block run
+
+          else
+            Html.text ""
+        ]
+
+
+blockMenu : User -> Model -> W.Work -> W.Block -> List W.Block -> Html Msg
+blockMenu user model work lastBlock run =
+    let
+        selected =
+            model.menu
+                |> Maybe.andThen (\menu -> List.filter (\block -> block.id == menu.selected) run |> List.head)
+                |> Maybe.withDefault lastBlock
+
+        done =
+            isRealized selected
+
+        blockLabel block =
+            (blockSlot block |> Maybe.map (\slot -> W.slotLabel slot.index) |> Maybe.withDefault "Por agendar")
+                ++ (if isRealized block then
+                        " · Realizado"
+
+                    else
+                        " · Pendiente"
+                   )
+    in
+    Html.div (A.class "work-block-menu" :: A.attribute "aria-label" "Acciones del trabajo y sus bloques" :: menuPosition model)
+        [ field "Bloque / horario"
+            (Html.select [ E.onInput MenuBlock ] (List.map (\block -> option block.id (block.id == selected.id) (blockLabel block)) run))
+        , if not done && work.status == W.Open then
+            button (Choose (OneBlock work.id selected.id)) "work-link" "Mover bloque"
+
+          else
+            Html.text ""
+        , if not done && user == UserOne && work.status == W.Open then
+            button (Do (W.Realize (refOf work) selected.id)) "work-link" "Marcar bloque realizado"
+
+          else
+            Html.text ""
+        , if user == UserOne && W.canExtend work lastBlock then
+            -- Extending appends to the run; the selector targets move/realize only.
+            button (Do (W.Extend (refOf work) lastBlock.id)) "work-link" "+ Añadir bloque"
+
+          else
+            Html.text ""
+        , if done then
+            Html.span [ A.class "work-muted" ] [ Html.text "Bloque realizado" ]
+
+          else
+            Html.text ""
+        , if user == UserOne && work.status == W.Open then
+            button (Do (W.Finish (refOf work))) "work-link work-finish" "Terminar trabajo completo"
+
+          else
+            Html.text ""
+        , button CloseOverlay "work-link" "Cerrar"
+        ]
+
+
+
+-- A selection changes emphasis only; the complete plan still owns availability.
+
+
+unrelated : Maybe String -> W.Link -> Bool
+unrelated selected link =
+    selected |> Maybe.map (\id -> link /= W.OpportunityLink id) |> Maybe.withDefault False
+
+
+proposalUnrelated : Maybe String -> Board -> String -> Bool
+proposalUnrelated selected board proposalId =
+    let
+        editLink edit =
+            case edit of
+                W.Create fields ->
+                    Just fields.link
+
+                W.CreateAt fields _ ->
+                    Just fields.link
+
+                W.Update _ _ link ->
+                    Just link
+
+                W.Schedule ref _ ->
+                    Dict.get ref.id board.workPlan.works |> Maybe.map .link
+
+                W.Move ref _ _ ->
+                    Dict.get ref.id board.workPlan.works |> Maybe.map .link
+
+                W.MoveToDate ref _ _ ->
+                    Dict.get ref.id board.workPlan.works |> Maybe.map .link
+
+                W.Unschedule ref _ ->
+                    Dict.get ref.id board.workPlan.works |> Maybe.map .link
+
+                W.Delete ref ->
+                    Dict.get ref.id board.workPlan.works |> Maybe.map .link
+    in
+    case selected of
+        Nothing ->
+            False
+
+        Just _ ->
+            Dict.get proposalId board.workPlan.proposals
+                |> Maybe.map (\proposal -> List.filterMap editLink proposal.edits |> List.all (unrelated selected))
+                |> Maybe.withDefault False
+
+
+pastSlot : Model -> W.Slot -> Bool
+pastSlot model slot =
+    model.clock
+        |> Maybe.map
+            (\clock ->
+                let
+                    today =
+                        WorkDate.today clock
+                in
+                WorkDate.iso slot.day < WorkDate.iso today || (slot.day == today && 7 * 60 + slot.index * 30 < WorkDate.minute clock)
+            )
+        |> Maybe.withDefault False
+
+
+activityDay : Dict String (List W.Snapshot) -> Maybe String -> Model -> Date -> Html Msg
+activityDay activity selected model date =
+    let
+        day =
+            toDay date
+
+        colors =
+            Dict.get (WorkDate.iso day) activity |> Maybe.withDefault []
+
+        classes =
+            [ W.VentexOpportunity, W.VentexResponsibility, W.ContractorOpportunity, W.ContractorResponsibility, W.ProcessColor ] |> List.filter (\color -> List.any (\snapshot -> snapshot.color == color) colors)
+    in
+    Html.div [ A.classList [ ( "work-activity-day", True ), ( "work-selected", day == model.day ), ( "work-today", model.clock |> Maybe.map (\clock -> WorkDate.today clock == day) |> Maybe.withDefault False ) ] ]
+        [ Html.span [] [ Html.text (String.fromInt (Date.day date)) ]
+        , Html.div [ A.class "work-color-marks" ] (List.map (\color -> Html.span [ A.classList [ ( "work-color-mark", True ), ( colorClass color, True ), ( "work-unrelated", colors |> List.filter (\snapshot -> snapshot.color == color) |> List.all (\snapshot -> unrelated selected snapshot.link) ) ], A.title (colorLabel color), A.attribute "aria-label" (colorLabel color) ] []) classes)
+        ]
+
+
+proposals : User -> Board -> Maybe String -> Model -> Html Msg
+proposals user board selected model =
+    Html.div [ A.class "work-proposals" ]
+        [ Html.h3 [ A.class "font-semibold" ] [ Html.text "Propuestas de Dot" ]
+        , if Dict.isEmpty board.workPlan.proposals then
+            Html.p [ A.class "work-muted" ] [ Html.text "No hay propuestas pendientes." ]
+
+          else
+            Html.div [ A.class "work-stack" ]
+                (Dict.values board.workPlan.proposals |> List.map (\proposal -> Html.article [ A.classList [ ( "work-proposal-card", True ), ( "work-unrelated", proposalUnrelated selected board proposal.id ) ] ] [ Html.strong [] [ Html.text ("Propuesta " ++ proposal.id) ], Html.ul [] (List.map (\edit -> Html.li [] [ Html.text (editLabel board edit) ]) proposal.edits), button (ReviewProposal proposal.id) "work-button" "Revisar conjunto" ]))
+        , case model.review of
+            Just review ->
+                case Dict.get review.id board.workPlan.proposals of
+                    Nothing ->
+                        Html.text ""
+
+                    Just proposal ->
+                        reviewPanel user board review proposal
+
+            Nothing ->
+                Html.text ""
+        ]
+
+
+reviewPanel : User -> Board -> Review -> W.Proposal -> Html Msg
+reviewPanel user board review proposal =
+    Html.div [ A.class "work-review" ]
+        [ Html.h4 [ A.class "font-semibold" ] [ Html.text ("Revisar " ++ proposal.id ++ " · conjunto completo") ]
+        , Html.p [] [ Html.text "El calendario muestra la propuesta junto a lo confirmado. Elige qué bloque reubicar y su destino. La aceptación guarda todo el conjunto o conserva toda la agenda si persiste un conflicto." ]
+        , Html.ul [] (List.map (\edit -> Html.li [] [ Html.text (editLabel board edit) ]) proposal.edits)
+        , if board.revision /= review.revision then
+            Html.p [ A.class "work-error", A.attribute "role" "status" ] [ Html.text "El tablero cambió durante esta revisión. Cierra y vuelve a revisar antes de aceptar." ]
+
+          else
+            Html.text ""
+        , if user == UserOne then
+            Html.div []
+                [ Html.div [ A.class "work-form" ]
+                    [ field "Trabajo que deseas reubicar" (Html.select [ E.onInput ReviewWork ] (option "" (review.work == "") "Elige el trabajo" :: (Dict.values (reviewPlan board review).works |> List.filter (\work -> work.status == W.Open) |> List.map (\work -> option work.id (review.work == work.id) work.title))))
+                    , field "Bloque que deseas mover"
+                        (Html.select [ E.onInput ReviewBlock ]
+                            (option "" (review.block == "") "Elige el bloque"
+                                :: (Dict.get review.work (reviewPlan board review).works
+                                        |> Maybe.map .blocks
+                                        |> Maybe.withDefault []
+                                        |> List.filterMap
+                                            (\block ->
+                                                case block.state of
+                                                    W.Scheduled slot ->
+                                                        Just (option block.id (review.block == block.id) (WorkDate.iso slot.day ++ " " ++ W.slotLabel slot.index))
+
+                                                    W.Unscheduled ->
+                                                        Just (option block.id (review.block == block.id) ("Por agendar · " ++ block.id))
+
+                                                    W.Realized _ _ ->
+                                                        Nothing
+                                            )
+                                   )
+                            )
+                        )
+                    , field "Fecha de destino" (Html.input [ A.type_ "date", A.value review.day, E.onInput ReviewDate ] [])
+                    , field "Hora de destino" (slotSelect review.time ReviewTime)
+                    , button AddResolution "work-button" "Añadir reubicación al conjunto"
+                    ]
+                , Html.ul [] (List.map (\edit -> Html.li [] [ Html.text (editLabel board edit) ]) review.moves)
+                , Html.div [ A.class "work-actions" ] [ button ClearResolutions "work-button" "Limpiar reubicaciones", button Accept "work-primary" "Aceptar conjunto completo", button (Reject proposal.id) "work-danger" "Rechazar conjunto", button Cancel "work-button" "Cerrar revisión" ]
+                ]
+
+          else
+            Html.p [ A.class "work-muted" ] [ Html.text "Rolo confirma o rechaza este conjunto." ]
+        ]
+
+
+
+-- Include stable proposed work ids so Rolo can move either side of a conflict.
+
+
+reviewPlan : Board -> Review -> W.Model
+reviewPlan board review =
+    Dict.get review.id board.workPlan.proposals
+        |> Maybe.andThen (\proposal -> W.preview proposal board.workPlan |> Result.toMaybe)
+        |> Maybe.withDefault board.workPlan
+
+
+editLabel : Board -> W.Edit -> String
+editLabel board edit =
+    let
+        title ref =
+            Dict.get ref.id board.workPlan.works |> Maybe.map .title |> Maybe.withDefault ref.id
+
+        at slot =
+            WorkDate.iso slot.day ++ " " ++ W.slotLabel slot.index
+    in
+    case edit of
+        W.Create fields ->
+            "Crear «" ++ fields.title ++ "» · " ++ String.fromInt fields.count ++ " bloques · " ++ parentLabel board fields.link
+
+        W.CreateAt fields slot ->
+            "Crear «" ++ fields.title ++ "» en " ++ at slot ++ " · " ++ parentLabel board fields.link
+
+        W.Update ref value link ->
+            "Editar «" ++ title ref ++ "» → «" ++ value ++ "» · " ++ parentLabel board link
+
+        W.Schedule ref slot ->
+            "Agendar «" ++ title ref ++ "» desde " ++ at slot
+
+        W.Move ref block slot ->
+            "Mover «" ++ title ref ++ "» (" ++ block ++ ") a " ++ at slot
+
+        W.MoveToDate ref block day ->
+            "Mover «" ++ title ref ++ "» (" ++ block ++ ") al primer horario libre del " ++ WorkDate.iso day
+
+        W.Unschedule ref block ->
+            "Devolver bloque de «" ++ title ref ++ "» (" ++ block ++ ") a por agendar"
+
+        W.Delete ref ->
+            "Borrar «" ++ title ref ++ "» conservando lo realizado"
+
+
+parentLabel : Board -> W.Link -> String
+parentLabel board link =
+    links board |> List.filter (\snapshot -> snapshot.link == link) |> List.head |> Maybe.map .title |> Maybe.withDefault ("Relación histórica " ++ W.linkId link)
+
+
+legend : Html Msg
+legend =
+    Html.div [ A.class "work-legend", A.attribute "aria-label" "Colores de actividad realizada" ]
+        (List.map (\color -> Html.span [] [ Html.i [ A.class ("work-color-mark " ++ colorClass color) ] [], Html.text (colorLabel color) ]) [ W.VentexOpportunity, W.VentexResponsibility, W.ContractorOpportunity, W.ContractorResponsibility, W.ProcessColor ])
+
+
+colorClass : W.Color -> String
+colorClass color =
+    case color of
+        W.VentexOpportunity ->
+            "work-color-1"
+
+        W.VentexResponsibility ->
+            "work-color-2"
+
+        W.ContractorOpportunity ->
+            "work-color-3"
+
+        W.ContractorResponsibility ->
+            "work-color-4"
+
+        W.ProcessColor ->
+            "work-color-5"
+
+
+colorLabel : W.Color -> String
+colorLabel color =
+    case color of
+        W.VentexOpportunity ->
+            "Oportunidad Ventex"
+
+        W.VentexResponsibility ->
+            "Responsabilidad Ventex"
+
+        W.ContractorOpportunity ->
+            "Oportunidad Contratista"
+
+        W.ContractorResponsibility ->
+            "Responsabilidad Contratista"
+
+        W.ProcessColor ->
+            "Proceso"
+
+
+field : String -> Html Msg -> Html Msg
+field label control =
+    Html.label [ A.class "work-field" ] [ Html.span [] [ Html.text label ], control ]
+
+
+button : Msg -> String -> String -> Html Msg
+button msg class label =
+    Html.button [ A.type_ "button", A.class class, E.onClick msg ] [ Html.text label ]
+
+
+icon : Msg -> String -> String -> Html Msg
+icon msg label glyph =
+    Html.button [ A.type_ "button", A.class "work-icon", A.title label, A.attribute "aria-label" label, E.onClick msg ] [ Html.text glyph ]
+
+
+option : String -> Bool -> String -> Html Msg
+option value selected label =
+    Html.option [ A.value value, A.selected selected ] [ Html.text label ]
+
+
+timeSelect : String -> (String -> Msg) -> Html Msg
+timeSelect value toMsg =
+    Html.select [ E.onInput toMsg ]
+        (option "first" (value == "first") "Primer horario libre" :: List.map (\index -> option (String.fromInt index) (value == String.fromInt index) (W.slotLabel index)) (List.range 0 31))
+
+
+slotSelect : String -> (String -> Msg) -> Html Msg
+slotSelect value toMsg =
+    Html.select [ E.onInput toMsg ]
+        (List.map (\index -> option (String.fromInt index) (value == String.fromInt index) (W.slotLabel index)) (List.range 0 31))
+
+
+mealLabel : List Int -> String
+mealLabel meal =
+    case ( List.minimum meal, List.maximum meal ) of
+        ( Just start, Just end ) ->
+            W.slotLabel start ++ "–" ++ endLabel (end + 1)
+
+        _ ->
+            "Sin bloqueo"
+
+
+endLabel : Int -> String
+endLabel index =
+    if index == 32 then
+        "23:00"
+
+    else
+        W.slotLabel index
+
+
+toDate : Day -> Date
+toDate day =
+    Date.fromIsoString (WorkDate.iso day) |> Result.withDefault (Date.fromCalendarDate 1970 Time.Jan 1)
+
+
+toDay : Date -> Day
+toDay date =
+    WorkDate.parse (Date.toIsoString date) |> Maybe.withDefault (WorkDate.today 0)
+
+
+monthLabel : Time.Month -> String
+monthLabel month =
+    case month of
+        Time.Jan ->
+            "Enero"
+
+        Time.Feb ->
+            "Febrero"
+
+        Time.Mar ->
+            "Marzo"
+
+        Time.Apr ->
+            "Abril"
+
+        Time.May ->
+            "Mayo"
+
+        Time.Jun ->
+            "Junio"
+
+        Time.Jul ->
+            "Julio"
+
+        Time.Aug ->
+            "Agosto"
+
+        Time.Sep ->
+            "Septiembre"
+
+        Time.Oct ->
+            "Octubre"
+
+        Time.Nov ->
+            "Noviembre"
+
+        Time.Dec ->
+            "Diciembre"
+
+
+weekdayLabel : Time.Weekday -> String
+weekdayLabel weekday =
+    case weekday of
+        Time.Mon ->
+            "Lun"
+
+        Time.Tue ->
+            "Mar"
+
+        Time.Wed ->
+            "Mié"
+
+        Time.Thu ->
+            "Jue"
+
+        Time.Fri ->
+            "Vie"
+
+        Time.Sat ->
+            "Sáb"
+
+        Time.Sun ->
+            "Dom"

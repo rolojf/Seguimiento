@@ -2,11 +2,10 @@
 
 ## Disponibilidad y alcance
 
-La lectura y las cinco escrituras están **implementadas y comprobadas localmente,
-pero no desplegadas ni activadas con credenciales reales**. `Env.apiReadKeyHash` y `Env.apiWriteKeyHash` están vacíos: toda
+La API está **implementada localmente, sin despliegue ni activación con credenciales reales**. Las tres consultas y cinco escrituras anteriores se comprobaron por HTTP local; Trabajo Profundo amplía el contrato con una consulta y una escritura de propuestas. Esta ampliación está compilada; los recorridos de interfaz y sus límites se registran en [PLAN.md](../PLAN.md). `Env.apiReadKeyHash` y `Env.apiWriteKeyHash` están vacíos: toda
 petición que llegue al handler se rechaza hasta configurar una credencial con
 autorización del usuario. Esta guía describe el código actual de `src/BoardApi.elm`,
-`src/RPC.elm`, `src/Access.elm` y `src/Backend.elm`, no un servicio público disponible.
+`src/RPC.elm`, `src/Access.elm`, `src/WorkApi.elm`, `src/WorkCodec.elm` y `src/Backend.elm`, no un servicio público disponible.
 Los ejemplos contienen datos e identificadores ficticios.
 
 **La comprobación HTTP local acordada está satisfecha con el contrato
@@ -29,7 +28,7 @@ backend. Sí devuelve los campos históricos conservados dentro de los registros
 
 La credencial de lectura solo permite consultas. Una credencial de escritura
 separada permite además crear pendientes, procesos y oportunidades/responsabilidades,
-completar pendientes y sugerir completado de oportunidades. No permite elegir
+completar pendientes, sugerir completado de oportunidades y proponer cambios de Trabajo Profundo. Estas propuestas solo alteran la agenda confirmada cuando Rolo acepta el conjunto desde el tablero. No permite elegir
 actor, aprobar ni confirmar revisiones. Los cierres finales de procesos y
 oportunidades siguen reservados a Rolo desde el tablero; aprobaciones y revisiones
 también se resuelven allí conforme a sus reglas.
@@ -42,7 +41,7 @@ incluso para consultas sin filtros (`{}`). No usar GET ni filtros en la URL.
 
 **Usar un único segmento de endpoint tras `/_r/`, no subrutas REST.** El transporte
 local solo entregó al handler el primer segmento: una subruta podía interpretarse
-como consulta en lugar de escritura. Las cinco rutas de escritura usan nombres
+como consulta en lugar de escritura. Las rutas de escritura usan nombres
 de un solo segmento. No asumir que se conservan segmentos adicionales ni que hay
 enrutamiento REST general.
 
@@ -56,7 +55,9 @@ enrutamiento REST general.
 | `POST /_r/pendientes` | Tareas pendientes; excluye separadores. |
 | `POST /_r/procesos` | Procesos con actividades, responsables, revisiones, notas, avance y pendientes vinculados. |
 | `POST /_r/oportunidades` | Oportunidades y responsabilidades, con valoraciones, notas, fuente y sugerencias. |
-| `POST /_r/crear-pendiente` | Crear un pendiente independiente como Dot. |
+| `POST /_r/trabajo-profundo` | Trabajos, propuestas, relaciones e intervalos disponibles. |
+| `POST /_r/proponer-trabajo` | Proponer un conjunto de cambios para que lo revise Rolo. |
+| `POST /_r/crear-pendiente` | Crear un pendiente como Dot, con relación opcional. |
 | `POST /_r/completar-pendiente` | Solicitar el estado completado de un pendiente existente. |
 | `POST /_r/crear-proceso` | Crear un proceso de la plantilla elegida. |
 | `POST /_r/crear-oportunidad` | Crear una oportunidad o responsabilidad. |
@@ -135,13 +136,11 @@ snapshot local. No iniciar ni detener servidores del usuario sin autorización.
 Estos pasos no configuran secretos ni activan la API en producción. Las
 comprobaciones de escritura se realizaron en otra copia privada.
 
-El nuevo mensaje `ApplyApiWrite` cambia los tipos: antes de publicar hay que
-comprobar la instantánea de destino y la migración **V3 pendiente**, conservando
-sus conversiones y datos; no sustituirla por un reinicio. Rolo aún no hizo push
-a Lamdera ni aplicó esa migración. Los controles de snapshot local y la
-migración de producción son independientes.
+El 29 de octubre de 2026 se confirmó **V3 publicada** mediante el metadato público del destino. `lamdera check` validó la migración V3→V4 y la configuración con salida 0; el commit autorizado `4ac86d3` contiene migración e instantáneas V4. Conserva los datos de V3 e inicializa la planificación vacía. Las migraciones V2/V3 se conservan y V4 todavía no se ha aplicado en producción. Los controles de snapshot local y la migración de producción son independientes. El [registro de preparación](plan_context/trabajo-profundo-diseno.md#preparación-de-evergreen-y-lamdera-check) detalla los avisos y pasos restantes.
 
 ## Consultas: opciones y valores por defecto
+
+Esta sección y la paginación común describen `pendientes`, `procesos` y `oportunidades`. Trabajo Profundo usa el [contrato específico](#trabajo-profundo-consulta-y-propuestas) descrito más abajo.
 
 Todos los campos del objeto raíz son opcionales; `{}` es una consulta válida.
 Omitir un campo aplica su valor por defecto; `null` no equivale a omitirlo.
@@ -305,8 +304,7 @@ Los campos comunes son los del ejemplo anterior: `id`, `titulo`, `creadoEn` y
 
 `origen` es `{"tipo":"independiente"}` o
 `{"tipo":"actividad-proceso","procesoId":"proceso-demo-1","actividadId":"actividad-demo-1"}`.
-El vínculo se identifica por estos IDs, no por el título. El descarte y la
-ubicación son dimensiones separadas de `estado`.
+El vínculo se identifica por estos IDs, no por el título. `relacion` es `null` o una relación `{"tipo":"oportunidad","id":"oportunidad-demo-1"}` / `{"tipo":"proceso","id":"proceso-demo-1"}`. Oportunidades y responsabilidades comparten `tipo:"oportunidad"`. En copias de actividades se deriva del proceso de `origen`; una relación opcional no reemplaza ese origen ni su sincronización. El descarte y la ubicación son dimensiones separadas de `estado`.
 
 ### Proceso y actividad
 
@@ -414,22 +412,102 @@ global entera del sobre. `ubicacion` es `tablero` o `box`.
 Una sugerencia no es cierre ni aprobación. Descartados y completados devuelven
 la sugerencia en `false`.
 
+## Trabajo Profundo: consulta y propuestas
+
+El actor sigue siendo Dot y el responsable de todo trabajo es Rolo. No hay operaciones API para realizar bloques, terminar trabajos, cambiar bloqueos o comida, aceptar o rechazar propuestas. Solo Rolo hace esas acciones desde el tablero. Las propuestas se guardan separadas de la agenda confirmada y se revisan completas.
+
+### Consulta `POST /_r/trabajo-profundo`
+
+Cuerpo `{}` válido. Estos campos son opcionales y se rechazan los desconocidos; `null` no equivale a omitir. No admite `pagina` ni los filtros de los otros recursos.
+
+| Campo | Contenido | Por defecto |
+| --- | --- | --- |
+| `id` | String; coincidencia exacta con el ID del trabajo. | Sin filtro. |
+| `estado` | `abiertos`, `terminados`, `borrados`, `todos`. | `abiertos`. |
+| `desde`, `hasta` | Fechas civiles ISO reales `AAAA-MM-DD`, ambas juntas; extremos incluidos, entre 1 y 366 días. | Sin disponibilidad por fechas. |
+| `desplazamiento` | Entero ≥ 0; si es mayor que 0 requiere `revision`. | `0`. |
+| `limite` | Entero de 1 a 200. | `50`. |
+| `revision` | Revisión global observada; debe coincidir con la actual, incluso en la primera página. | Sin precondición para la primera página. |
+
+`id` y `estado` filtran trabajos; `desde`/`hasta` solo seleccionan fechas de disponibilidad. **No recortan los bloques de los trabajos, las propuestas ni las relaciones devueltas.** Los trabajos se ordenan por la clave string de su ID; el límite solo afecta a `trabajos`. Las listas `propuestas` y `relaciones` siempre se devuelven completas.
+
+La respuesta contiene `version:1`, `revision`, `responsable:"rolo"`, `minutosTrabajo:20`, `minutosDescanso:10`, `total`, `desplazamiento`, `siguiente`, `trabajos`, `propuestas`, `relaciones` y `disponibilidad`. `siguiente` es el siguiente desplazamiento entero o `null`, **no un objeto cursor**. Para continuar, conservar filtros y límite y enviar ese entero como `desplazamiento` junto a la `revision` observada. Reiniciar si cambia el tablero; este endpoint devuelve `400 consulta_invalida` para una revisión obsoleta, no `409 pagina_obsoleta`.
+
+Un trabajo contiene `id`, `titulo`, `relacion`, `version`, `estado` (`abierto`, `terminado`, `borrado`), `bloques` y `porAgendar` calculado. Cada bloque tiene `id` y una de estas formas:
+
+```json
+{"id":"work-demo-block-1","estado":"por-agendar"}
+```
+
+```json
+{"id":"work-demo-block-2","estado":"agendado","horario":{"fecha":"2026-11-02","hora":"09:00"}}
+```
+
+```json
+{"id":"work-demo-block-3","estado":"realizado","horario":{"fecha":"2026-10-28","hora":"09:30"},"historial":{"relacion":{"tipo":"oportunidad","id":"oportunidad-demo-1"},"titulo":"Padre ficticio al realizar","color":"ventex-oportunidad"}}
+```
+
+Una relación es `{"tipo":"oportunidad","id":"…"}` (también para responsabilidades) o `{"tipo":"proceso","id":"…"}`. Un historial y cada elemento de `relaciones` contienen `relacion`, `titulo` y `color`: `ventex-oportunidad`, `ventex-responsabilidad`, `contratista-oportunidad`, `contratista-responsabilidad` o `proceso`. El historial fija esos datos al realizar el bloque y se conserva al borrar el trabajo o permitir el borrado del padre.
+
+Cada fecha de `disponibilidad` contiene `fecha`, `bloqueados` (lista de horas), `libres` (lista de horas) y `propuestas` (objetos `id`, `titulo`, `horario`). Los horarios civiles válidos son `07:00`, `07:30`, …, `22:30`, en la referencia fija UTC−06:00 de Rolo, sin conversión por dispositivo. Comida, bloqueos, bloques confirmados y propuestas visibles excluyen horas de `libres`. Una propuesta visible puede señalar también el origen de un movimiento, edición o borrado; no equivale a una reserva confirmada. Sin rango, `disponibilidad` es `[]`.
+
+### Propuesta `POST /_r/proponer-trabajo`
+
+Requiere la credencial de escritura existente. Cuerpo exacto: `revisionEsperada` (entero ≥ 0 de una consulta reciente) y `cambios` (entre 1 y 100 ediciones). Se rechazan campos desconocidos tanto en la raíz como en cada edición, relación y horario.
+
+Todas las operaciones salvo `crear` llevan `id` y `version` del **trabajo** consultado. `bloqueId` identifica un bloque de ese trabajo. Si varias ediciones afectan al mismo trabajo en un conjunto, todas usan su versión inicial observada; no adivinar versiones intermedias.
+
+| `tipo` | Campos obligatorios además de `tipo` |
+| --- | --- |
+| `crear` | `titulo`, `relacion`, `bloquesPrevistos` (entero de 1 a 1000); `horario` (`fecha`, `hora`) opcional para proponer la creación y programación juntas. |
+| `editar` | `id`, `version`, `titulo`, `relacion` (edición completa de ambos campos). |
+| `agendar` | `id`, `version`, `horario` (`fecha`, `hora`); coloca consecutivamente lo que estaba por agendar. |
+| `mover` | `id`, `version`, `bloqueId`, `horario` (`fecha`, `hora`). |
+| `mover-fecha` | `id`, `version`, `bloqueId`, `fecha`; busca el primer hueco de esa fecha. |
+| `desagendar` | `id`, `version`, `bloqueId`. |
+| `borrar` | `id`, `version`. |
+
+IDs y títulos deben contener texto; los títulos admiten hasta 90 caracteres. `version` es un entero ≥ 0. Las fechas y horas usan el formato anterior. El backend comprueba las reglas de dominio al aplicar la escritura diferida: el handler puede reconocer con 202 un conjunto que después se rechaza, por ejemplo por versiones internas, vínculos o superposición de propuestas visibles.
+
+Ejemplo ficticio de alta propuesta, sin reservar fechas:
+
+```json
+{"revisionEsperada":42,"cambios":[{"tipo":"crear","titulo":"Preparar revisión ficticia","relacion":{"tipo":"oportunidad","id":"oportunidad-demo-1"},"bloquesPrevistos":3}]}
+```
+
+Con `horario`, la misma operación crea y coloca los bloques consecutivos desde esa celda. Si el inicio está bloqueado, se rechaza completa; los bloques que no caben después del primero quedan por agendar. La proyección de Dot puede mostrar empalmes con reservas confirmadas, que Rolo debe resolver antes de aceptar. Omitir `horario` conserva el alta sin agenda; `null` no es un horario válido.
+
+```json
+{"revisionEsperada":42,"cambios":[{"tipo":"crear","titulo":"Preparar revisión ficticia","relacion":{"tipo":"oportunidad","id":"oportunidad-demo-1"},"bloquesPrevistos":3,"horario":{"fecha":"2026-11-02","hora":"09:00"}}]}
+```
+
+Ejemplo ficticio para proponer una reubicación:
+
+```json
+{"revisionEsperada":42,"cambios":[{"tipo":"mover","id":"work-7","version":2,"bloqueId":"work-7-block-1","horario":{"fecha":"2026-11-02","hora":"09:00"}}]}
+```
+
+El acuse usa el sobre común con `operacion:"proponer-trabajo"`, `recurso:"trabajo-profundo"` e `id:null`. **202 no confirma almacenamiento ni aprobación de Rolo.** Después consultar `trabajo-profundo`: una propuesta almacenada contiene `id`, `revision` de origen, `nextId` y `cambios`. `nextId` es la semilla reservada de los trabajos nuevos para su proyección estable, no un campo admitido en esta escritura ni un ID de solicitud HTTP. Aceptar o rechazar elimina la propuesta pendiente; no hay historial API de decisiones ni endpoint de estado de solicitudes.
+
+Rolo acepta o rechaza todo el conjunto y resuelve conflictos antes de confirmar. Se revalidan la revisión actual, versiones de trabajos y agenda final; un fallo conserva todo el estado anterior. Los bloques realizados no se mueven ni se inventan mediante propuestas. Tras una respuesta perdida, mantener revisión y versiones originales al reintentar; no renovarlas automáticamente ni deducir éxito solo del título o de una consulta vacía.
+
 ## Escrituras: contrato y recepción diferida
 
 Todas requieren un objeto JSON con `revisionEsperada` (entero ≥ 0), tomado del
 sobre de una consulta reciente. No hay valor por defecto para campos obligatorios.
 Los tipos y strings son cerrados y sensibles a mayúsculas; se rechazan campos
-desconocidos, tipos incorrectos y `null`, también en opcionales. No se aceptan
+desconocidos y tipos incorrectos. `null` solo se admite en la relación opcional de `crear-pendiente`. En las cinco escrituras anteriores no se aceptan
 actor, claves en el cuerpo, ID de alta, fechas de modificación, estado inicial,
 ubicación, orden, separadores, origen ni IDs de actividad.
 
 | Ruta bajo `/_r/` | Obligatorios además de `revisionEsperada` | Opcionales y valores por defecto |
 | --- | --- | --- |
-| `crear-pendiente` | `titulo`: string; `responsable`: `rolo`, `dot` u `otros`. | Ninguno. |
+| `crear-pendiente` | `titulo`: string; `responsable`: `rolo`, `dot` u `otros`. | `relacion`: objeto de relación de Trabajo Profundo o `null`; por defecto sin relación. |
 | `completar-pendiente` | `id`: string no vacío ni solo espacios (coincidencia exacta, sin recortar); `version`: entero ≥ 0 del registro consultado. | Ninguno. |
 | `crear-proceso` | `cliente`: string; `tipo`: `nueva-oti` o `entregas`; `fechaInicio`: string de fecha real `AAAA-MM-DD`. | `contexto`: string, `""`. |
 | `crear-oportunidad` | `titulo`: string; `categoria`: `ventex` o `contratista`; `tipo`: `oportunidad` o `responsabilidad`; `facilidad`, `cercania`, `potencial`: enteros de 1 a 5. | `notas`, `fuente`: strings, `""`; `propuesta`: booleano, `false`. |
 | `sugerir-completado` | `id` y `version`, con los mismos tipos que al completar pendientes. | Ninguno. |
+| `proponer-trabajo` | `cambios`: lista cerrada descrita en Trabajo Profundo. | Ninguno. |
 
 Títulos y cliente deben contener texto no vacío tras quitar espacios y admitir
 como máximo 90 caracteres en el valor original. `contexto` admite 240; `notas` y
@@ -440,7 +518,7 @@ valoraciones. `fechaInicio` es un dato del proceso, no el reloj de creación.
 ### Reglas conservadas como Dot
 
 - Las altas quedan en el tablero, no en Box, con versión inicial `1`; el backend
-  asigna ID y fechas al aplicar. El pendiente nuevo es independiente, al final
+  asigna ID y fechas al aplicar. El pendiente nuevo conserva origen independiente aunque tenga relación opcional, al final
   del orden de su responsable, y requiere aprobación de **Rolo** para cualquiera
   de los tres responsables. La oportunidad/responsabilidad nace activa, sin
   sugerencia de completado y con revisión humana pendiente de Rolo, incluso si
@@ -453,12 +531,13 @@ valoraciones. `fechaInicio` es un dato del proceso, no el reloj de creación.
 - Se conservan texto, responsable, orden y vínculos del pendiente existente.
   El cumplimiento vinculado no termina la parte del proceso hasta su confirmación
   definitiva; no se modifican directamente casillas, notas ni revisiones del proceso.
-  Box no equivale a completar: hay que reactivar en el tablero antes de modificar.
+  Por esta API, un registro en Box requiere reactivarse antes de modificarlo o completarlo.
+  El tablero visual sí permite completar directamente desde Box, conservando su ubicación.
   Los descartados deben restaurarse; procesos completados siguen siendo de consulta.
 - Sugerir solo marca la sugerencia de un registro activo del tablero, sin confirmar
   su revisión humana ni completarlo. No se puede sugerir en Box, descartados o
   completados. No hay ruta para retirar la sugerencia, reabrir, aprobar, reconocer
-  avisos, enviar actividades a Pendientes, mover a Box ni borrar. Solo Rolo puede
+  avisos, enviar actividades a Pendientes, mover a Box ni borrar pendientes, procesos u oportunidades por API. El borrado de un trabajo solo puede proponerse para revisión de Rolo. Solo Rolo puede
   cerrar definitivamente procesos y oportunidades conforme a sus restricciones.
 
 ### HTTP 202 no significa guardado
@@ -498,8 +577,9 @@ revisión posterior. Las parejas `operacion`/`recurso` son:
 | `crear-proceso` | `crear-proceso` | `procesos` | `null` |
 | `crear-oportunidad` | `crear-oportunidad` | `oportunidades` | `null` |
 | `sugerir-completado` | `sugerir-completado` | `oportunidades` | ID existente enviado. |
+| `proponer-trabajo` | `proponer-trabajo` | `trabajo-profundo` | `null` |
 
-En las altas **no se reserva ni predice un identificador**: `id:null` no permite
+En `crear-pendiente`, `crear-proceso` y `crear-oportunidad` **no se reserva ni predice un identificador**: `id:null` no permite
 consultar un alta concreta. En completar/sugerir, el ID es del registro, no de la
 solicitud. No hay identificadores ni historial persistente de solicitudes ni
 endpoint de estado de solicitudes. El acuse no es un recibo de aplicación.
@@ -508,7 +588,7 @@ endpoint de estado de solicitudes. El acuse no es un recibo de aplicación.
 
 - `revision` entera del sobre de consulta es **global del tablero**; cualquier
   comando aceptado la incrementa, incluso en otra sección. Es la que se envía
-  como `revisionEsperada` en las cinco escrituras y la que protege los cursores.
+  como `revisionEsperada` en todas las escrituras y la que protege los cursores.
 - `version` del registro cambia con sus ediciones; completar y sugerir exigen la
   observada junto con su ID. No sustituye a la revisión global. Las altas no
   llevan versión de registro. `version:1` del sobre es otra cosa: el contrato API.
@@ -740,7 +820,7 @@ para cualquier fallo de infraestructura.
 
 ### Comprobación local y limitación del transporte
 
-La aplicación y la migración V3 compilaron en modo normal y optimizado. Durante la
+En la fase anterior, la aplicación y la migración V3 compilaron en modo normal y optimizado. Durante esa
 implementación se completó la comprobación HTTP acordada en una copia privada con
 datos ficticios, `BodyJson` y Lamdera 1.4.0:
 
@@ -773,6 +853,8 @@ descartadas son antecedentes del ajuste aprobado, no un bloqueo actual del
 contrato simplificado. La cronología detallada está en
 [acceso-llm.md](plan_context/acceso-llm.md); las fuentes oficiales figuran abajo.
 
+La ampliación de Trabajo Profundo y la candidata V4 compilaron localmente; los resultados de Playwright se registran en [PLAN.md](../PLAN.md). Los resultados HTTP anteriores no acreditan automáticamente las dos rutas nuevas.
+
 Esta comprobación local no es una suite completa, no verifica producción ni
 implica una actualización del compilador. No se ha desplegado la API ni activado
 credenciales reales. Publicar y configurar secretos requieren autorización separada.
@@ -780,8 +862,8 @@ credenciales reales. Publicar y configurar secretos requieren autorización sepa
 ## Referencias y procedencia
 
 El contrato operativo lo definen [BoardApi.elm](../src/BoardApi.elm),
-[RPC.elm](../src/RPC.elm), [Access.elm](../src/Access.elm) y
-[Backend.elm](../src/Backend.elm).
+[RPC.elm](../src/RPC.elm), [Access.elm](../src/Access.elm),
+[Backend.elm](../src/Backend.elm), [WorkApi.elm](../src/WorkApi.elm), [WorkCodec.elm](../src/WorkCodec.elm) y [WorkPlan.elm](../src/WorkPlan.elm).
 Las [notas de planificación](plan_context/acceso-llm.md) y el
 [contrato de firmas de escritura](plan_context/api-escritura-firmas.md) conservan
 el diseño y sus etapas históricas; no sustituyen esta guía ni los nombres del código.

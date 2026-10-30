@@ -6,6 +6,9 @@ import Domain exposing (..)
 import Json.Decode as D exposing (Decoder)
 import Json.Encode as E
 import Set exposing (Set)
+import WorkCodec
+import WorkDate
+import WorkPlan
 
 
 formatName : String
@@ -15,7 +18,7 @@ formatName =
 
 formatVersion : Int
 formatVersion =
-    5
+    6
 
 
 singleOwnerVersion : Int
@@ -58,6 +61,7 @@ type RowFormat
     | CurrentRows
     | MultiOwnerRows
     | BoxRows
+    | WorkRows
 
 
 decode : String -> Result String ( Board, Archive )
@@ -71,7 +75,10 @@ backupDecoder =
         |> D.andThen
             (\( format, version ) ->
                 if format == formatName && version == formatVersion then
-                    currentBackup BoxRows (rows (pendingDecoder BoxRows pendingContent) |> verified validPendingOrder)
+                    currentBackup WorkRows (boxPendingRows WorkRows)
+
+                else if format == formatName && version == 5 then
+                    currentBackup BoxRows (boxPendingRows BoxRows)
 
                 else if format == formatName && version == 4 then
                     currentBackup MultiOwnerRows (rows (pendingDecoder MultiOwnerRows pendingContent) |> verified validPendingOrder)
@@ -125,10 +132,18 @@ currentBackup rowFormat pendingRows =
 
 tablesDecoder : RowFormat -> Decoder (Dict String Pending) -> Decoder ( Board, Archive )
 tablesDecoder rowFormat pendingRows =
-    strict [ "checks", "opportunities", "pending", "processes", "process_snapshots" ]
+    strict
+        ([ "checks", "opportunities", "pending", "processes", "process_snapshots" ]
+            ++ (if rowFormat == WorkRows then
+                    [ "work_plan", "pending_links" ]
+
+                else
+                    []
+               )
+        )
         []
-        (D.map5
-            (\checks opportunities pending processes snapshots ->
+        (D.map7
+            (\checks opportunities pending processes snapshots workPlan pendingLinks ->
                 let
                     ids =
                         Set.fromList (Dict.keys opportunities ++ Dict.keys pending ++ Dict.keys processes)
@@ -139,6 +154,8 @@ tablesDecoder rowFormat pendingRows =
                   , nextId = nextSequence ids
                   , revision = 0
                   , pendingOrderRevision = 0
+                  , workPlan = workPlan
+                  , pendingLinks = pendingLinks
                   }
                 , Archive checks snapshots
                 )
@@ -148,10 +165,22 @@ tablesDecoder rowFormat pendingRows =
             (D.field "pending" pendingRows)
             (D.field "processes" (rows (processDecoder rowFormat)))
             (D.field "process_snapshots" (archiveRows snapshotDecoder))
+            (if rowFormat == WorkRows then
+                D.field "work_plan" WorkCodec.modelDecoder
+
+             else
+                D.succeed WorkPlan.empty
+            )
+            (if rowFormat == WorkRows then
+                D.field "pending_links" (D.dict WorkCodec.linkDecoder)
+
+             else
+                D.succeed Dict.empty
+            )
             |> verified
                 (\( board, _ ) ->
                     if hasLinks rowFormat then
-                        validateLinks board
+                        validateLinks board |> Result.andThen (\_ -> validateWork board)
 
                     else
                         Ok ()
@@ -161,12 +190,12 @@ tablesDecoder rowFormat pendingRows =
 
 hasLinks : RowFormat -> Bool
 hasLinks format =
-    format == MultiOwnerRows || format == BoxRows
+    format == MultiOwnerRows || format == BoxRows || format == WorkRows
 
 
 locationFields : RowFormat -> List String
 locationFields format =
-    if format == BoxRows then
+    if format == BoxRows || format == WorkRows then
         [ "location" ]
 
     else
@@ -175,7 +204,7 @@ locationFields format =
 
 withLocation : RowFormat -> Decoder { a | location : Location } -> Decoder { a | location : Location }
 withLocation format decoder =
-    if format == BoxRows then
+    if format == BoxRows || format == WorkRows then
         D.map2 (\item location -> { item | location = location }) decoder (D.field "location" locationDecoder)
 
     else
@@ -536,6 +565,40 @@ reindexPending items =
         [ Rolando, Dot, Others ]
 
 
+
+-- Older Box exports did not reserve completed slots. Validate their original
+-- active order before reindexing; current reserved-slot exports stay unchanged.
+
+
+boxPendingRows : RowFormat -> Decoder (Dict String Pending)
+boxPendingRows format =
+    rows (pendingDecoder format pendingContent)
+        |> D.andThen
+            (\items ->
+                case validPendingOrder items of
+                    Ok () ->
+                        D.succeed items
+
+                    Err error ->
+                        case validOldBoxOrder items of
+                            Ok () ->
+                                D.succeed (reindexPending items)
+
+                            Err _ ->
+                                D.fail error
+            )
+
+
+validOldBoxOrder : Dict String Pending -> Result String ()
+validOldBoxOrder items =
+    validateOrder
+        (\owner ->
+            Dict.values items
+                |> List.filter (\item -> not item.deleted && not (pendingIsComplete item.fields.content) && item.fields.owner == owner)
+                |> List.sortBy .position
+        )
+
+
 validPendingOrder : Dict String Pending -> Result String ()
 validPendingOrder items =
     validateOrder (\owner -> orderedPending owner { empty | pending = items })
@@ -582,6 +645,9 @@ processDecoder format =
                     ( [ "status" ], optional "status" processStatus |> D.map (Maybe.withDefault ActiveProcess) )
 
                 BoxRows ->
+                    ( [ "status" ], D.field "status" processStatus )
+
+                WorkRows ->
                     ( [ "status" ], D.field "status" processStatus )
 
                 MultiOwnerRows ->
@@ -1337,6 +1403,10 @@ encode exportedAt board archive =
         ++ E.encode 0 (E.list encodePending (Dict.values board.pending))
         ++ ",\"processes\":"
         ++ E.encode 0 (E.list encodeProcess (Dict.values board.processes))
+        ++ ",\"work_plan\":"
+        ++ E.encode 0 (WorkCodec.model board.workPlan)
+        ++ ",\"pending_links\":"
+        ++ E.encode 0 (E.dict identity WorkCodec.link board.pendingLinks)
         ++ ",\"process_snapshots\":"
         ++ archive.snapshots
         ++ "}}"
@@ -1568,3 +1638,35 @@ encodeBool value =
          else
             0
         )
+
+
+validateWork : Board -> Result String ()
+validateWork board =
+    let
+        validPending ( id, link ) =
+            case Dict.get id board.pending of
+                Nothing ->
+                    False
+
+                Just pending ->
+                    pendingCompletion pending.fields.content
+                        /= Nothing
+                        && (case pending.origin of
+                                Standalone ->
+                                    True
+
+                                ProcessTask processId _ ->
+                                    link == WorkPlan.ProcessLink processId
+                           )
+                        && (pendingIsComplete pending.fields.content || List.any (\snapshot -> snapshot.link == link) (workLinks board))
+    in
+    if not (List.all validPending (Dict.toList board.pendingLinks)) then
+        Err "El respaldo contiene relaciones de pendientes no válidas."
+
+    else
+        case WorkDate.parse "2000-01-01" of
+            Nothing ->
+                Err "Fecha interna inválida."
+
+            Just day ->
+                WorkPlan.validate { actor = WorkPlan.Rolo, links = workLinks board, day = day, minute = 0, revision = board.revision } board.workPlan

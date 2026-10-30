@@ -127,6 +127,12 @@ route endpoint =
         "oportunidades" ->
             Ok (ReadRoute BoardApi.OpportunityEndpoint)
 
+        "trabajo-profundo" ->
+            Ok (ReadRoute BoardApi.WorkEndpoint)
+
+        "proponer-trabajo" ->
+            Ok (WriteRoute BoardApi.ProposeWorkEndpoint)
+
         "crear-pendiente" ->
             Ok (WriteRoute BoardApi.NewPendingEndpoint)
 

@@ -1,4 +1,4 @@
-module Box exposing (Msg(..), change, view)
+module Box exposing (Msg(..), Scope(..), change, view)
 
 import Dict
 import Domain exposing (Board, Change(..), Location(..), Ref, SaveState(..))
@@ -7,75 +7,68 @@ import Html.Attributes as A
 import Html.Events as E
 
 
+type Scope
+    = OpportunityBox
+    | PendingBox
+
+
 type Msg
-    = Toggle
-    | Opportunity Ref
+    = Opportunity Ref
     | Pending Ref
-    | All Int
+    | All Scope Int
 
 
 change : Msg -> Maybe Change
 change msg =
-    case msg of
-        Toggle ->
-            Nothing
+    Just
+        (case msg of
+            Opportunity reference ->
+                ReactivateOpportunity reference
 
-        Opportunity reference ->
-            Just (ReactivateOpportunity reference)
+            Pending reference ->
+                ReactivatePending reference
 
-        Pending reference ->
-            Just (ReactivatePending reference)
+            All OpportunityBox revision ->
+                ReactivateOpportunityBox revision
 
-        All revision ->
-            Just (ReactivateAll revision)
+            All PendingBox revision ->
+                ReactivatePendingBox revision
+        )
 
 
-view : Bool -> SaveState -> Board -> Html Msg
-view expanded state board =
+view : Scope -> SaveState -> Board -> Html Msg
+view scope state board =
     let
         opportunities =
-            Dict.values board.opportunities |> List.filter (\item -> item.location == InBox)
+            Dict.values board.opportunities
+                |> List.filter (\item -> item.location == InBox)
+                |> List.sortBy (\item -> ( item.createdAt, item.id ))
 
         pending =
             Dict.values board.pending |> List.filter (\item -> item.location == InBox) |> List.sortBy .position
 
-        count =
-            List.length opportunities + List.length pending
+        rows =
+            case scope of
+                OpportunityBox ->
+                    List.map
+                        (\item -> row state (Domain.kindLabel item.fields.kind ++ " · " ++ Domain.categoryLabel item.fields.category) item.fields.title (Opportunity (Domain.ref item)))
+                        opportunities
+
+                PendingBox ->
+                    List.map
+                        (\item -> row state ("Pendiente · " ++ Domain.ownerLabel item.fields.owner) (Domain.pendingTitle item.fields.content) (Pending (Domain.ref item)))
+                        pending
     in
-    Html.section [ A.class "rounded-xl border border-slate-200 bg-white p-4", A.attribute "aria-label" "Box" ]
-        [ Html.button
-            [ A.type_ "button"
-            , E.onClick Toggle
-            , A.attribute "aria-expanded"
-                (if expanded then
-                    "true"
+    Html.div [ A.class "space-y-4", A.attribute "aria-label" "Box de esta sección" ]
+        [ Html.p [ A.class "text-sm text-slate-600" ] [ Html.text "En espera. Conservan sus datos y su estado. Reactiva un elemento para editarlo o completarlo." ]
+        , if List.isEmpty rows then
+            Html.p [ A.class "text-base text-slate-500" ] [ Html.text "Box está vacío en esta sección." ]
 
-                 else
-                    "false"
-                )
-            , A.attribute "aria-controls" "box-items"
-            , A.disabled (state == Saving)
-            , A.class "font-semibold text-slate-900"
-            ]
-            [ Html.text ("▣ Box (" ++ String.fromInt count ++ ")") ]
-        , Html.div [ A.id "box-items", A.hidden (not expanded), A.class "mt-4 space-y-4" ]
-            [ Html.p [ A.class "text-sm text-slate-600" ] [ Html.text "En espera. Conservan sus datos y su estado; solo vuelven al tablero al reactivarlos." ]
-            , if count == 0 then
-                Html.p [ A.class "text-base text-slate-500" ] [ Html.text "Box está vacío." ]
-
-              else
-                Html.div [ A.class "space-y-4" ]
-                    [ action state (All board.revision) "Reactivar todos"
-                    , Html.ul [ A.class "grid gap-3 md:grid-cols-2" ]
-                        (List.map
-                            (\item -> row state (Domain.kindLabel item.fields.kind ++ " · " ++ Domain.categoryLabel item.fields.category) item.fields.title (Opportunity (Domain.ref item)))
-                            opportunities
-                            ++ List.map
-                                (\item -> row state ("Pendiente · " ++ Domain.ownerLabel item.fields.owner) (Domain.pendingTitle item.fields.content) (Pending (Domain.ref item)))
-                                pending
-                        )
-                    ]
-            ]
+          else
+            Html.div [ A.class "space-y-4" ]
+                [ action state (All scope board.revision) "Reactivar todos"
+                , Html.ul [ A.class "grid gap-3 md:grid-cols-2" ] rows
+                ]
         ]
 
 

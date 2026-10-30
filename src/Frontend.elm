@@ -208,10 +208,10 @@ updateFromBackend msg model =
                             else
                                 active.dashboard
                     in
-                    ( { model | login = SignedIn { data = data, dashboard = dashboard, work = Nothing } }, Cmd.none )
+                    ( { model | login = SignedIn { data = data, dashboard = Dashboard.reconcile data.board dashboard, work = Nothing } }, Cmd.map BoardMsg Dashboard.initCmd )
 
                 _ ->
-                    ( { model | login = SignedIn { data = data, dashboard = Dashboard.init, work = Nothing } }, Cmd.none )
+                    ( { model | login = SignedIn { data = data, dashboard = Dashboard.init, work = Nothing } }, Cmd.map BoardMsg Dashboard.initCmd )
 
         LoginRejected ->
             case model.login of
@@ -249,7 +249,7 @@ updateFromBackend msg model =
                                 else
                                     Dashboard.settle (Result.map (\_ -> ()) result) active.dashboard
                         in
-                        ( { model | login = SignedIn { received | work = Nothing, dashboard = dashboard } }, Cmd.none )
+                        ( { model | login = SignedIn { received | work = Nothing, dashboard = Dashboard.reconcile received.data.board dashboard } }, Cmd.none )
 
                     else
                         ( model, Cmd.none )
@@ -280,7 +280,7 @@ receiveBoard board active =
     in
     -- A late acknowledgement must not replace a newer shared snapshot.
     if board.revision >= data.board.revision then
-        { active | data = { data | board = board } }
+        { active | data = { data | board = board }, dashboard = Dashboard.reconcile board active.dashboard }
 
     else
         active
@@ -459,7 +459,7 @@ viewDashboard active =
                 [ Html.div [ Attr.class "flex flex-wrap items-center justify-between gap-4" ]
                     [ Html.div []
                         [ Html.h1 [ Attr.class "text-2xl font-bold tracking-tight" ] [ Html.text "Seguimiento" ]
-                        , Html.p [ Attr.class "mt-1 text-base text-slate-500" ] [ Html.text "Oportunidades, procesos y pendientes" ]
+                        , Html.p [ Attr.class "mt-1 text-base text-slate-500" ] [ Html.text "Oportunidades, procesos, pendientes y Trabajo Profundo" ]
                         ]
                     , Html.div [ Attr.class "flex flex-wrap items-center gap-3 text-base" ]
                         [ Html.span [ Attr.class "text-slate-600" ] [ Html.text (userLabel active.data.user) ]
@@ -468,9 +468,10 @@ viewDashboard active =
                     ]
                 , Html.div [ Attr.class "mt-5 flex flex-wrap items-center justify-between gap-3" ]
                     [ Html.nav [ Attr.attribute "aria-label" "Secciones del tablero", Attr.class "flex flex-wrap gap-4 text-base font-medium text-blue-700" ]
-                        [ Html.a [ Attr.href "#oportunidades" ] [ Html.text "Oportunidades" ]
-                        , Html.a [ Attr.href "#procesos" ] [ Html.text "Procesos" ]
-                        , Html.a [ Attr.href "#pendientes" ] [ Html.text "Pendientes" ]
+                        [ Html.a [ Attr.href "#section-map-heading", Events.onClick (BoardMsg (Dashboard.open Dashboard.MapSection)) ] [ Html.text "Oportunidades" ]
+                        , Html.a [ Attr.href "#section-process-heading", Events.onClick (BoardMsg (Dashboard.open Dashboard.ProcessSection)) ] [ Html.text "Procesos" ]
+                        , Html.a [ Attr.href "#section-pending-heading", Events.onClick (BoardMsg (Dashboard.open Dashboard.PendingSection)) ] [ Html.text "Pendientes" ]
+                        , Html.a [ Attr.href "#section-work-heading", Events.onClick (BoardMsg (Dashboard.open Dashboard.WorkSection)) ] [ Html.text "Trabajo Profundo" ]
                         ]
                     , Html.div [ Attr.class "flex flex-wrap gap-2" ]
                         [ Html.button

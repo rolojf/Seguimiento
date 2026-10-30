@@ -1,5 +1,6 @@
-module Opportunities exposing (Model, Msg, init, settle, update, view)
+module Opportunities exposing (Model, Msg, add, init, isAdd, selection, settle, update, view)
 
+import Box
 import Browser.Dom as Dom
 import Dict
 import Domain exposing (Board, Category(..), Change(..), CompletionProposal(..), Kind(..), Opportunity, OpportunityFields, Placement, Rating(..), Ref, Review(..), SaveState(..), Target(..), User(..))
@@ -29,6 +30,7 @@ type ViewStatus
     = ActiveOnly
     | CompletedOnly
     | DiscardedOnly
+    | BoxOnly
 
 
 type Panel
@@ -113,6 +115,7 @@ type Msg
     | FilterStatus ViewStatus
     | Select String
     | Add
+    | BoxAction Box.Msg
     | Edit String
     | Close
     | Escape
@@ -140,6 +143,34 @@ type Msg
     | EndDrag Int Point
     | CancelDrag
     | MoveKey String Direction Step
+
+
+add : Msg
+add =
+    Add
+
+
+isAdd : Msg -> Bool
+isAdd msg =
+    msg == Add
+
+
+
+-- Only an intentional detail click selects; dragging and editor actions do not.
+
+
+selection : Msg -> Model -> Maybe String
+selection msg model =
+    case msg of
+        Select id ->
+            if model.request == Idle && model.skipClick /= Just id then
+                Just id
+
+            else
+                Nothing
+
+        _ ->
+            Nothing
 
 
 init : Model
@@ -221,20 +252,24 @@ updateReady msg board model =
                 unchanged { model | panel = Detail id, error = Nothing, skipClick = Nothing }
 
         Add ->
-            ( { model
-                | panel =
-                    Editor New
-                        { blank
-                            | category = Maybe.withDefault Ventex model.category
-                            , kind = Maybe.withDefault OpportunityKind model.kind
-                        }
-                , status = ActiveOnly
-                , error = Nothing
-                , drag = Still
-              }
-            , Dom.focus "opportunity-title" |> Task.attempt (\_ -> Ignore)
-            , Nothing
-            )
+            if canAdd model then
+                ( { model
+                    | panel =
+                        Editor New
+                            { blank
+                                | category = Maybe.withDefault Ventex model.category
+                                , kind = Maybe.withDefault OpportunityKind model.kind
+                            }
+                    , status = ActiveOnly
+                    , error = Nothing
+                    , drag = Still
+                  }
+                , Dom.focus "opportunity-title" |> Task.attempt (\_ -> Ignore)
+                , Nothing
+                )
+
+            else
+                unchanged model
 
         Edit id ->
             case active id board of
@@ -299,6 +334,14 @@ updateReady msg board model =
 
         Confirm ref ->
             submit ChangeItem (ConfirmOpportunity ref) model
+
+        BoxAction action ->
+            case Box.change action of
+                Just change ->
+                    submit ChangeItem change model
+
+                Nothing ->
+                    unchanged model
 
         SendBox ref ->
             submit (BoxItem ref.id) (BoxOpportunity ref) model
@@ -700,8 +743,8 @@ keyboardPlacement direction step current =
             }
 
 
-view : SaveState -> User -> Board -> Model -> Html Msg
-view saveState user board model =
+view : SaveState -> User -> Board -> Maybe String -> Model -> Html Msg
+view saveState user board opportunityFilter model =
     let
         state =
             if saveState == Saving || model.request /= Idle then
@@ -723,6 +766,9 @@ view saveState user board model =
 
                         DiscardedOnly ->
                             Domain.opportunityDiscarded
+
+                        BoxOnly ->
+                            \_ -> False
                     )
 
         visible =
@@ -754,6 +800,9 @@ view saveState user board model =
 
                             DiscardedOnly ->
                                 "Elementos descartados, del más reciente al más antiguo."
+
+                            BoxOnly ->
+                                "Elementos en espera de esta sección."
                         )
                     ]
                 ]
@@ -769,11 +818,11 @@ view saveState user board model =
                 [ Html.text "Añadir ", Html.u [] [ Html.text "o" ], Html.text "portunidad" ]
             ]
         , Html.div [ Attr.class "my-4 flex flex-wrap gap-3" ]
-            [ filterButtons "Estado" model.status FilterStatus [ ( ActiveOnly, "Vigentes" ), ( CompletedOnly, "Completados" ), ( DiscardedOnly, "Descartados" ) ]
+            [ filterButtons "Estado" model.status FilterStatus [ ( ActiveOnly, "Vigentes" ), ( CompletedOnly, "Completados" ), ( DiscardedOnly, "Descartados" ), ( BoxOnly, "Box" ) ]
             , filterButtons "Categoría" model.category FilterCategory [ ( Nothing, "Ambas" ), ( Just Ventex, "Ventex" ), ( Just Contractor, "Contratista" ) ]
             , filterButtons "Tipo" model.kind FilterKind [ ( Nothing, "Ambas" ), ( Just OpportunityKind, "Oportunidades" ), ( Just Responsibility, "Responsabilidades" ) ]
             ]
-        , Html.p [ Attr.class "mb-4 text-sm text-stone-600" ]
+        , Html.p [ Attr.hidden (model.status == BoxOnly), Attr.class "mb-4 text-sm text-stone-600" ]
             [ Html.text
                 (String.fromInt (List.length visible)
                     ++ (case model.status of
@@ -785,12 +834,18 @@ view saveState user board model =
 
                             DiscardedOnly ->
                                 " elementos descartados"
+
+                            BoxOnly ->
+                                " elementos en el mapa"
                        )
                 )
             ]
         , viewError model.error
         , viewUndo state board model.undo
         , case model.status of
+            BoxOnly ->
+                Html.map BoxAction (Box.view Box.OpportunityBox state board)
+
             ActiveOnly ->
                 Html.div
                     [ Attr.class
@@ -801,7 +856,7 @@ view saveState user board model =
                             "grid min-w-0 gap-6 xl:grid-cols-[minmax(0,1fr)_20rem]"
                         )
                     ]
-                    [ viewMap state user (List.sortBy (\item -> ( item.createdAt, item.id )) visible) model
+                    [ viewMap state user (List.sortBy (\item -> ( item.createdAt, item.id )) visible) opportunityFilter model
                     , viewPanel state user board model.panel
                     ]
 
@@ -887,8 +942,8 @@ viewDiscarded state items =
             )
 
 
-viewMap : SaveState -> User -> List Opportunity -> Model -> Html Msg
-viewMap state user items model =
+viewMap : SaveState -> User -> List Opportunity -> Maybe String -> Model -> Html Msg
+viewMap state user items opportunityFilter model =
     Html.div [ Attr.class "min-w-0" ]
         [ Html.p [ Attr.class "mb-2 text-sm text-stone-600" ] [ Html.text "Beneficio potencial ↑ · 5: mayor potencial" ]
         , Html.div [ Attr.class "overflow-x-auto pb-4" ]
@@ -924,7 +979,7 @@ viewMap state user items model =
                                 [ Html.p [ Attr.class "pointer-events-none absolute inset-x-6 top-44 text-center text-base text-stone-500" ] [ Html.text "No hay elementos en este filtro. Añade uno o cambia los filtros." ] ]
 
                             else
-                                List.map (viewLabel state user items model) items
+                                List.map (viewLabel state user items opportunityFilter model) items
                            )
                     )
                 , Html.div [] []
@@ -938,7 +993,7 @@ viewMap state user items model =
             , Html.span [] [ Html.text "5: fácil / simple" ]
             ]
         , Html.p [ Attr.id "opportunity-map-help", Attr.class "mt-4 border-t border-stone-100 pt-3 text-sm leading-relaxed text-stone-500" ]
-            [ Html.text "Posición = facilidad y potencial; color = cercanía. Las etiquetas se separan dentro de cada fila sin cambiar calificaciones. Arrastra para cambiar facilidad y potencial; salir cancela. Flechas: una celda. Mayús + flechas: ajuste fino. Cambia la cercanía en Editar. En pantallas pequeñas, desplaza el mapa horizontalmente." ]
+            [ Html.text "Selecciona un elemento para filtrar pendientes y resaltar sus trabajos. Posición = facilidad y potencial; color = cercanía. Las etiquetas se separan dentro de cada fila sin cambiar calificaciones. Arrastra para cambiar facilidad y potencial; salir cancela. Flechas: una celda. Mayús + flechas: ajuste fino. Cambia la cercanía en Editar. En pantallas pequeñas, desplaza el mapa horizontalmente." ]
         ]
 
 
@@ -976,8 +1031,8 @@ labelTop items item point =
     (5 - toFloat (Domain.rating point.y) + lane + point.dy * 12 / rowSize items) * 20
 
 
-viewLabel : SaveState -> User -> List Opportunity -> Model -> Opportunity -> Html Msg
-viewLabel state user items model item =
+viewLabel : SaveState -> User -> List Opportunity -> Maybe String -> Model -> Opportunity -> Html Msg
+viewLabel state user items opportunityFilter model item =
     let
         point =
             case model.drag of
@@ -1005,18 +1060,7 @@ viewLabel state user items model item =
                 "map-time"
 
         selected =
-            case model.panel of
-                Detail id ->
-                    id == item.id
-
-                Editor (Existing ref) _ ->
-                    ref.id == item.id
-
-                Confirmation _ ref ->
-                    ref.id == item.id
-
-                _ ->
-                    False
+            opportunityFilter == Just item.id
     in
     Html.div
         [ Attr.class "absolute z-10 -translate-x-1/2 -translate-y-1/2 hover:z-20 focus-within:z-20"

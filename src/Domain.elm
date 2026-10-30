@@ -1,6 +1,7 @@
 module Domain exposing (..)
 
 import Dict exposing (Dict)
+import WorkPlan
 
 
 type User
@@ -231,6 +232,8 @@ type alias Board =
     , nextId : Int
     , revision : Int
     , pendingOrderRevision : Int
+    , workPlan : WorkPlan.Model
+    , pendingLinks : Dict String WorkPlan.Link
     }
 
 
@@ -281,6 +284,12 @@ type Change
     | ReactivateOpportunity Ref
     | ReactivatePending Ref
     | ReactivateAll Int
+    | ReactivatePendingBox Int
+    | ReactivateOpportunityBox Int
+    | WorkChange WorkPlan.Command
+    | SetPendingLink Ref (Maybe WorkPlan.Link)
+    | SaveLinkedPending Target PendingFields PendingMove CompletionEdit (Maybe WorkPlan.Link)
+    | SaveRelatedPending Target PendingFields PendingMove CompletionEdit OpportunityFields
 
 
 empty : Board
@@ -291,6 +300,8 @@ empty =
     , nextId = 1
     , revision = 0
     , pendingOrderRevision = 0
+    , workPlan = WorkPlan.empty
+    , pendingLinks = Dict.empty
     }
 
 
@@ -391,7 +402,7 @@ pendingIsComplete content =
 orderedPending : Owner -> Board -> List Pending
 orderedPending owner board =
     Dict.values board.pending
-        |> List.filter (\item -> not item.deleted && not (pendingIsComplete item.fields.content) && item.fields.owner == owner)
+        |> List.filter (\item -> not item.deleted && (item.location == InBox || not (pendingIsComplete item.fields.content)) && item.fields.owner == owner)
         |> List.sortBy (\item -> ( item.position, item.createdAt, item.id ))
 
 
@@ -404,7 +415,7 @@ completedPending owner board =
 
 
 
--- Reserve boxed positions in orderedPending; only the visible subset is rendered.
+-- Reserve every boxed position, including completed tasks; only active board tasks are rendered.
 
 
 visiblePending : Owner -> Board -> List Pending
@@ -623,3 +634,44 @@ tasks kind =
             , { id = "entrega-08", label = "Confirmación de embarque", detail = "Dot: preparar la confirmación del embarque. Rolando: confirmar y enviar comunicado del embarque realizado.", owner = [ Rolando, Dot ], allowNotApplicable = True, condition = "" }
             , { id = "entrega-10", label = "JSON de cobranza para Comisiones", detail = "Dot: crear, validar y guardar el JSON de cobranza. Rolando: incorporar JSON al sistema de comisiones.", owner = [ Dot, Rolando ], allowNotApplicable = True, condition = "Si se recibió o confirmó un pago por motivo de la entrega." }
             ]
+
+
+
+-- Process task origins remain authoritative; free-standing pending may opt in.
+
+
+pendingLink : Board -> Pending -> Maybe WorkPlan.Link
+pendingLink board pending =
+    case pending.origin of
+        ProcessTask processId _ ->
+            Just (WorkPlan.ProcessLink processId)
+
+        Standalone ->
+            Dict.get pending.id board.pendingLinks
+
+
+workLinks : Board -> List WorkPlan.Snapshot
+workLinks board =
+    let
+        opportunity item =
+            { link = WorkPlan.OpportunityLink item.id
+            , title = item.fields.title
+            , color =
+                case ( item.fields.category, item.fields.kind ) of
+                    ( Ventex, OpportunityKind ) ->
+                        WorkPlan.VentexOpportunity
+
+                    ( Ventex, Responsibility ) ->
+                        WorkPlan.VentexResponsibility
+
+                    ( Contractor, OpportunityKind ) ->
+                        WorkPlan.ContractorOpportunity
+
+                    ( Contractor, Responsibility ) ->
+                        WorkPlan.ContractorResponsibility
+            }
+
+        process item =
+            { link = WorkPlan.ProcessLink item.id, title = item.fields.client, color = WorkPlan.ProcessColor }
+    in
+    List.map opportunity (Dict.values board.opportunities) ++ List.map process (Dict.values board.processes)

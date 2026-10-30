@@ -5,18 +5,23 @@ import Dict
 import Domain
 import Json.Decode as Decode
 import Json.Encode as Encode
+import WorkApi
+import WorkCodec
+import WorkPlan
 
 
 type Endpoint
     = PendingEndpoint
     | ProcessEndpoint
     | OpportunityEndpoint
+    | WorkEndpoint
 
 
 type Query
     = PendingQuery PendingOptions
     | ProcessQuery ProcessOptions
     | OpportunityQuery OpportunityOptions
+    | WorkQuery WorkApi.Query
 
 
 type alias PendingOptions =
@@ -69,6 +74,7 @@ type WriteEndpoint
     | NewProcessEndpoint
     | NewOpportunityEndpoint
     | SuggestDoneEndpoint
+    | ProposeWorkEndpoint
 
 
 type WriteRequest
@@ -76,11 +82,12 @@ type WriteRequest
 
 
 type WriteOperation
-    = NewPending Domain.PendingFields
+    = NewPending Domain.PendingFields (Maybe WorkPlan.Link)
     | DonePending Domain.Ref
     | NewProcess Domain.ProcessFields
     | NewOpportunity Domain.OpportunityFields
     | SuggestDone Domain.Ref
+    | ProposeWork (List WorkPlan.Edit)
 
 
 type WriteError
@@ -145,6 +152,9 @@ decode endpoint value =
 
                 OpportunityEndpoint ->
                     Decode.map OpportunityQuery opportunityDecoder
+
+                WorkEndpoint ->
+                    Decode.map WorkQuery WorkApi.decoder
     in
     Decode.decodeValue decoder value
         |> Result.mapError (\_ -> InvalidQuery "Consulta inválida: revise los campos, filtros y la paginación del recurso.")
@@ -393,7 +403,7 @@ decodeWrite endpoint value =
         ( campos, decoder ) =
             case endpoint of
                 NewPendingEndpoint ->
-                    ( [ "titulo", "responsable" ], Decode.map NewPending pendingFieldsDecoder )
+                    ( [ "titulo", "responsable", "relacion" ], Decode.map2 NewPending pendingFieldsDecoder (optionalField "relacion" Nothing (Decode.nullable WorkCodec.linkDecoder)) )
 
                 DonePendingEndpoint ->
                     ( [ "id", "version" ], Decode.map DonePending referenceDecoder )
@@ -408,6 +418,9 @@ decodeWrite endpoint value =
 
                 SuggestDoneEndpoint ->
                     ( [ "id", "version" ], Decode.map SuggestDone referenceDecoder )
+
+                ProposeWorkEndpoint ->
+                    ( [ "cambios" ], Decode.map ProposeWork (Decode.field "cambios" (Decode.list WorkCodec.editDecoder)) )
     in
     Decode.decodeValue
         (strictObject ("revisionEsperada" :: campos)
@@ -514,8 +527,17 @@ checkWrite (WriteRequest revision operacion) board =
 
     else
         case operacion of
-            NewPending fields ->
-                BoardStore.validatePending fields |> Result.mapError RejectedWrite
+            NewPending fields relation ->
+                BoardStore.validatePending fields
+                    |> Result.mapError RejectedWrite
+                    |> Result.andThen
+                        (\_ ->
+                            if relation == Nothing || List.any (\target -> Just target.link == relation) (Domain.workLinks board) then
+                                Ok ()
+
+                            else
+                                Err (RejectedWrite "La relación no existe.")
+                        )
 
             DonePending reference ->
                 writeRecord reference board.pending |> Result.map (\_ -> ())
@@ -528,6 +550,13 @@ checkWrite (WriteRequest revision operacion) board =
 
             SuggestDone reference ->
                 writeRecord reference board.opportunities |> Result.map (\_ -> ())
+
+            ProposeWork edits ->
+                if List.isEmpty edits || List.length edits > 100 then
+                    Err (RejectedWrite "La propuesta requiere de 1 a 100 cambios.")
+
+                else
+                    Ok ()
 
 
 writeRecord : Domain.Ref -> Dict.Dict String { a | version : Int } -> Result WriteError { a | version : Int }
@@ -552,8 +581,8 @@ applyWrite now ((WriteRequest _ operacion) as request) board =
                 let
                     change =
                         case operacion of
-                            NewPending fields ->
-                                Ok (Domain.SavePending Domain.New fields Domain.KeepPosition Domain.KeepCompletion)
+                            NewPending fields relation ->
+                                Ok (Domain.SaveLinkedPending Domain.New fields Domain.KeepPosition Domain.KeepCompletion relation)
 
                             DonePending reference ->
                                 -- Los campos vigentes no provienen del cliente ni del acuse de recepción.
@@ -571,6 +600,9 @@ applyWrite now ((WriteRequest _ operacion) as request) board =
 
                             SuggestDone reference ->
                                 Ok (Domain.SuggestCompletion reference Domain.CompletionProposed)
+
+                            ProposeWork edits ->
+                                Ok (Domain.WorkChange (WorkPlan.Propose edits))
                 in
                 change
                     |> Result.andThen
@@ -586,7 +618,7 @@ receivedWrite (WriteRequest revision operacion) =
     let
         ( nombre, recurso, identificador ) =
             case operacion of
-                NewPending _ ->
+                NewPending _ _ ->
                     ( "crear-pendiente", "pendientes", Nothing )
 
                 DonePending reference ->
@@ -600,6 +632,9 @@ receivedWrite (WriteRequest revision operacion) =
 
                 SuggestDone reference ->
                     ( "sugerir-completado", "oportunidades", Just reference.id )
+
+                ProposeWork _ ->
+                    ( "proponer-trabajo", "trabajo-profundo", Nothing )
     in
     Encode.object
         [ ( "version", Encode.int apiVersion )
@@ -618,7 +653,7 @@ run query board =
         PendingQuery opciones ->
             -- Los separadores no consumen posiciones ni cuentan en el total de la API.
             selectPending opciones board
-                |> List.filterMap encodePending
+                |> List.filterMap (encodePending board)
                 |> paginate opciones.pagina board.revision
                 |> Result.map (encodePage PendingEndpoint identity)
 
@@ -631,6 +666,9 @@ run query board =
             selectOpportunities opciones board
                 |> paginate opciones.pagina board.revision
                 |> Result.map (encodePage OpportunityEndpoint encodeOpportunity)
+
+        WorkQuery options ->
+            WorkApi.run options board |> Result.mapError InvalidQuery
 
 
 selectPending : PendingOptions -> Domain.Board -> List Domain.Pending
@@ -790,6 +828,9 @@ encodePage endpoint encodeItem pagina =
 
                 OpportunityEndpoint ->
                     "oportunidades"
+
+                WorkEndpoint ->
+                    "trabajo-profundo"
     in
     Encode.object
         [ ( "version", Encode.int apiVersion )
@@ -817,8 +858,8 @@ pageSizeValue (PageSize limite) =
     limite
 
 
-encodePending : Domain.Pending -> Maybe Encode.Value
-encodePending item =
+encodePending : Domain.Board -> Domain.Pending -> Maybe Encode.Value
+encodePending board item =
     case item.fields.content of
         Domain.Separator _ ->
             Nothing
@@ -835,6 +876,7 @@ encodePending item =
                     , ( "descartado", Encode.bool item.deleted )
                     , ( "estado", encodePendingStatus estado )
                     , ( "origen", encodeOrigin item.origin )
+                    , ( "relacion", encodeMaybe WorkCodec.link (Domain.pendingLink board item) )
                     , ( "creadoEn", Encode.string item.createdAt )
                     , ( "actualizadoEn", Encode.string item.updatedAt )
                     ]
@@ -903,7 +945,7 @@ encodeTask board proceso actividad =
         vinculados =
             responsables
                 |> List.filterMap (\responsable -> Domain.linkedPending proceso.id actividad.id responsable board)
-                |> List.filterMap encodePending
+                |> List.filterMap (encodePending board)
     in
     Encode.object
         [ ( "id", Encode.string actividad.id )

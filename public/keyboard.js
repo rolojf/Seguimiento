@@ -1,13 +1,20 @@
 (() => {
   const addButtons = {
-    a: "pending-add",
-    o: "opportunity-add",
-    r: "process-add",
+    a: "pending-shortcut",
+    o: "opportunity-shortcut",
+    r: "process-shortcut",
   };
   let heldShortcut = null;
 
+  // A native drag needs transferable data in Firefox; the work itself stays in Elm.
+  document.addEventListener("dragstart", (event) => {
+    if (event.target instanceof HTMLElement && event.target.closest(".work-list-card, .work-block") && event.dataTransfer) {
+      event.dataTransfer.setData("text/plain", "deep-work");
+    }
+  });
+
   // A document listener also covers an unfocused page and cancels browser shortcuts.
-  // Clicking the existing buttons keeps all actions and saving rules in Elm.
+  // Elm opens the section and keeps any draft already in progress.
   document.addEventListener("keydown", (event) => {
     if (event.defaultPrevented || !event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || event.isComposing) return;
 

@@ -4,6 +4,8 @@ import Dict exposing (Dict)
 import Domain exposing (..)
 import Time
 import Url
+import WorkDate
+import WorkPlan
 
 
 titleLimit : Int
@@ -62,12 +64,79 @@ apply actor now change board =
     else
         changeBoard actor now change board
             |> Result.andThen (syncLinkedPending now board)
+            |> Result.andThen validatePendLinks
             |> Result.map (\updated -> { updated | revision = board.revision + 1 })
 
 
 changeBoard : User -> String -> Change -> Board -> Result String Board
 changeBoard actor now change board =
     case change of
+        WorkChange command ->
+            case WorkDate.fromTimestamp now of
+                Nothing ->
+                    Err "No se pudo determinar la fecha civil."
+
+                Just clock ->
+                    WorkPlan.apply
+                        { actor =
+                            if actor == UserOne then
+                                WorkPlan.Rolo
+
+                            else
+                                WorkPlan.Dot
+                        , links = workLinks board
+                        , day = clock.day
+                        , minute = clock.minute
+                        , revision = board.revision
+                        }
+                        command
+                        board.workPlan
+                        |> Result.map (\workPlan -> { board | workPlan = workPlan })
+
+        SetPendingLink reference link ->
+            setPendingLink now reference link board
+
+        SaveLinkedPending target fields move completionEdit link ->
+            validatePending fields
+                |> Result.andThen (\_ -> savePending actor now target fields move completionEdit board)
+                |> Result.andThen
+                    (\updated ->
+                        let
+                            id =
+                                case target of
+                                    Existing reference ->
+                                        reference.id
+
+                                    New ->
+                                        Dict.keys updated.pending |> List.filter (\key -> not (Dict.member key board.pending)) |> List.head |> Maybe.withDefault ""
+                        in
+                        case Dict.get id updated.pending of
+                            Just pending ->
+                                setPendingLink now { id = id, version = pending.version } link updated
+
+                            Nothing ->
+                                Err "No se encontró el pendiente guardado."
+                    )
+
+        SaveRelatedPending target fields move completionEdit opportunityFields ->
+            validateOpportunity opportunityFields
+                |> Result.andThen (\_ -> saveOpportunity actor now New opportunityFields board)
+                |> Result.andThen
+                    (\updated ->
+                        case Dict.keys updated.opportunities |> List.filter (\key -> not (Dict.member key board.opportunities)) |> List.head of
+                            Nothing ->
+                                Err "No se encontró la oportunidad creada."
+
+                            Just id ->
+                                changeBoard actor now (SaveLinkedPending target fields move completionEdit (Just (WorkPlan.OpportunityLink id))) updated
+                    )
+
+        ReactivatePendingBox revision ->
+            reactivateSection now revision PendingSection board
+
+        ReactivateOpportunityBox revision ->
+            reactivateSection now revision OpportunitySection board
+
         BoxOpportunity reference ->
             activeOpportunity reference board
                 |> Result.map (\item -> { board | opportunities = Dict.insert item.id (touch now { item | location = InBox }) board.opportunities })
@@ -92,7 +161,11 @@ changeBoard actor now change board =
         ReactivatePending reference ->
             current reference board.pending
                 |> Result.andThen (reactivateItem now)
-                |> Result.map (\item -> { board | pending = Dict.insert item.id item board.pending })
+                |> Result.map
+                    (\item ->
+                        { board | pending = Dict.insert item.id item board.pending }
+                            |> normalizePending item.fields.owner
+                    )
                 |> Result.map (advancePendingOrder board)
 
         ReactivateAll revision ->
@@ -105,6 +178,7 @@ changeBoard actor now change board =
                         | opportunities = Dict.map (\_ -> reactivateIfBoxed now) board.opportunities
                         , pending = Dict.map (\_ -> reactivateIfBoxed now) board.pending
                     }
+                    |> Result.map normalizeAllPending
                     |> Result.map (advancePendingOrder board)
 
         SaveOpportunity target fields ->
@@ -549,9 +623,26 @@ editPendingFields actor fields item =
             withApproval actor fields
 
 
+
+-- Approval and completion are independent of Box; editing and ordering stay on board.
+
+
+pendingAction : Ref -> Board -> Result String Pending
+pendingAction reference board =
+    current reference board.pending
+        |> Result.andThen
+            (\item ->
+                if item.deleted then
+                    Err "El registro está eliminado."
+
+                else
+                    Ok item
+            )
+
+
 togglePending : User -> String -> Ref -> Board -> Result String Board
 togglePending actor now reference board =
-    active reference board.pending
+    pendingAction reference board
         |> Result.andThen
             (\item ->
                 case item.fields.content of
@@ -566,7 +657,7 @@ togglePending actor now reference board =
 
 rejectPendingCompletion : User -> String -> Ref -> Board -> Result String Board
 rejectPendingCompletion actor now reference board =
-    active reference board.pending
+    pendingAction reference board
         |> Result.andThen
             (\item ->
                 case item.fields.content of
@@ -644,16 +735,21 @@ storePendingStatus now item title status board =
                 { item
                     | fields = { fields | content = content }
                     , position =
-                        if pendingIsComplete fields.content && not (pendingIsComplete content) then
+                        if item.location == OnBoard && pendingIsComplete fields.content && not (pendingIsComplete content) then
                             List.length (orderedPending fields.owner board)
 
                         else
                             item.position
                 }
     in
-    { board | pending = Dict.insert item.id updated board.pending }
-        |> normalizePending fields.owner
-        |> advancePendingOrder board
+    if item.location == InBox then
+        -- Completion changes no Box position or location.
+        { board | pending = Dict.insert item.id updated board.pending }
+
+    else
+        { board | pending = Dict.insert item.id updated board.pending }
+            |> normalizePending fields.owner
+            |> advancePendingOrder board
 
 
 discardPending : String -> Ref -> Board -> Result String Board
@@ -755,7 +851,7 @@ purgeSeparator reference board =
 removePendingItem : Pending -> Board -> Board
 removePendingItem item board =
     -- Keep nextId unchanged: deleting a record never makes its identifier reusable.
-    { board | pending = Dict.remove item.id board.pending, pendingOrderRevision = board.pendingOrderRevision + 1 }
+    { board | pending = Dict.remove item.id board.pending, pendingLinks = Dict.remove item.id board.pendingLinks, pendingOrderRevision = board.pendingOrderRevision + 1 }
         |> normalizePending item.fields.owner
 
 
@@ -883,6 +979,15 @@ reactivateIfBoxed now item =
         item
 
 
+
+-- Reactivated completed records leave their Box slots; close gaps before the next append.
+
+
+normalizeAllPending : Board -> Board
+normalizeAllPending board =
+    List.foldl normalizePending board [ Rolando, Dot, Others ]
+
+
 normalizePending : Owner -> Board -> Board
 normalizePending owner board =
     setPendingOrder (orderedPending owner board |> List.map .id) board
@@ -951,7 +1056,7 @@ markValidated item =
 
 confirmPending : User -> Ref -> Board -> Result String Board
 confirmPending actor reference board =
-    active reference board.pending
+    pendingAction reference board
         |> Result.andThen
             (\item ->
                 case item.fields.content of
@@ -1084,7 +1189,10 @@ purgeOpportunity actor reference board =
         current reference board.opportunities
             |> Result.andThen
                 (\item ->
-                    if item.location == OnBoard && opportunityComplete item then
+                    if linkedUnfinished (WorkPlan.OpportunityLink item.id) board then
+                        Err "Termina los trabajos y pendientes vinculados antes de borrar la oportunidad."
+
+                    else if item.location == OnBoard && opportunityComplete item then
                         -- The retained sequence prevents a deleted identifier from being reused.
                         Ok { board | opportunities = Dict.remove item.id board.opportunities }
 
@@ -1355,7 +1463,10 @@ purgeProcess actor reference board =
         current reference board.processes
             |> Result.andThen
                 (\process ->
-                    if process.status == CompletedProcess then
+                    if linkedUnfinished (WorkPlan.ProcessLink process.id) board then
+                        Err "Termina los trabajos y pendientes vinculados antes de borrar el proceso."
+
+                    else if process.status == CompletedProcess then
                         Ok
                             { board
                                 | processes = Dict.remove process.id board.processes
@@ -1788,3 +1899,87 @@ monthNumber month =
 
         Time.Dec ->
             12
+
+
+linkedUnfinished : WorkPlan.Link -> Board -> Bool
+linkedUnfinished link board =
+    WorkPlan.hasUnfinished link board.workPlan
+        || (Dict.values board.pending
+                |> List.any (\pending -> pendingLink board pending == Just link && not (pendingIsComplete pending.fields.content) && pendingCompletion pending.fields.content /= Nothing)
+           )
+
+
+setPendingLink : String -> Ref -> Maybe WorkPlan.Link -> Board -> Result String Board
+setPendingLink now reference link board =
+    current reference board.pending
+        |> Result.andThen
+            (\pending ->
+                if link /= Nothing && not (List.any (\snapshot -> Just snapshot.link == link) (workLinks board)) then
+                    Err "La relación seleccionada ya no existe."
+
+                else if pendingCompletion pending.fields.content == Nothing && link /= Nothing then
+                    Err "Un separador no puede tener relación."
+
+                else
+                    case pending.origin of
+                        ProcessTask processId _ ->
+                            if link == Just (WorkPlan.ProcessLink processId) then
+                                Ok board
+
+                            else
+                                Err "El pendiente conserva la relación de su proceso de origen."
+
+                        Standalone ->
+                            Ok
+                                { board
+                                    | pendingLinks =
+                                        case link of
+                                            Nothing ->
+                                                Dict.remove pending.id board.pendingLinks
+
+                                            Just value ->
+                                                Dict.insert pending.id value board.pendingLinks
+                                    , pending = Dict.insert pending.id (touch now pending) board.pending
+                                }
+            )
+
+
+type BoxSection
+    = PendingSection
+    | OpportunitySection
+
+
+reactivateSection : String -> Int -> BoxSection -> Board -> Result String Board
+reactivateSection now revision section board =
+    if revision /= board.revision then
+        Err "El tablero cambió. Revisa Box antes de reactivar."
+
+    else if section == PendingSection then
+        Ok { board | pending = Dict.map (\_ -> reactivateIfBoxed now) board.pending }
+            |> Result.map normalizeAllPending
+            |> Result.map (advancePendingOrder board)
+
+    else
+        Ok { board | opportunities = Dict.map (\_ -> reactivateIfBoxed now) board.opportunities }
+
+
+
+-- A historical completed link may outlive its parent; reopening requires a live
+-- relation again. The editor can clear or replace it in the same atomic save.
+
+
+validatePendLinks : Board -> Result String Board
+validatePendLinks board =
+    let
+        links =
+            workLinks board |> List.map .link
+
+        dangling pending =
+            not (pendingIsComplete pending.fields.content)
+                && (pendingLink board pending |> Maybe.map (\link -> not (List.member link links)) |> Maybe.withDefault False)
+    in
+    if Dict.values board.pending |> List.any dangling then
+        Err "El elemento relacionado fue borrado. Edita la tarea para elegir otra relación o ninguna."
+
+    else
+        Ok board

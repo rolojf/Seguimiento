@@ -179,6 +179,11 @@ isEmpty model =
     Dict.isEmpty model.board.opportunities
         && Dict.isEmpty model.board.pending
         && Dict.isEmpty model.board.processes
+        && Dict.isEmpty model.board.workPlan.works
+        && Dict.isEmpty model.board.workPlan.proposals
+        && Dict.isEmpty model.board.workPlan.unavailable
+        && Dict.isEmpty model.board.workPlan.lunch
+        && Dict.isEmpty model.board.pendingLinks
         && model.archive
         == Domain.emptyArchive
 

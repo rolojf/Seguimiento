@@ -160,25 +160,19 @@ tres secciones tienen también textos con su propio matiz de color.
 Acadia y SQLite no forman parte del proyecto; la aplicación JavaScript anterior
 se conserva en `../Seguimiento/`.
 
-## API de lectura y escritura para agentes LLM
+## Trabajo Profundo y API para agentes LLM
 
-La [guía de la API](docs/API_LLM.md) documenta POST RPC experimental como Dot:
-consultar el tablero; crear pendientes, procesos y oportunidades/responsabilidades;
-completar pendientes y sugerir completado de oportunidades.
-Las claves API son independientes del navegador; escritura también permite lectura.
+El tablero incorpora cuatro secciones colapsables y Box dentro de pendientes y oportunidades/responsabilidades. Trabajo Profundo reserva bloques de Rolo (20 minutos de trabajo y 10 de descanso), con relación obligatoria, calendario de día/seis días/mes/año e historial realizado. Los pendientes admiten relación opcional. [Acuerdos](docs/plan_context/trabajo-profundo.md) y [diseño implementado](docs/plan_context/trabajo-profundo-diseno.md).
 
-HTTP `202` solo reconoce recepción, no guardado. Tras pérdida de respuesta o
-conflicto, consultar; reintentar con la misma revisión/versión, sin renovarlas
-automáticamente. Si persiste la incertidumbre, avisar; no declarar éxito por título.
-Las altas devuelven `id:null`, sin reservar ID ni mantener historial de solicitudes.
+El calendario ocupa el ancho completo con los trabajos por agendar arriba. La ventana se adapta a uno, tres o seis días; cada bloque tiene un menú ▾ en su renglón. Un clic en una celda libre abre el alta en ese horario; el botón «X» activa el bloqueo de horarios hasta desactivarlo. El formulario de relación nueva aparece al elegir «Crear nueva…». En pendientes, enviar a Box está junto a la casilla de completar.
 
-`desplazamientoX` y `desplazamientoY` se omiten solo del JSON del API; se conservan
-en Domain, datos guardados, gráfica y migraciones. Las tres valoraciones siguen disponibles.
+La [guía de la API](docs/API_LLM.md) documenta POST RPC experimental como Dot: consultar el tablero, crear pendientes, procesos y oportunidades/responsabilidades, completar pendientes y sugerir completado. Añade consulta `trabajo-profundo` y escritura `proponer-trabajo`: Dot propone un conjunto; solo Rolo acepta/rechaza y confirma la agenda. Las claves API son independientes del navegador; escritura también permite lectura.
 
-Implementado y comprobado localmente con datos ficticios; no equivale a una suite
-completa ni verifica producción. No está desplegado ni tiene credenciales reales
-activadas; ambos hashes API están vacíos. Configurar secretos y publicar siguen
-pendientes y requieren autorización separada.
+HTTP `202` solo reconoce recepción, no guardado ni aprobación. Tras pérdida de respuesta o conflicto, consultar; reintentar con la revisión/versión original, sin renovarlas automáticamente. Si persiste la incertidumbre, avisar. El acuse de altas y propuestas lleva `id:null`; una propuesta almacenada tiene su propio ID de dominio y reserva IDs para su proyección, sin constituir un historial de solicitudes HTTP.
+
+`desplazamientoX` y `desplazamientoY` se omiten solo del JSON del API; se conservan en Domain, datos guardados, gráfica y migraciones. Las tres valoraciones siguen disponibles.
+
+La ronda está implementada y compilada localmente; los recorridos de interfaz y sus límites están en el [diseño implementado](docs/plan_context/trabajo-profundo-diseno.md#comprobación-y-límites). No se han creado ni ejecutado tests ni se ha desplegado V4. El respaldo exporta v6 y admite D1 v1 y Lamdera v2–v5. El 29 de octubre se confirmó V3 en producción y `lamdera check` validó V4 con salida 0. La migración conserva los datos previos, normaliza las posiciones reservadas de Box e inicializa Trabajo Profundo vacío. Lamdera creó el commit autorizado `4ac86d3` de migración e instantáneas V4; V2/V3 se conservan. Tras el rechazo del primer despliegue por faltar el código de aplicación en Git, este commit incorpora también código, recursos y documentación. Se verificó Lamdera 0.19.3-1.5.0 y `lamdera check` volvió a terminar con salida 0; queda repetir el despliegue. Detalle en [preparación de Evergreen](docs/plan_context/trabajo-profundo-diseno.md#preparación-de-evergreen-y-lamdera-check).
 
 ## Arranque local
 
@@ -237,7 +231,7 @@ el entorno local de desarrollo: **no descargan ni respaldan los datos de la nube
 El código de Lamdera guarda la instantánea al cerrar el servidor; copiar el
 archivo mientras sigue ejecutándose puede copiar una versión anterior. Véase
 el [cierre del servidor en el código de Lamdera](https://github.com/lamdera/compiler/blob/lamdera-next/extra/Lamdera/CLI/Live.hs).
-En esta máquina el compilador instalado se identifica como Lamdera 1.4.0;
+En esta máquina está instalado Lamdera 1.5.0 (paquete `0.19.3-1.5.0`);
 `lamdera --version` muestra la versión de Elm, no la de Lamdera.
 
 Para trabajar y respaldar:
@@ -395,7 +389,7 @@ respaldo compatible. El archivo local disponible es una instantánea del 14 de
 octubre de 2026, no una lectura del sitio actual.
 
 El backend acepta `seguimiento-d1-backup`, versión 1, y
-`seguimiento-lamdera-backup`, versiones 2, 3, 4 y 5, hasta 5 MB. Comprueba todas las tablas
+`seguimiento-lamdera-backup`, versiones 2, 3, 4, 5 y 6, hasta 5 MB. Comprueba todas las tablas
 y filas antes de modificar el estado.
 Solo permite importar sobre un tablero vacío y sin historial previo; no reemplaza
 datos existentes. Se conservan identificadores, versiones, fechas, posiciones,
@@ -403,8 +397,8 @@ filas eliminadas, evidencia, cierre personal y resumen anterior de los procesos.
 Las tablas antiguas `checks` y `process_snapshots` se guardan como archivo histórico
 en el backend, no se convierten en tareas activas duplicadas.
 
-«Descargar respaldo» exporta las cinco tablas, incluido ese archivo histórico,
-en el formato Lamdera versión 5. Este añade la ubicación de Box y conserva el tipo, posición, aprobación y
+«Descargar respaldo» exporta las tablas, incluido ese archivo histórico,
+en el formato Lamdera versión 6. Añade `work_plan` y `pending_links`, conservando propuestas, bloqueos por fecha e historial realizado. Mantiene la ubicación de Box y el tipo, posición, aprobación y
 confirmación de cumplimiento de cada pendiente, su vínculo con una actividad,
 el cumplimiento por responsable de cada tarea, las notas y estado de cada proceso,
 el estado y sugerencias de completado del mapa, y el siguiente identificador,
@@ -432,7 +426,10 @@ de tipos, conserva también una exportación JSON desde «Descargar respaldo».
 
 - `src/Domain.elm`: datos tipados, mensajes del tablero y plantillas de tareas.
 - `src/BoardStore.elm`: validación y cambios de estado con control de versiones.
-- `src/Backup.elm`: importación de respaldos D1 v1 y Lamdera v2/v3/v4; exportación v4.
+- `src/Backup.elm`: importación de respaldos D1 v1 y Lamdera v2–v6; exportación v6.
+- `src/WorkPlan.elm`, `src/WorkDate.elm`: modelo, transiciones y fechas de Trabajo Profundo.
+- `src/DeepWork.elm`, `src/Calendar.elm`: interfaz y calendario adaptado; atribución en `public/licenses`.
+- `src/WorkApi.elm`, `src/WorkCodec.elm`: consulta y formato de propuestas/respaldos.
 - `src/Opportunities.elm`, `src/Processes.elm`, `src/Pending.elm`: vistas y
   formularios de cada sección, con Tailwind.
 - `src/Dashboard.elm`: reúne las secciones y sus avisos de guardado.
@@ -523,6 +520,8 @@ con lector de pantalla. El mapa se desplaza horizontalmente en pantallas pequeñ
 Los colores usan las paletas clara y oscura existentes.
 
 ### Actualizar a Box
+
+Este procedimiento documenta la transición histórica V2→V3 de Box. No acredita compatibilidad del snapshot con los tipos nuevos de Trabajo Profundo ni migra a V4. Antes de recuperar datos con el código actual hay que revisar esa transición y el destino real; los datos locales desechables de esta ronda no verifican una recuperación de datos reales.
 
 La consulta del 23 de octubre de 2026 identifica producción como V2.
 `src/Evergreen/Migrate/V3.elm` conserva tablero, archivo histórico, sesiones,

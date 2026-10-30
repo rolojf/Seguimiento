@@ -1,4 +1,4 @@
-module Processes exposing (Model, Msg, init, isLocal, isModal, settle, subscriptions, update, view)
+module Processes exposing (Model, Msg, add, init, isAdd, isLocal, isModal, settle, subscriptions, update, view)
 
 import Browser.Dom
 import Browser.Events
@@ -99,6 +99,16 @@ type Msg
     | LeaveTip TipRef
     | BlurTip TipRef
     | CloseTip
+
+
+add : Msg
+add =
+    AddProcess
+
+
+isAdd : Msg -> Bool
+isAdd msg =
+    msg == AddProcess
 
 
 init : Model
