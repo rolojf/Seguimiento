@@ -416,6 +416,8 @@ la sugerencia en `false`.
 
 El actor sigue siendo Dot y el responsable de todo trabajo es Rolo. No hay operaciones API para realizar bloques, terminar trabajos, cambiar bloqueos o comida, aceptar o rechazar propuestas. Solo Rolo hace esas acciones desde el tablero. Las propuestas se guardan separadas de la agenda confirmada y se revisan completas.
 
+Desde el tablero, Rolo también puede eliminar un bloque concreto (incluso realizado), regresar un trabajo a «Por agendar», reactivar trabajos terminados/borrados o borrarlos definitivamente. Eliminar el último bloque deja el trabajo como borrado recuperable. Desagendar y reactivar conservan los bloques realizados y sus historiales; si no quedan bloques pendientes, añaden uno por agendar. Reactivar exige que la relación siga disponible. El borrado normal del trabajo conserva lo realizado; el borrado definitivo elimina también ese historial y solo admite trabajos cerrados. Estas acciones no amplían las operaciones API de Dot.
+
 ### Consulta `POST /_r/trabajo-profundo`
 
 Cuerpo `{}` válido. Estos campos son opcionales y se rechazan los desconocidos; `null` no equivale a omitir. No admite `pagina` ni los filtros de los otros recursos.
@@ -467,7 +469,7 @@ Todas las operaciones salvo `crear` llevan `id` y `version` del **trabajo** cons
 | `desagendar` | `id`, `version`, `bloqueId`. |
 | `borrar` | `id`, `version`. |
 
-IDs y títulos deben contener texto; los títulos admiten hasta 90 caracteres. `version` es un entero ≥ 0. Las fechas y horas usan el formato anterior. El backend comprueba las reglas de dominio al aplicar la escritura diferida: el handler puede reconocer con 202 un conjunto que después se rechaza, por ejemplo por versiones internas, vínculos o superposición de propuestas visibles.
+IDs y títulos deben contener texto; al crear o editar trabajos los títulos admiten hasta 30 caracteres en el valor original. Los títulos históricos de hasta 90 caracteres siguen siendo válidos para consulta y respaldo; editarlos requiere acortarlos. `version` es un entero ≥ 0. Las fechas y horas usan el formato anterior. El backend comprueba las reglas de dominio al aplicar la escritura diferida: el handler puede reconocer con 202 un conjunto que después se rechaza, por ejemplo por versiones internas, vínculos o superposición de propuestas visibles.
 
 Ejemplo ficticio de alta propuesta, sin reservar fechas:
 
@@ -523,11 +525,14 @@ valoraciones. `fechaInicio` es un dato del proceso, no el reloj de creación.
   de los tres responsables. La oportunidad/responsabilidad nace activa, sin
   sugerencia de completado y con revisión humana pendiente de Rolo, incluso si
   `propuesta` es `false`. El proceso nace activo con su plantilla actual.
-- Completar solicita `Done`, no alterna la casilla. Un pendiente sin aprobación
-  no puede completarse. Si estaba aprobado, Dot lo deja con cumplimiento pendiente
+- Completar solicita `Done`, no alterna la casilla. Por esta API de Dot, un pendiente
+  sin aprobación no puede completarse. Si estaba aprobado, Dot lo deja con cumplimiento pendiente
   de revisión de Rolo: sigue entre activos hasta confirmación en el tablero.
   Enviar de nuevo el estado completado no confirma una revisión existente.
   La consulta tampoco inicia ni cumple la espera de tres segundos.
+  En el tablero, Rolo sí puede completar pendientes cuyo responsable es Dot sin
+  aprobación previa; el cumplimiento queda pendiente de revisión por Dot.
+  Esta excepción no cambia los permisos de la API ni de los demás responsables.
 - Se conservan texto, responsable, orden y vínculos del pendiente existente.
   El cumplimiento vinculado no termina la parte del proceso hasta su confirmación
   definitiva; no se modifican directamente casillas, notas ni revisiones del proceso.
@@ -539,6 +544,9 @@ valoraciones. `fechaInicio` es un dato del proceso, no el reloj de creación.
   completados. No hay ruta para retirar la sugerencia, reabrir, aprobar, reconocer
   avisos, enviar actividades a Pendientes, mover a Box ni borrar pendientes, procesos u oportunidades por API. El borrado de un trabajo solo puede proponerse para revisión de Rolo. Solo Rolo puede
   cerrar definitivamente procesos y oportunidades conforme a sus restricciones.
+  Desde el tablero, Rolo puede borrar definitivamente oportunidades y responsabilidades
+  de «Descartados» o «Completados», con confirmación y versión vigente, siempre que
+  no tengan trabajos ni pendientes vinculados sin terminar. Esto no añade una ruta API de borrado.
 
 ### HTTP 202 no significa guardado
 

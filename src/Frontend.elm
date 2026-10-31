@@ -459,7 +459,6 @@ viewDashboard active =
                 [ Html.div [ Attr.class "flex flex-wrap items-center justify-between gap-4" ]
                     [ Html.div []
                         [ Html.h1 [ Attr.class "text-2xl font-bold tracking-tight" ] [ Html.text "Seguimiento" ]
-                        , Html.p [ Attr.class "mt-1 text-base text-slate-500" ] [ Html.text "Oportunidades, procesos, pendientes y Trabajo Profundo" ]
                         ]
                     , Html.div [ Attr.class "flex flex-wrap items-center gap-3 text-base" ]
                         [ Html.span [ Attr.class "text-slate-600" ] [ Html.text (userLabel active.data.user) ]

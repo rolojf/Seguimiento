@@ -567,7 +567,11 @@ editCompletionStatus actor owner desired status =
         Done ->
             case status of
                 AwaitingApproval _ ->
-                    Err "Primero debe aprobarse el pendiente antes de completarlo."
+                    if mayCompleteUnapproved actor owner then
+                        Ok (completedStatus actor owner)
+
+                    else
+                        Err "Primero debe aprobarse el pendiente antes de completarlo."
 
                 Approved ->
                     Ok (completedStatus actor owner)
@@ -677,7 +681,11 @@ togglePendingStatus : User -> Owner -> PendingStatus -> Result String PendingSta
 togglePendingStatus actor owner status =
     case status of
         AwaitingApproval _ ->
-            Err "Primero debe aprobarse el pendiente antes de completarlo."
+            if mayCompleteUnapproved actor owner then
+                Ok (completedStatus actor owner)
+
+            else
+                Err "Primero debe aprobarse el pendiente antes de completarlo."
 
         Approved ->
             Ok (completedStatus actor owner)
@@ -1192,12 +1200,12 @@ purgeOpportunity actor reference board =
                     if linkedUnfinished (WorkPlan.OpportunityLink item.id) board then
                         Err "Termina los trabajos y pendientes vinculados antes de borrar la oportunidad."
 
-                    else if item.location == OnBoard && opportunityComplete item then
+                    else if item.location == OnBoard && (opportunityComplete item || opportunityDiscarded item) then
                         -- The retained sequence prevents a deleted identifier from being reused.
                         Ok { board | opportunities = Dict.remove item.id board.opportunities }
 
                     else
-                        Err "Completa la oportunidad antes de borrarla definitivamente."
+                        Err "Descarta o completa la oportunidad antes de borrarla definitivamente."
                 )
 
 

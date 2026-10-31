@@ -23,6 +23,10 @@ Los datos reales están en Lamdera. Los datos y respaldos de desarrollo local so
 
 ## Para continuar
 
+La migración V4 → V5 está completa y `lamdera check` pasó el 31 de octubre de 2026. Conserva el backend íntegro; reinicia la interfaz y descarta mensajes en tránsito de V4, por lo que habrá que volver a entrar y repetir cambios que no llegaron a guardarse. Falta incorporar los cambios a Git y publicar; ninguna de esas acciones se ha ejecutado en esta ronda.
+
+Los [ajustes del 30 de octubre](docs/plan_context/ajustes-2026-10-30.md) están implementados y verificados localmente, sin commit ni despliegue. Incluyen los menús y listados de trabajos, el límite de título, el formulario de pendientes y el borrado desde Descartados. El 31 de octubre se añadió la excepción acordada: Rolo puede completar pendientes de Dot sin aprobación previa, conservando la revisión posterior del cumplimiento.
+
 Leer las instrucciones de [AGENTS.md](../AGENTS.md), este documento y [PLAN.md](PLAN.md). La próxima tarea se define con Rolo.
 
 Consultar según el cambio: [decisiones de arquitectura](docs/adr/), [contrato del API](docs/API_LLM.md) y [diseño implementado](docs/plan_context/trabajo-profundo-diseno.md). Los detalles de rondas anteriores quedan como referencia en esos documentos y en el [historial del plan](docs/PLAN_LOG.md); el estado vigente de publicación es el registrado aquí.

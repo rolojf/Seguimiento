@@ -2407,6 +2407,8 @@ body {
 
 .work-block {
   flex: 1;
+  width: 100%;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   gap: .2rem;
@@ -2490,8 +2492,9 @@ body {
   color: var(--text);
 }
 
-.work-block strong {
-  flex: 1;
+.work-block > strong {
+  flex: 1 1 0%;
+  width: 0;
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
@@ -2500,6 +2503,9 @@ body {
 
 .work-disclosure {
   flex: 0 0 1.1rem;
+  min-width: 1.1rem;
+  margin-left: auto;
+  padding: 0;
   line-height: 1.125rem;
   border-radius: .2rem;
   color: var(--text-strong);
@@ -2733,6 +2739,67 @@ body {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
   gap: .8rem;
+}
+
+/* Lists retain one row per work, with horizontal scrolling on small screens. */
+
+.work-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: #0007;
+}
+
+.work-list-dialog {
+  width: min(70rem, 100%);
+  max-height: calc(100dvh - 2rem);
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: .65rem;
+  background: var(--surface);
+  color: var(--text);
+  padding: 1rem;
+  box-shadow: 0 8px 30px #0004;
+}
+
+.work-simple-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.work-list-row {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+  min-width: 42rem;
+  border-top: 1px solid var(--line);
+  padding: .4rem 0;
+  font-size: .8rem;
+}
+
+.work-list-row > strong {
+  flex: 1 1 12rem;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.work-list-row > .work-muted {
+  flex: 0 1 12rem;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.work-row-actions {
+  display: flex;
+  flex: 0 0 auto;
 }
 
 .focus-within\:z-20:focus-within {

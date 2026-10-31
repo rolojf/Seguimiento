@@ -1,4 +1,4 @@
-module DeepWork exposing (Model, Msg, init, initCmd, isLocal, settle, subscriptions, update, view)
+module DeepWork exposing (Model, Msg, init, initCmd, isLocal, isModal, settle, subscriptions, update, view)
 
 import Browser.Dom
 import Browser.Events
@@ -41,7 +41,7 @@ type alias Model =
     , lunchEditing : Bool
     , review : Maybe Review
     , error : Maybe String
-    , showHistory : Bool
+    , listing : Listing
     , parentTitle : String
     , parentCategory : Category
     , parentKind : Kind
@@ -51,9 +51,16 @@ type alias Model =
 
 
 type DraftMode
-    = NewWork
+    = ClosedEditor
+    | NewWork
     | EditWork W.Ref
     | AtSlot W.Slot Anchor
+
+
+type Listing
+    = NoListing
+    | OpenWorks
+    | ArchivedWorks
 
 
 type alias BlockMenu =
@@ -137,7 +144,10 @@ type Msg
     | ClearResolutions
     | Accept
     | Reject String
-    | History
+    | ShowListing Listing
+    | FocusAt String
+    | ToggleEditor
+    | OpenMenu String String Anchor
     | ParentTitle String
     | ParentCategory Category
     | ParentKind Kind
@@ -153,7 +163,7 @@ init =
     , title = ""
     , link = ""
     , count = "1"
-    , editor = NewWork
+    , editor = ClosedEditor
     , viewport = { width = 1280, height = 800 }
     , blocking = False
     , menu = Nothing
@@ -166,7 +176,7 @@ init =
     , lunchEditing = False
     , review = Nothing
     , error = Nothing
-    , showHistory = False
+    , listing = NoListing
     , parentTitle = ""
     , parentCategory = Ventex
     , parentKind = OpportunityKind
@@ -217,6 +227,9 @@ isLocal msg =
         Focused _ ->
             True
 
+        FocusAt _ ->
+            True
+
         CloseOverlay ->
             True
 
@@ -225,6 +238,11 @@ isLocal msg =
 
         _ ->
             False
+
+
+isModal : Model -> Bool
+isModal model =
+    model.listing /= NoListing
 
 
 settle : Result String () -> Model -> Model
@@ -238,7 +256,7 @@ settle result model =
                 { model | error = Nothing, request = Idle }
 
             else
-                { model | title = "", editor = NewWork, chosen = Nothing, drag = Nothing, menu = Nothing, review = Nothing, error = Nothing, lunchEditing = False, request = Idle }
+                { model | title = "", editor = ClosedEditor, chosen = Nothing, drag = Nothing, menu = Nothing, review = Nothing, error = Nothing, lunchEditing = False, request = Idle }
 
 
 update : User -> Msg -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
@@ -248,10 +266,33 @@ update user msg board model =
             ( next, Cmd.none, Nothing )
 
         send command =
-            ( { model | error = Nothing, drag = Nothing, menu = Nothing, request = SavingWork }, Cmd.none, Just (WorkChange command) )
+            ( { model | error = Nothing, drag = Nothing, menu = Nothing, request = SavingWork }
+            , if model.listing /= NoListing then
+                Task.attempt Focused (Browser.Dom.focus "work-list-dialog")
+
+              else
+                Cmd.none
+            , Just (WorkChange command)
+            )
 
         editCommand edit =
-            if user == UserOne then
+            if
+                case edit of
+                    W.Create fields ->
+                        String.length fields.title > W.maxTitleLength
+
+                    W.CreateAt fields _ ->
+                        String.length fields.title > W.maxTitleLength
+
+                    W.Update _ title _ ->
+                        String.length title > W.maxTitleLength
+
+                    _ ->
+                        False
+            then
+                local { model | error = Just "El título del trabajo debe tener como máximo 30 caracteres." }
+
+            else if user == UserOne then
                 send (W.Apply edit)
 
             else
@@ -337,17 +378,38 @@ update user msg board model =
         Resize width height ->
             local { model | viewport = { width = width, height = height } }
 
+        ToggleEditor ->
+            local
+                { model
+                    | editor =
+                        if model.editor == ClosedEditor then
+                            NewWork
+
+                        else
+                            ClosedEditor
+                }
+
+        FocusAt target ->
+            ( model, Task.attempt Focused (Browser.Dom.focus target), Nothing )
+
+        OpenMenu work block anchor ->
+            local { model | menu = Just { work = work, block = block, selected = firstPending board work block, anchor = anchor } }
+
         CloseOverlay ->
             let
                 next =
-                    { model | menu = Nothing, error = Nothing }
+                    { model | menu = Nothing, error = Nothing, listing = NoListing }
             in
             case model.editor of
                 AtSlot slot _ ->
-                    ( { next | editor = NewWork, title = "", link = "" }, Task.attempt Focused (Browser.Dom.focus (cellId slot)), Nothing )
+                    ( { next | editor = ClosedEditor, title = "", link = "" }, Task.attempt Focused (Browser.Dom.focus (cellId slot)), Nothing )
 
                 _ ->
-                    local next
+                    if model.listing /= NoListing then
+                        ( next, Task.attempt Focused (Browser.Dom.focus (listingTrigger model.listing)), Nothing )
+
+                    else
+                        local next
 
         Focused _ ->
             local model
@@ -368,7 +430,7 @@ update user msg board model =
 
         ToggleBlocking ->
             if user == UserOne then
-                local { model | blocking = not model.blocking, chosen = Nothing, editor = NewWork, menu = Nothing }
+                local { model | blocking = not model.blocking, chosen = Nothing, editor = ClosedEditor, menu = Nothing }
 
             else
                 local model
@@ -397,6 +459,9 @@ update user msg board model =
 
                 Just link ->
                     case model.editor of
+                        ClosedEditor ->
+                            local model
+
                         EditWork ref ->
                             editCommand (W.Update ref model.title link)
 
@@ -414,7 +479,10 @@ update user msg board model =
         Edit id ->
             case Dict.get id board.workPlan.works of
                 Just work ->
-                    local { model | title = work.title, link = linkValue work.link, editor = EditWork (refOf work), error = Nothing, menu = Nothing }
+                    ( { model | title = work.title, link = linkValue work.link, editor = EditWork (refOf work), listing = NoListing, error = Nothing, menu = Nothing }
+                    , Task.attempt Focused (Browser.Dom.focus "work-draft-title")
+                    , Nothing
+                    )
 
                 Nothing ->
                     local model
@@ -422,7 +490,7 @@ update user msg board model =
         Cancel ->
             let
                 next =
-                    { model | title = "", link = "", editor = NewWork, chosen = Nothing, review = Nothing, menu = Nothing, error = Nothing }
+                    { model | title = "", link = "", editor = ClosedEditor, chosen = Nothing, review = Nothing, menu = Nothing, error = Nothing }
             in
             case model.editor of
                 AtSlot slot _ ->
@@ -432,10 +500,13 @@ update user msg board model =
                     local next
 
         Choose drag ->
-            local { model | chosen = Just drag, blocking = False, editor = NewWork, menu = Nothing, moveDate = WorkDate.iso model.day, moveTime = "first" }
+            ( { model | chosen = Just drag, blocking = False, editor = ClosedEditor, listing = NoListing, menu = Nothing, moveDate = WorkDate.iso model.day, moveTime = "first" }
+            , Task.attempt Focused (Browser.Dom.focus "work-placement")
+            , Nothing
+            )
 
         StartDrag drag ->
-            local { model | drag = Just drag, blocking = False, editor = NewWork, menu = Nothing }
+            local { model | drag = Just drag, blocking = False, editor = ClosedEditor, menu = Nothing }
 
         EndDrag ->
             local { model | drag = Nothing }
@@ -621,8 +692,8 @@ update user msg board model =
         Reject id ->
             send (W.Reject id)
 
-        History ->
-            local { model | showHistory = not model.showHistory }
+        ShowListing listing ->
+            ( { model | listing = listing, menu = Nothing }, Task.attempt Focused (Browser.Dom.focus "work-list-close"), Nothing )
 
         ParentTitle value ->
             local { model | parentTitle = value }
@@ -739,60 +810,50 @@ view state user board selected model =
             List.filter (\work -> work.status == W.Open && W.remaining work > 0) works
     in
     Html.section [ A.id "trabajo-profundo", A.class "work-section rounded-2xl border p-2 sm:p-3" ]
-        [ Html.div [ A.class "work-heading" ]
-            [ Html.div [] [ Html.h2 [ A.class "text-xl font-semibold" ] [ Html.text "Trabajo Profundo" ], Html.p [ A.class "work-muted" ] [ Html.text "Rolo · bloques de 20 minutos de trabajo + 10 de descanso · Ciudad de México" ] ]
-            , Html.span [ A.class "work-count" ] [ Html.text (String.fromInt (List.length (List.filter (\work -> work.status == W.Open) works)) ++ " trabajos abiertos") ]
-            ]
-        , case model.error of
-            Just error ->
-                Html.p [ A.class "work-error", A.attribute "role" "alert" ] [ Html.text error ]
-
-            Nothing ->
-                Html.text ""
-        , Html.fieldset [ A.disabled busy, A.class "work-fieldset" ]
-            [ editor user board model
-            , Html.div [ A.class "work-layout" ]
-                [ Html.div [ A.class "work-sidebar" ]
-                    [ Html.h3 [ A.class "font-semibold" ] [ Html.text "Trabajos por agendar" ]
-                    , Html.p [ A.class "work-muted" ] [ Html.text "Arrastra al primer horario o elige «Agendar». Los bloques restantes siguen aquí." ]
-                    , if List.isEmpty pending then
-                        Html.p [ A.class "work-empty" ] [ Html.text "No hay bloques por agendar." ]
-
-                      else
-                        Html.div [ A.class "work-pending-list" ] (List.map (workCard user board selected) pending)
-                    , manualPlacement user board model
-                    , Html.details []
-                        [ Html.summary [] [ Html.text "Todos los trabajos" ]
-                        , Html.div [ A.class "work-stack" ] (List.map (workCard user board selected) (List.filter (\work -> work.status == W.Open && W.remaining work == 0) works))
-                        ]
-                    , button History
-                        "work-link"
-                        (if model.showHistory then
-                            "Ocultar historial"
-
-                         else
-                            "Ver trabajos terminados y borrados"
-                        )
-                    , if model.showHistory then
-                        Html.div [ A.class "work-stack" ] (List.filter (\work -> work.status /= W.Open) works |> List.map (historyCard user board selected))
-
-                      else
-                        Html.text ""
-                    ]
-                , Html.div [ A.class "work-calendar" ]
-                    [ toolbar user model
-                    , if user == UserOne && (model.scope == Calendar.Day || model.scope == Calendar.Week) then
-                        availability board model
-
-                      else
-                        Html.text ""
-                    , calendarView user board selected model
-                    , legend
-                    ]
+        [ Html.div [ A.property "inert" (Encode.bool (isModal model)) ]
+            [ Html.div [ A.class "work-heading" ]
+                [ Html.div [] [ Html.h2 [ A.class "text-xl font-semibold" ] [ Html.text "Trabajo Profundo" ], Html.p [ A.class "work-muted" ] [ Html.text "Rolo · bloques de 20 minutos de trabajo + 10 de descanso · Ciudad de México" ] ]
+                , Html.span [ A.class "work-count" ] [ Html.text (String.fromInt (List.length (List.filter (\work -> work.status == W.Open) works)) ++ " trabajos abiertos") ]
                 ]
-            , proposals user board selected model
-            , cellEditor user board model
+            , case model.error of
+                Just error ->
+                    Html.p [ A.class "work-error", A.attribute "role" "alert" ] [ Html.text error ]
+
+                Nothing ->
+                    Html.text ""
+            , Html.fieldset [ A.disabled busy, A.class "work-fieldset" ]
+                [ editor user board model
+                , Html.div [ A.class "work-layout" ]
+                    [ Html.div [ A.class "work-sidebar" ]
+                        [ Html.h3 [ A.class "font-semibold" ] [ Html.text "Trabajos por agendar" ]
+                        , Html.p [ A.class "work-muted" ] [ Html.text "Arrastra al primer horario o elige «Agendar». Los bloques restantes siguen aquí." ]
+                        , if List.isEmpty pending then
+                            Html.p [ A.class "work-empty" ] [ Html.text "No hay bloques por agendar." ]
+
+                          else
+                            Html.div [ A.class "work-pending-list" ] (List.map (workCard user board selected) pending)
+                        , manualPlacement user board model
+                        ]
+                    , Html.div [ A.class "work-calendar" ]
+                        [ toolbar user model
+                        , if user == UserOne && (model.scope == Calendar.Day || model.scope == Calendar.Week) then
+                            availability board model
+
+                          else
+                            Html.text ""
+                        , calendarView user board selected model
+                        , legend
+                        , Html.div [ A.class "work-actions" ]
+                            [ Html.button [ A.id (listingTrigger OpenWorks), A.type_ "button", A.class "work-button", E.onClick (ShowListing OpenWorks) ] [ Html.text "Todos los trabajos" ]
+                            , Html.button [ A.id (listingTrigger ArchivedWorks), A.type_ "button", A.class "work-link", E.onClick (ShowListing ArchivedWorks) ] [ Html.text "Ver trabajos terminados y borrados" ]
+                            ]
+                        ]
+                    ]
+                , proposals user board selected model
+                , cellEditor user board model
+                ]
             ]
+        , Html.fieldset [ A.disabled busy, A.class "work-fieldset" ] [ listModal busy user board model ]
         ]
 
 
@@ -807,8 +868,8 @@ editor user board model =
             Html.text ""
 
         _ ->
-            Html.details [ A.class "work-editor", A.property "open" (Encode.bool (isEditing model.editor)) ]
-                [ Html.summary [ A.class "font-semibold" ]
+            Html.details [ A.class "work-editor", A.property "open" (Encode.bool (model.editor /= ClosedEditor)) ]
+                [ Html.summary [ A.class "font-semibold", E.preventDefaultOn "click" (Decode.succeed ( ToggleEditor, True )) ]
                     [ Html.text
                         (if isEditing model.editor then
                             "Editar trabajo"
@@ -863,7 +924,7 @@ draftFields user board model =
                     , A.type_ "text"
                     , A.value model.title
                     , E.onInput Title
-                    , A.maxlength 90
+                    , A.maxlength W.maxTitleLength
                     , A.required True
                     ]
                     []
@@ -1012,37 +1073,169 @@ workCard user board selected work =
         ]
 
 
-historyCard : User -> Board -> Maybe String -> W.Work -> Html Msg
-historyCard user board selected work =
-    Html.article [ A.classList [ ( "work-list-card", True ), ( "work-unrelated", unrelated selected work.link ) ] ]
-        [ Html.strong [] [ Html.text work.title ]
-        , Html.p [ A.class "work-muted" ] [ Html.text (W.realized work |> List.head |> Maybe.map (Tuple.second >> .title) |> Maybe.withDefault (parentLabel board work.link)) ]
-        , Html.p []
-            [ Html.text
-                ((if work.status == W.Deleted then
-                    "Borrado"
+
+-- One listing state prevents overlapping dialogs; each row owns its focus targets.
+
+
+listingTrigger : Listing -> String
+listingTrigger listing =
+    if listing == ArchivedWorks then
+        "work-history-trigger"
+
+    else
+        "work-list-trigger"
+
+
+rowActions : User -> Board -> W.Work -> List ( String, Msg, String )
+rowActions user board work =
+    if work.status == W.Open then
+        [ ( "edit-" ++ work.id, Edit work.id, "Editar" ) ]
+            ++ (if W.remaining work > 0 then
+                    [ ( "schedule-" ++ work.id, Choose (WholeWork work.id), "Agendar" ) ]
+
+                else
+                    []
+               )
+            ++ (if user == UserOne then
+                    [ ( "finish-" ++ work.id, Do (W.Finish (refOf work)), "Terminar" ) ]
+
+                else
+                    []
+               )
+
+    else if user == UserOne then
+        (if List.any (\snapshot -> snapshot.link == work.link) (links board) then
+            [ ( "reactivate-" ++ work.id, Do (W.Reactivate (refOf work)), "Reactivar" ) ]
+
+         else
+            []
+        )
+            ++ [ ( "purge-" ++ work.id, Do (W.Purge (refOf work)), "Borrar permanentemente" ) ]
+
+    else
+        []
+
+
+listModal : Bool -> User -> Board -> Model -> Html Msg
+listModal busy user board model =
+    if model.listing == NoListing then
+        Html.text ""
+
+    else
+        let
+            works =
+                Dict.values board.workPlan.works
+                    |> List.filter (\work -> (work.status == W.Open) == (model.listing == OpenWorks))
+
+            targets =
+                "work-list-close" :: List.concatMap (rowActions user board >> List.map (\( id, _, _ ) -> id)) works
+
+            row work =
+                Html.li [ A.class "work-list-row" ]
+                    [ Html.strong [ A.title work.title ] [ Html.text work.title ]
+                    , Html.span [ A.class "work-muted", A.title (parentLabel board work.link) ] [ Html.text (parentLabel board work.link) ]
+                    , Html.span [ A.class "work-muted" ]
+                        [ Html.text
+                            (if work.status == W.Open then
+                                String.fromInt (W.remaining work) ++ " por agendar · " ++ String.fromInt (List.length (W.realized work)) ++ " realizados"
+
+                             else
+                                (if work.status == W.Deleted then
+                                    "Borrado"
+
+                                 else
+                                    "Terminado"
+                                )
+                                    ++ " · "
+                                    ++ String.fromInt (List.length (W.realized work))
+                                    ++ " realizados"
+                            )
+                        ]
+                    , Html.div [ A.class "work-row-actions" ]
+                        (List.map
+                            (\( id, msg, label ) -> Html.button [ A.id id, A.type_ "button", A.class "work-link", E.onClick msg ] [ Html.text label ])
+                            (rowActions user board work)
+                        )
+                    ]
+        in
+        Html.div [ A.class "work-modal-backdrop" ]
+            [ Html.div
+                [ A.id "work-list-dialog"
+                , A.class "work-list-dialog"
+                , A.attribute "role" "dialog"
+                , A.attribute "aria-modal" "true"
+                , A.attribute "aria-labelledby" "work-list-title"
+                , A.tabindex -1
+                , E.preventDefaultOn "keydown"
+                    (listKeys
+                        (if busy then
+                            [ "work-list-dialog" ]
+
+                         else
+                            targets
+                        )
+                    )
+                ]
+                [ Html.div [ A.class "work-heading" ]
+                    [ Html.h3 [ A.id "work-list-title", A.class "font-semibold" ]
+                        [ Html.text
+                            (if model.listing == OpenWorks then
+                                "Todos los trabajos abiertos"
+
+                             else
+                                "Trabajos terminados y borrados"
+                            )
+                        ]
+                    , Html.button [ A.id "work-list-close", A.type_ "button", A.class "work-button", E.onClick CloseOverlay ] [ Html.text "Cerrar" ]
+                    ]
+                , if List.isEmpty works then
+                    Html.p [ A.class "work-empty" ] [ Html.text "No hay trabajos en este listado." ]
 
                   else
-                    "Terminado"
-                 )
-                    ++ " · "
-                    ++ String.fromInt (List.length (W.realized work))
-                    ++ " bloques realizados"
-                )
+                    Html.ul [ A.class "work-simple-list" ] (List.map row works)
+                , case model.error of
+                    Just error ->
+                        Html.p [ A.class "work-error", A.attribute "role" "alert" ] [ Html.text error ]
+
+                    Nothing ->
+                        Html.text ""
+                ]
             ]
-        , if work.status == W.Finished then
-            button (Delete work.id)
-                "work-link"
-                (if user == UserOne then
-                    "Borrar conservando historial"
 
-                 else
-                    "Proponer borrado"
-                )
 
-          else
-            Html.text ""
-        ]
+listKeys : List String -> Decode.Decoder ( Msg, Bool )
+listKeys targets =
+    Decode.map3 (\key shift target -> ( key, shift, target ))
+        (Decode.field "key" Decode.string)
+        (Decode.field "shiftKey" Decode.bool)
+        (Decode.at [ "target", "id" ] Decode.string)
+        |> Decode.andThen
+            (\( key, shift, target ) ->
+                if key == "Tab" then
+                    let
+                        index =
+                            List.indexedMap Tuple.pair targets
+                                |> List.filter (\( _, id ) -> id == target)
+                                |> List.head
+                                |> Maybe.map Tuple.first
+                                |> Maybe.withDefault -1
+
+                        next =
+                            modBy (List.length targets)
+                                (index
+                                    + (if shift then
+                                        -1
+
+                                       else
+                                        1
+                                      )
+                                )
+                    in
+                    Decode.succeed ( FocusAt (List.drop next targets |> List.head |> Maybe.withDefault "work-list-close"), True )
+
+                else
+                    Decode.fail "Other key"
+            )
 
 
 manualPlacement : User -> Board -> Model -> Html Msg
@@ -1052,7 +1245,7 @@ manualPlacement user board model =
             Html.text ""
 
         Just chosen ->
-            Html.div [ A.class "work-placement" ]
+            Html.div [ A.id "work-placement", A.class "work-placement", A.tabindex -1 ]
                 [ Html.h4 [ A.class "font-semibold" ] [ Html.text ("Colocar · " ++ selectionLabel board chosen) ]
                 , Html.p [ A.class "work-muted" ] [ Html.text "Elige fecha/hora o pulsa una celda. Una fecha llena conserva la ubicación original." ]
                 , field "Nueva fecha" (Html.input [ A.type_ "date", A.value model.moveDate, E.onInput MoveDate ] [])
@@ -1441,8 +1634,11 @@ blockCard user board selected model work block =
         first =
             (List.head run |> Maybe.map .id) == Just block.id
 
+        lastId =
+            List.reverse run |> List.head |> Maybe.map .id |> Maybe.withDefault block.id
+
         last =
-            (List.reverse run |> List.head |> Maybe.map .id) == Just block.id
+            lastId == block.id
 
         done =
             isRealized block
@@ -1474,6 +1670,7 @@ blockCard user board selected model work block =
             , ( "work-run-last", last )
             , ( "work-unrelated", unrelated selected work.link )
             ]
+        , E.on "dblclick" (Decode.map2 (\x y -> OpenMenu work.id lastId { x = x, y = y }) (Decode.field "clientX" Decode.float) (Decode.field "clientY" Decode.float))
         , A.title label
         , A.attribute "aria-label" label
         , A.draggable
@@ -1568,6 +1765,16 @@ blockMenu user model work lastBlock run =
             Html.text ""
         , if done then
             Html.span [ A.class "work-muted" ] [ Html.text "Bloque realizado" ]
+
+          else
+            Html.text ""
+        , if user == UserOne then
+            button (Do (W.DeleteBlock (refOf work) selected.id)) "work-link" "Eliminar bloque"
+
+          else
+            Html.text ""
+        , if user == UserOne && work.status == W.Open then
+            button (Do (W.Unplan (refOf work))) "work-link" "Regresar trabajo a Por agendar"
 
           else
             Html.text ""

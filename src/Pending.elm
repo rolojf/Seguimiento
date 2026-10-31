@@ -312,7 +312,7 @@ updateReady : Msg -> Board -> Model -> ( Model, Maybe Change )
 updateReady msg board model =
     case ( msg, model.ui ) of
         ( AddSeparator, Browsing ) ->
-            newDraft BlankDraft board model
+            newDraft (SeparatorDraft "") board model
 
         ( Edit itemId, Browsing ) ->
             case Dict.get itemId board.pending of
@@ -896,7 +896,7 @@ view state user board selected model =
                 Html.text ""
         , case model.ui of
             Editing draft ->
-                editorView state board model.error model.submitting draft
+                editorView state user board model.error model.submitting draft
 
             Dragging _ ->
                 Html.div [ A.class "mb-4 flex flex-wrap items-center gap-3 text-base", A.attribute "role" "status" ]
@@ -1188,7 +1188,7 @@ contentView state user ui item =
                         [ A.type_ "checkbox"
                         , A.id ("pending-complete-" ++ item.id)
                         , A.checked complete
-                        , A.disabled (state == Saving || item.deleted || Domain.pendingApproval item.fields.content /= Nothing)
+                        , A.disabled (state == Saving || item.deleted || (Domain.pendingApproval item.fields.content /= Nothing && not (Domain.mayCompleteUnapproved user item.fields.owner)))
                         , A.classList
                             [ ( "h-4 w-4 shrink-0", True )
                             , ( "ring-2 ring-amber-500 ring-offset-1"
@@ -1352,8 +1352,8 @@ itemLabel item =
             content
 
 
-editorView : SaveState -> Board -> Maybe String -> Submission -> Draft -> Html Msg
-editorView state board error submission draft =
+editorView : SaveState -> User -> Board -> Maybe String -> Submission -> Draft -> Html Msg
+editorView state user board error submission draft =
     let
         fieldState =
             if isReadOnly draft then
@@ -1393,12 +1393,8 @@ editorView state board error submission draft =
             (Html.select [ A.id "pending-owner", A.class inputClass, A.value (Domain.ownerLabel draft.owner), A.disabled (fieldState == Saving || wasDone || draft.origin /= Standalone), E.on "input" ownerInput ]
                 (List.map (\owner -> Html.option [ A.value (Domain.ownerLabel owner) ] [ Html.text (Domain.ownerLabel owner) ]) [ Rolando, Dot, Others ])
             )
-        , completionField fieldState draft
-        , if draft.target == Adding then
-            Html.text ""
-
-          else
-            editorOptions fieldState board draft
+        , completionField fieldState user draft
+        , editorOptions fieldState board draft
         , if draft.origin /= Standalone then
             Html.p [ A.class "text-sm text-slate-600" ]
                 [ Html.text "Vinculado a una actividad de proceso. Su responsable y tipo son fijos; puedes editar el texto. Al confirmar su cumplimiento se marca su casilla en el proceso; reabrirlo la desmarca." ]
@@ -1419,15 +1415,6 @@ editorView state board error submission draft =
             (editorButtons state draft
                 ++ [ button state Cancel "Cerrar" ]
             )
-        , if draft.target == Adding then
-            -- Keep the quick entry path in natural DOM order: text, owner, save.
-            Html.details [ A.class "space-y-4" ]
-                [ Html.summary [ A.class "cursor-pointer text-sm font-medium" ] [ Html.text "Más opciones: relación, tipo y posición" ]
-                , editorOptions fieldState board draft
-                ]
-
-          else
-            Html.text ""
         , if error /= Nothing && (isReadOnly draft || submission == StatusChange) then
             Html.div [ A.class "space-y-2 text-sm text-slate-600" ]
                 [ Html.p [] [ Html.text "Actualiza la versión antes de volver a descartar, restaurar o borrar. Este botón no modifica el registro." ]
@@ -1449,20 +1436,24 @@ editorOptions : SaveState -> Board -> Draft -> Html Msg
 editorOptions state board draft =
     Html.div [ A.class "space-y-4" ]
         [ relationField state board draft
-        , field "pending-kind"
-            "Tipo"
-            (Html.select
-                [ A.id "pending-kind"
-                , A.class inputClass
-                , A.value (contentKind draft.content)
-                , A.disabled (state == Saving || draft.origin /= Standalone || Domain.pendingCompletion (draftFields draft).content == Just Done)
-                , E.onInput KindChanged
-                ]
-                [ Html.option [ A.value "task" ] [ Html.text "Pendiente" ]
-                , Html.option [ A.value "blank" ] [ Html.text "Separador vacío" ]
-                , Html.option [ A.value "separator" ] [ Html.text "Separador con texto" ]
-                ]
-            )
+        , if draft.target == Adding then
+            Html.text ""
+
+          else
+            field "pending-kind"
+                "Tipo"
+                (Html.select
+                    [ A.id "pending-kind"
+                    , A.class inputClass
+                    , A.value (contentKind draft.content)
+                    , A.disabled (state == Saving || draft.origin /= Standalone || Domain.pendingCompletion (draftFields draft).content == Just Done)
+                    , E.onInput KindChanged
+                    ]
+                    [ Html.option [ A.value "task" ] [ Html.text "Pendiente" ]
+                    , Html.option [ A.value "blank" ] [ Html.text "Separador vacío" ]
+                    , Html.option [ A.value "separator" ] [ Html.text "Separador con texto" ]
+                    ]
+                )
         , if isReadOnly draft || draftCompletion draft == Done then
             Html.text ""
 
@@ -1508,15 +1499,15 @@ editorButtons state draft =
                    )
 
 
-completionField : SaveState -> Draft -> Html Msg
-completionField state draft =
+completionField : SaveState -> User -> Draft -> Html Msg
+completionField state user draft =
     case ( draft.target, draft.content ) of
         ( Saved _ _, TaskDraft _ status ) ->
             let
                 needsApproval =
                     case status of
                         AwaitingApproval _ ->
-                            True
+                            not (Domain.mayCompleteUnapproved user draft.owner)
 
                         _ ->
                             False
@@ -1595,7 +1586,7 @@ button state msg title =
         ([ A.type_ "button", E.onClick msg, A.disabled (state == Saving), A.class "rounded border border-slate-300 px-3 py-2 text-base font-medium hover:bg-slate-50 disabled:opacity-50" ]
             ++ (case msg of
                     AddTask ->
-                        [ A.id "pending-add", A.title "Añadir pendiente (Ctrl+A)", A.attribute "aria-keyshortcuts" "Control+A" ]
+                        [ A.id "pending-add", A.title "Añadir pendiente (Ctrl+T o Ctrl+A)", A.attribute "aria-keyshortcuts" "Control+T Control+A" ]
 
                     _ ->
                         []

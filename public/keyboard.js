@@ -1,6 +1,7 @@
 (() => {
   const addButtons = {
     a: "pending-shortcut",
+    t: "pending-shortcut",
     o: "opportunity-shortcut",
     r: "process-shortcut",
   };
@@ -13,7 +14,7 @@
     }
   });
 
-  // A document listener also covers an unfocused page and cancels browser shortcuts.
+  // Handle shortcuts delivered to the page; browsers can reserve Ctrl+T for a new tab.
   // Elm opens the section and keeps any draft already in progress.
   document.addEventListener("keydown", (event) => {
     if (event.defaultPrevented || !event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || event.isComposing) return;

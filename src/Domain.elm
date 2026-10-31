@@ -376,6 +376,15 @@ pendingApproval content =
             Nothing
 
 
+
+-- Rolo may complete Dot's tasks directly; completion still requires Dot's review.
+
+
+mayCompleteUnapproved : User -> Owner -> Bool
+mayCompleteUnapproved actor owner =
+    actor == UserOne && owner == Dot
+
+
 pendingReview : PendingContent -> Review
 pendingReview content =
     case content of

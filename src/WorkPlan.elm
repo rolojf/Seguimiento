@@ -1,4 +1,4 @@
-module WorkPlan exposing (Actor(..), Block, BlockState(..), Color(..), Command(..), Context, Edit(..), Fields, Link(..), Model, Proposal, Ref, Slot, Snapshot, Status(..), Work, apply, blocked, canExtend, empty, hasUnfinished, isFree, linkId, lunch, preview, proposalSlots, realized, remaining, slotKey, slotLabel, validate)
+module WorkPlan exposing (Actor(..), Block, BlockState(..), Color(..), Command(..), Context, Edit(..), Fields, Link(..), Model, Proposal, Ref, Slot, Snapshot, Status(..), Work, apply, blocked, canExtend, empty, hasUnfinished, isFree, linkId, lunch, maxTitleLength, preview, proposalSlots, realized, remaining, slotKey, slotLabel, validate)
 
 import Dict exposing (Dict)
 import Set
@@ -91,6 +91,10 @@ type Command
     = Apply Edit
     | Realize Ref String
     | Finish Ref
+    | DeleteBlock Ref String
+    | Unplan Ref
+    | Reactivate Ref
+    | Purge Ref
     | Extend Ref String
     | SetUnavailable WorkDate.Day (List Int)
     | SetAvailability WorkDate.Day (List Int) (List Edit)
@@ -98,6 +102,11 @@ type Command
     | Propose (List Edit)
     | Accept String Int (List Edit)
     | Reject String
+
+
+maxTitleLength : Int
+maxTitleLength =
+    30
 
 
 empty : Model
@@ -318,6 +327,55 @@ applyRolo context command model =
                 )
                 model
 
+        DeleteBlock reference blockId ->
+            findWork reference model
+                |> Result.andThen
+                    (\work ->
+                        if not (List.any (\block -> block.id == blockId) work.blocks) then
+                            Err "El bloque ya no existe."
+
+                        else
+                            let
+                                blocks =
+                                    List.filter (\block -> block.id /= blockId) work.blocks
+
+                                status =
+                                    if List.isEmpty blocks then
+                                        Deleted
+
+                                    else
+                                        work.status
+                            in
+                            Ok (saveWork { work | blocks = blocks, status = status } model)
+                    )
+
+        Unplan reference ->
+            changeWork reference (returnToQueue >> Ok) model
+                |> Result.andThen (validateFinal context)
+
+        Reactivate reference ->
+            findWork reference model
+                |> Result.andThen
+                    (\work ->
+                        if work.status == Open then
+                            Err "El trabajo ya está abierto."
+
+                        else
+                            Ok (saveWork (returnToQueue { work | status = Open }) model)
+                    )
+                |> Result.andThen (validateFinal context)
+
+        Purge reference ->
+            findWork reference model
+                |> Result.andThen
+                    (\work ->
+                        if work.status == Open then
+                            Err "Solo se pueden borrar definitivamente trabajos terminados o borrados."
+
+                        else
+                            Ok { model | works = Dict.remove work.id model.works }
+                    )
+
         Extend reference blockId ->
             changeWork reference
                 (\work ->
@@ -428,7 +486,65 @@ applyRolo context command model =
 
 newBlockId : Work -> String
 newBlockId work =
-    work.id ++ "-block-" ++ String.fromInt (work.version + List.length work.blocks + 1)
+    let
+        -- Closing a work can retain a high-numbered realized block on its own.
+        -- Reactivation must not reuse that block's identifier.
+        highest =
+            work.blocks
+                |> List.filterMap (.id >> String.split "-" >> List.reverse >> List.head >> Maybe.andThen String.toInt)
+                |> List.maximum
+                |> Maybe.withDefault 0
+    in
+    work.id ++ "-block-" ++ String.fromInt (max highest (work.version + List.length work.blocks) + 1)
+
+
+
+-- Returning to the queue preserves historical slots and snapshots. A closed
+-- or fully realized work needs one new block to make scheduling possible.
+
+
+returnToQueue : Work -> Work
+returnToQueue work =
+    let
+        blocks =
+            List.map
+                (\block ->
+                    case block.state of
+                        Scheduled _ ->
+                            { block | state = Unscheduled }
+
+                        _ ->
+                            block
+                )
+                work.blocks
+    in
+    { work
+        | blocks =
+            if List.any (\block -> block.state == Unscheduled) blocks then
+                blocks
+
+            else
+                blocks ++ [ { id = newBlockId work, state = Unscheduled } ]
+    }
+
+
+findWork : Ref -> Model -> Result String Work
+findWork reference model =
+    case Dict.get reference.id model.works of
+        Nothing ->
+            Err "El trabajo ya no existe."
+
+        Just work ->
+            if work.version /= reference.version then
+                Err "El trabajo cambió. Vuelve a revisarlo."
+
+            else
+                Ok work
+
+
+saveWork : Work -> Model -> Model
+saveWork work model =
+    { model | works = Dict.insert work.id { work | version = work.version + 1 } model.works }
 
 
 changeWork : Ref -> (Work -> Result String Work) -> Model -> Result String Model
@@ -592,8 +708,8 @@ applyEdit context edit model =
             createWork context fields (Just start) model
 
         Update reference title link ->
-            if String.isEmpty (String.trim title) || String.length title > 90 then
-                Err "El título requiere entre 1 y 90 caracteres."
+            if String.isEmpty (String.trim title) || String.length title > maxTitleLength then
+                Err "El título requiere entre 1 y 30 caracteres."
 
             else
                 changeWork reference (\work -> Ok { work | title = String.trim title, link = link }) model
@@ -681,8 +797,8 @@ createWork context fields start model =
     if Dict.member id model.works then
         Err "El identificador del nuevo trabajo ya existe."
 
-    else if String.isEmpty (String.trim fields.title) || String.length fields.title > 90 || fields.count < 1 || fields.count > 1000 then
-        Err "El trabajo requiere título (hasta 90 caracteres) y entre 1 y 1000 bloques."
+    else if String.isEmpty (String.trim fields.title) || String.length fields.title > maxTitleLength || fields.count < 1 || fields.count > 1000 then
+        Err "El trabajo requiere título (hasta 30 caracteres) y entre 1 y 1000 bloques."
 
     else
         let

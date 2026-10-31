@@ -108,3 +108,19 @@ Completed PLAN.md items retired by plan-retire, oldest retirement first.
 - [x] [Pendiente: publicación autorizada] Confirmar V3 publicada, preparar migración e instantáneas V4 y completar `lamdera check` con configuración válida y commit creado por Lamdera (context: docs/plan_context/trabajo-profundo-diseno.md). (done 2026-10-29 22:04 CST; commit 4ac86d3)
 - [x] [Pendiente: publicación autorizada] Verificar Lamdera 0.19.3-1.5.0 tras la actualización de Rolo y repetir `lamdera check` con salida 0 (context: docs/plan_context/trabajo-profundo-diseno.md). (done 2026-10-29 22:12 CST; commit 217dc73)
 - [x] [Pendiente: publicación autorizada] Incorporar código, dependencias declaradas, recursos y documentación al commit de publicación para acompañar Evergreen V4 (context: docs/plan_context/trabajo-profundo-diseno.md). (done 2026-10-29 22:12 CST; commit 217dc73)
+
+## Retired 2026-10-30
+
+- [x] [Ajustes implementados localmente] Quitar el subtítulo «Oportunidades, procesos, pendientes y Trabajo Profundo» por ser redundante con los enlaces de las secciones. (done 2026-10-30 CST; sin commit)
+- [x] [Ajustes implementados localmente] Corregir el cierre automático del formulario «Nuevo trabajo» en menos de un segundo tras abrirlo, que impide crear trabajos; debe permanecer abierto mientras se completa. (done 2026-10-30 CST; sin commit)
+- [x] [Ajustes implementados localmente] Limitar a 30 caracteres la descripción (título) al crear o editar trabajos, tanto en la interfaz como en la validación del backend/API. (done 2026-10-30 CST; sin commit)
+- [x] [Ajustes implementados localmente] Ajustar el CSS de los trabajos en el calendario para que el triangulito de acciones permanezca siempre visible a la derecha, incluso con textos largos existentes o columnas estrechas. (done 2026-10-30 CST; sin commit)
+- [x] [Ajustes implementados localmente] Añadir al menú del triangulito la opción de eliminar el bloque sin confirmación; si es el único bloque del trabajo, eliminar también el trabajo. (done 2026-10-30 CST; sin commit)
+- [x] [Ajustes implementados localmente] Añadir al menú del triangulito de los trabajos en el calendario la opción de regresarlos al listado «Por agendar». (done 2026-10-30 CST; sin commit)
+- [x] [Ajustes implementados localmente] Abrir el mismo menú del triangulito al hacer doble clic sobre un bloque de trabajo en el calendario. (done 2026-10-30 CST; sin commit)
+- [x] [Ajustes implementados localmente] Sustituir la sección colapsable de todos los trabajos situada arriba del calendario por un listado sencillo en una ventana modal, con un renglón por trabajo y un botón debajo del calendario para abrirlo. (done 2026-10-30 CST; sin commit)
+- [x] [Ajustes implementados localmente] Colocar el enlace para ver trabajos terminados y borrados debajo del calendario; abrir el listado en una ventana modal con botón para borrar permanentemente. (done 2026-10-30 CST; sin commit)
+- [x] [Ajustes implementados localmente] Permitir reactivar desde ese modal los trabajos previamente borrados o completados. (done 2026-10-30 CST; sin commit)
+- [x] [Ajustes implementados localmente] Permitir borrar definitivamente oportunidades y responsabilidades desde la sección Descartados, usando el descarte como paso previo al borrado. (done 2026-10-30 CST; sin commit)
+- [x] [Ajustes implementados localmente] Añadir el atajo Ctrl+T para abrir el menú de creación de una tarea. (done 2026-10-30 CST; sin commit)
+- [x] [Última entrega] Publicar V4 y confirmar que `https://seguimiento.lamdera.app/_i` devuelve `"v": 4`; despliegue ejecutado por Rolo. (done 2026-10-29 CST; commits 4ac86d3 y 217dc73)

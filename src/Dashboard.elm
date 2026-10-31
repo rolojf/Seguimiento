@@ -66,7 +66,7 @@ initCmd =
 
 isModal : Model -> Bool
 isModal model =
-    Processes.isModal model.processes
+    Processes.isModal model.processes || DeepWork.isModal model.deepWork
 
 
 isWaiting : Model -> Bool
@@ -277,6 +277,35 @@ view state user board model =
 
             Nothing ->
                 Html.text ""
+        , Html.div [ A.hidden True ]
+            [ shortcut
+                (if isModal model then
+                    Saving
+
+                 else
+                    sectionState
+                )
+                "pending-shortcut"
+                (PendingMsg Pending.add)
+            , shortcut
+                (if isModal model then
+                    Saving
+
+                 else
+                    sectionState
+                )
+                "opportunity-shortcut"
+                (OpportunityMsg Opportunities.add)
+            , shortcut
+                (if isModal model then
+                    Saving
+
+                 else
+                    sectionState
+                )
+                "process-shortcut"
+                (ProcessMsg Processes.add)
+            ]
         , viewFilter board opportunityFilter
         , accordion model
             MapSection
@@ -290,7 +319,7 @@ view state user board model =
             "process"
             "Procesos"
             "text-indigo-700"
-            False
+            (DeepWork.isModal model.deepWork)
             (Html.map ProcessMsg (Processes.view sectionState user board model.processes))
         , accordion model
             PendingSection
@@ -304,7 +333,7 @@ view state user board model =
             "work"
             "Trabajo Profundo"
             "text-violet-700"
-            (isModal model)
+            (Processes.isModal model.processes)
             (Html.map WorkMsg (DeepWork.view sectionState user board opportunityFilter model.deepWork))
         , Html.footer [ A.class "pb-6 text-center text-base text-slate-500" ]
             [ Html.text "Los cambios se guardan en Lamdera y se comparten entre los dos usuarios." ]

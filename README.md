@@ -30,14 +30,17 @@ impiden que una edición antigua sobrescriba un cambio ajeno; las vistas conserv
 los formularios abiertos cuando llegan actualizaciones. No se necesita sondeo
 HTTP periódico ni una base SQL adicional.
 
-Desde el tablero, Ctrl+A añade un pendiente, Ctrl+O una oportunidad y Ctrl+R
-un proceso; cada botón subraya su letra y muestra el atajo al pasar el cursor.
+Desde el tablero, Ctrl+T o Ctrl+A añade un pendiente, Ctrl+O una oportunidad y
+Ctrl+R un proceso. Los navegadores pueden reservar Ctrl+T para abrir una pestaña;
+cuando no entregan esa tecla a la página, se puede usar Ctrl+A o «Añadir pendiente».
 Dentro de un campo o formulario se conservan los atajos habituales
 del navegador, incluido Ctrl+A para seleccionar texto. Los atajos respetan los
 botones deshabilitados y no abren formularios durante una confirmación o guardado.
-Al añadir un pendiente, el cursor comienza en su texto: Tab pasa a Responsable,
-otro Tab a Guardar y Enter lo guarda y cierra el formulario cuando Lamdera confirma.
-Tipo y posición siguen disponibles en «Más opciones» después de los botones.
+Al añadir un pendiente, el cursor comienza en su texto. Las opciones de relación
+y posición están siempre visibles antes de Guardar; el alta no incluye selector
+Tipo. «Añadir separador» abre un formulario con texto opcional: vacío deja un
+espacio y con texto crea un separador rotulado. Guardar cierra el formulario
+cuando Lamdera confirma.
 
 Los procesos se distribuyen en dos columnas en pantalla ancha y una en móvil.
 La explicación de cada tarea aparece al pasar el puntero, enfocar o tocar su
@@ -109,14 +112,21 @@ Dot puede marcar una casilla pequeña junto a cada burbuja para sugerir su
 completado. Rolo ve esa sugerencia y decide: solo él puede completar una
 oportunidad, con confirmación. Sale del mapa y pasa al filtro «Completados»,
 donde solo Rolo puede borrarla definitivamente, también con confirmación.
+Rolo también puede borrar definitivamente oportunidades y responsabilidades desde
+«Descartados». Ambos caminos comprueban la versión y exigen terminar los trabajos
+y pendientes vinculados; el borrado retira el registro y no se puede deshacer.
 El descarte se mantiene como una acción distinta, reversible. Las sugerencias
 solo existen en oportunidades activas; al restaurar un descarte comienza sin
 sugerencia. El backend valida estos permisos y estados.
 
 En pendientes, ✓ aprueba y ✕ descarta. Una tarea debe aprobarse antes de marcarla
-como completada. Si Rolo la crea para sí mismo, se aprueba automáticamente.
+como completada, salvo cuando Rolo completa una tarea de Dot. Si Rolo la crea para
+sí mismo, se aprueba automáticamente.
 Si uno la asigna al otro, aprueba el destinatario; si Dot la crea para Dot,
-aprueba Rolo. Para «Otros» aprueba el otro usuario.
+aprueba Rolo. Para «Otros» aprueba el otro usuario. Rolo también puede editar,
+enviar a Box y completar pendientes de Dot. Puede completarlos desde la casilla
+o el editor sin esperar aprobación previa; conserva la revisión de cumplimiento
+por Dot.
 
 Al completar una tarea, el otro usuario ve «!» junto a su casilla: el primer
 clic inicia una espera de tres segundos, manteniendo la casilla en su lugar.

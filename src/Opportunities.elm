@@ -538,7 +538,7 @@ actionAvailable action item =
             Domain.opportunityActive item
 
         PermanentlyDelete ->
-            Domain.opportunityComplete item
+            item.location == Domain.OnBoard && (Domain.opportunityComplete item || Domain.opportunityDiscarded item)
 
 
 editFields : (OpportunityFields -> OpportunityFields) -> Model -> ( Model, Cmd Msg, Maybe Change )
@@ -861,7 +861,10 @@ view saveState user board opportunityFilter model =
                     ]
 
             DiscardedOnly ->
-                viewDiscarded state visible
+                Html.div [ Attr.class "grid min-w-0 gap-6" ]
+                    [ viewDiscarded state user visible
+                    , viewPanel state user board model.panel
+                    ]
 
             CompletedOnly ->
                 Html.div
@@ -914,8 +917,8 @@ viewCompleted state user items =
             )
 
 
-viewDiscarded : SaveState -> List Opportunity -> Html Msg
-viewDiscarded state items =
+viewDiscarded : SaveState -> User -> List Opportunity -> Html Msg
+viewDiscarded state user items =
     if List.isEmpty items then
         Html.p [ Attr.class "rounded-lg bg-stone-50 p-6 text-center text-base text-stone-500" ]
             [ Html.text "No hay elementos descartados en este filtro." ]
@@ -937,6 +940,11 @@ viewDiscarded state items =
                             , Html.time [ Attr.datetime item.updatedAt, Attr.class "block text-sm text-stone-500" ]
                                 [ Html.text ("Descartado el " ++ (String.left 19 item.updatedAt |> String.replace "T" " ") ++ " UTC") ]
                             , button state (Restore (Domain.ref item)) "Volver a vigentes" secondary
+                            , if user == UserOne then
+                                button state (AskPurge (Domain.ref item)) "Borrar definitivamente" "text-base text-red-700 underline"
+
+                              else
+                                Html.text ""
                             ]
                     )
             )
@@ -1409,6 +1417,11 @@ detailActions state user item =
         Html.div [ Attr.class "space-y-3" ]
             [ Html.p [ Attr.class "text-base text-stone-600" ] [ Html.text "Descartado" ]
             , button state (Restore (Domain.ref item)) "Volver a vigentes" secondary
+            , if user == UserOne then
+                button state (AskPurge (Domain.ref item)) "Borrar definitivamente" "text-base text-red-700 underline"
+
+              else
+                Html.text ""
             ]
 
     else
