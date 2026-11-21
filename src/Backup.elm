@@ -1,5 +1,7 @@
 module Backup exposing (decode, encode)
 
+import Activity
+import ActivityCodec
 import BoardStore
 import Dict exposing (Dict)
 import Domain exposing (..)
@@ -18,7 +20,7 @@ formatName =
 
 formatVersion : Int
 formatVersion =
-    6
+    7
 
 
 singleOwnerVersion : Int
@@ -62,6 +64,7 @@ type RowFormat
     | MultiOwnerRows
     | BoxRows
     | WorkRows
+    | ActivityRows
 
 
 decode : String -> Result String ( Board, Archive )
@@ -75,6 +78,9 @@ backupDecoder =
         |> D.andThen
             (\( format, version ) ->
                 if format == formatName && version == formatVersion then
+                    currentBackup ActivityRows (boxPendingRows ActivityRows)
+
+                else if format == formatName && version == 6 then
                     currentBackup WorkRows (boxPendingRows WorkRows)
 
                 else if format == formatName && version == 5 then
@@ -134,8 +140,14 @@ tablesDecoder : RowFormat -> Decoder (Dict String Pending) -> Decoder ( Board, A
 tablesDecoder rowFormat pendingRows =
     strict
         ([ "checks", "opportunities", "pending", "processes", "process_snapshots" ]
-            ++ (if rowFormat == WorkRows then
+            ++ (if hasWork rowFormat then
                     [ "work_plan", "pending_links" ]
+
+                else
+                    []
+               )
+            ++ (if rowFormat == ActivityRows then
+                    [ "activity", "revision", "pending_order_revision", "reviews" ]
 
                 else
                     []
@@ -156,6 +168,7 @@ tablesDecoder rowFormat pendingRows =
                   , pendingOrderRevision = 0
                   , workPlan = workPlan
                   , pendingLinks = pendingLinks
+                  , activity = { requirements = [], workOrigins = Dict.empty, workOrder = Dict.keys workPlan.works }
                   }
                 , Archive checks snapshots
                 )
@@ -165,22 +178,26 @@ tablesDecoder rowFormat pendingRows =
             (D.field "pending" pendingRows)
             (D.field "processes" (rows (processDecoder rowFormat)))
             (D.field "process_snapshots" (archiveRows snapshotDecoder))
-            (if rowFormat == WorkRows then
+            (if hasWork rowFormat then
                 D.field "work_plan" WorkCodec.modelDecoder
 
              else
                 D.succeed WorkPlan.empty
             )
-            (if rowFormat == WorkRows then
+            (if hasWork rowFormat then
                 D.field "pending_links" (D.dict WorkCodec.linkDecoder)
 
              else
                 D.succeed Dict.empty
             )
+            |> withBoardState rowFormat
             |> verified
                 (\( board, _ ) ->
                     if hasLinks rowFormat then
-                        validateLinks board |> Result.andThen (\_ -> validateWork board)
+                        validateLinks board
+                            |> Result.andThen (\_ -> validateWork board)
+                            |> Result.andThen (\_ -> Activity.validate board)
+                            |> Result.andThen (\_ -> Activity.validateAgenda board)
 
                     else
                         Ok ()
@@ -188,14 +205,130 @@ tablesDecoder rowFormat pendingRows =
         )
 
 
+hasWork : RowFormat -> Bool
+hasWork format =
+    format == WorkRows || format == ActivityRows
+
+
+
+-- V7 adds collaboration metadata separately from the shared work-plan codec.
+
+
+withBoardState : RowFormat -> Decoder ( Board, Archive ) -> Decoder ( Board, Archive )
+withBoardState format decoder =
+    if format /= ActivityRows then
+        decoder
+
+    else
+        D.map5
+            (\( board, archive ) activity revision orderRevision restore ->
+                restore { board | activity = activity, revision = revision, pendingOrderRevision = orderRevision }
+                    |> Result.map (\restored -> ( restored, archive ))
+            )
+            decoder
+            (D.field "activity" ActivityCodec.decoder)
+            (D.field "revision" nonnegativeInt)
+            (D.field "pending_order_revision" nonnegativeInt)
+            (D.field "reviews" reviewsDecoder)
+            |> D.andThen (Result.map D.succeed >> Result.withDefault (D.fail "Los avisos de revisión no corresponden al tablero."))
+
+
+reviewValue : Review -> E.Value
+reviewValue review =
+    case review of
+        Reviewed ->
+            E.null
+
+        NeedsReview user ->
+            E.string (userName user)
+
+
+reviewDecoder : Decoder Review
+reviewDecoder =
+    D.oneOf [ D.null Reviewed, D.map NeedsReview userDecoder ]
+
+
+encodeReviews : Board -> E.Value
+encodeReviews board =
+    E.object
+        [ ( "opportunities", E.dict identity (\item -> reviewValue item.review) board.opportunities )
+        , ( "processes"
+          , E.dict identity
+                (\item ->
+                    E.dict identity
+                        (\state ->
+                            E.object
+                                [ ( "applicability", reviewValue state.applicabilityReview )
+                                , ( "completions", E.list (\part -> reviewValue part.review) state.completions )
+                                ]
+                        )
+                        item.states
+                )
+                board.processes
+          )
+        ]
+
+
+reviewsDecoder : Decoder (Board -> Result String Board)
+reviewsDecoder =
+    D.map2
+        (\opportunities processes board ->
+            let
+                sameKeys left right =
+                    Dict.keys left == Dict.keys right
+
+                validProcess id process =
+                    Dict.get id processes
+                        |> Maybe.map
+                            (\states ->
+                                sameKeys states process.states
+                                    && List.all
+                                        (\( taskId, state ) ->
+                                            Dict.get taskId states
+                                                |> Maybe.map (\( _, reviews ) -> List.length reviews == List.length state.completions)
+                                                |> Maybe.withDefault False
+                                        )
+                                        (Dict.toList process.states)
+                            )
+                        |> Maybe.withDefault False
+
+                restoreProcess id process =
+                    { process
+                        | states =
+                            Dict.map
+                                (\taskId state ->
+                                    case Dict.get id processes |> Maybe.andThen (Dict.get taskId) of
+                                        Just ( applicability, completions ) ->
+                                            { state | applicabilityReview = applicability, completions = List.map2 (\part review -> { part | review = review }) state.completions completions }
+
+                                        Nothing ->
+                                            state
+                                )
+                                process.states
+                    }
+            in
+            if sameKeys opportunities board.opportunities && sameKeys processes board.processes && List.all (\( id, process ) -> validProcess id process) (Dict.toList board.processes) then
+                Ok
+                    { board
+                        | opportunities = Dict.map (\id item -> { item | review = Dict.get id opportunities |> Maybe.withDefault Reviewed }) board.opportunities
+                        , processes = Dict.map restoreProcess board.processes
+                    }
+
+            else
+                Err "Revisiones incompletas."
+        )
+        (D.field "opportunities" (D.dict reviewDecoder))
+        (D.field "processes" (D.dict (D.dict (D.map2 Tuple.pair (D.field "applicability" reviewDecoder) (D.field "completions" (D.list reviewDecoder))))))
+
+
 hasLinks : RowFormat -> Bool
 hasLinks format =
-    format == MultiOwnerRows || format == BoxRows || format == WorkRows
+    format == MultiOwnerRows || format == BoxRows || hasWork format
 
 
 locationFields : RowFormat -> List String
 locationFields format =
-    if format == BoxRows || format == WorkRows then
+    if format == BoxRows || hasWork format then
         [ "location" ]
 
     else
@@ -204,7 +337,7 @@ locationFields format =
 
 withLocation : RowFormat -> Decoder { a | location : Location } -> Decoder { a | location : Location }
 withLocation format decoder =
-    if format == BoxRows || format == WorkRows then
+    if format == BoxRows || hasWork format then
         D.map2 (\item location -> { item | location = location }) decoder (D.field "location" locationDecoder)
 
     else
@@ -648,6 +781,9 @@ processDecoder format =
                     ( [ "status" ], D.field "status" processStatus )
 
                 WorkRows ->
+                    ( [ "status" ], D.field "status" processStatus )
+
+                ActivityRows ->
                     ( [ "status" ], D.field "status" processStatus )
 
                 MultiOwnerRows ->
@@ -1407,6 +1543,14 @@ encode exportedAt board archive =
         ++ E.encode 0 (WorkCodec.model board.workPlan)
         ++ ",\"pending_links\":"
         ++ E.encode 0 (E.dict identity WorkCodec.link board.pendingLinks)
+        ++ ",\"activity\":"
+        ++ E.encode 0 (ActivityCodec.encode board.activity)
+        ++ ",\"revision\":"
+        ++ String.fromInt board.revision
+        ++ ",\"pending_order_revision\":"
+        ++ String.fromInt board.pendingOrderRevision
+        ++ ",\"reviews\":"
+        ++ E.encode 0 (encodeReviews board)
         ++ ",\"process_snapshots\":"
         ++ archive.snapshots
         ++ "}}"

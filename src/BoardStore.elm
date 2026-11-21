@@ -1,5 +1,6 @@
-module BoardStore exposing (apply, timestamp, validDate, validOffset, validTimestamp, validateOpportunity, validatePending, validateProcess)
+module BoardStore exposing (apply, preview, timestamp, validDate, validOffset, validTimestamp, validateOpportunity, validatePending, validateProcess)
 
+import Activity
 import Dict exposing (Dict)
 import Domain exposing (..)
 import Time
@@ -58,40 +59,128 @@ templateVersion =
 
 apply : User -> String -> Change -> Board -> Result String Board
 apply actor now change board =
+    let
+        accept ( updated, impact ) =
+            if impact == { releases = [], removed = [] } then
+                Ok { updated | revision = board.revision + 1 }
+
+            else
+                Err "Este cambio requiere revisar y confirmar las reservas o los requisitos afectados."
+    in
+    case change of
+        ConfirmImpact revision expected inner ->
+            if actor /= UserOne then
+                Err "Solo Rolo puede confirmar cambios que afectan reservas o requisitos."
+
+            else if revision /= board.revision then
+                Err "El tablero cambió. Revisa otra vez el impacto antes de confirmar."
+
+            else
+                preview actor now inner board
+                    |> Result.andThen
+                        (\( updated, actual ) ->
+                            if actual == expected then
+                                Ok { updated | revision = board.revision + 1 }
+
+                            else
+                                Err "El impacto cambió. Revisa los bloques afectados otra vez."
+                        )
+
+        _ ->
+            preview actor now change board |> Result.andThen accept
+
+
+preview : User -> String -> Change -> Board -> Result String ( Board, Impact )
+preview actor now change board =
     if not (validTimestamp now) then
         Err "La fecha del servidor no es válida."
 
     else
-        changeBoard actor now change board
-            |> Result.andThen (syncLinkedPending now board)
-            |> Result.andThen validatePendLinks
-            |> Result.map (\updated -> { updated | revision = board.revision + 1 })
+        case change of
+            ConfirmImpact _ _ _ ->
+                Err "No se pueden anidar confirmaciones."
+
+            _ ->
+                changeBoard actor now change board
+                    |> Result.andThen Activity.checkCopies
+                    |> Result.andThen (syncLinkedPending now board)
+                    |> Result.andThen (syncWorkOrigins now board)
+                    |> Result.andThen validatePendLinks
+                    |> Result.map syncWorkOrder
+                    |> Result.andThen (Activity.prepare board)
+
+
+
+-- Keep the full manual order, including archives; filtering never rewrites it.
+
+
+syncWorkOrder : Board -> Board
+syncWorkOrder board =
+    let
+        activity =
+            board.activity
+
+        retained =
+            List.filter (\id -> Dict.member id board.workPlan.works) activity.workOrder
+
+        added =
+            Dict.keys board.workPlan.works |> List.filter (\id -> not (List.member id retained))
+    in
+    { board | activity = { activity | workOrder = retained ++ added } }
 
 
 changeBoard : User -> String -> Change -> Board -> Result String Board
 changeBoard actor now change board =
     case change of
+        ConfirmImpact _ _ _ ->
+            Err "Confirma el cambio desde el límite de la transacción."
+
+        SetRequirements revision target requirements ->
+            checkRevision revision board
+                |> Result.andThen (\_ -> setRequirements actor now target requirements board)
+
+        ConvertToWork revision reference fields ->
+            checkRevision revision board
+                |> Result.andThen (\_ -> convertToWork actor now reference fields board)
+
+        ConvertToPending revision reference ->
+            checkRevision revision board
+                |> Result.andThen (\_ -> convertToPending actor now reference board)
+
+        MoveWork revision reference steps ->
+            checkRevision revision board
+                |> Result.andThen (\_ -> moveWork actor reference steps board)
+
         WorkChange command ->
             case WorkDate.fromTimestamp now of
                 Nothing ->
                     Err "No se pudo determinar la fecha civil."
 
                 Just clock ->
-                    WorkPlan.apply
-                        { actor =
-                            if actor == UserOne then
-                                WorkPlan.Rolo
+                    let
+                        context =
+                            { actor =
+                                if actor == UserOne then
+                                    WorkPlan.Rolo
 
-                            else
-                                WorkPlan.Dot
-                        , links = workLinks board
-                        , day = clock.day
-                        , minute = clock.minute
-                        , revision = board.revision
-                        }
-                        command
-                        board.workPlan
-                        |> Result.map (\workPlan -> { board | workPlan = workPlan })
+                                else
+                                    WorkPlan.Dot
+                            , links = workLinks board
+                            , day = clock.day
+                            , minute = clock.minute
+                            , revision = board.revision
+                            }
+
+                        result =
+                            case command of
+                                WorkPlan.ScheduleNext reference count ->
+                                    Activity.earliest (WorkRef reference.id) board
+                                        |> Result.andThen (\limit -> WorkPlan.scheduleNext context limit reference count board.workPlan)
+
+                                _ ->
+                                    WorkPlan.apply context command board.workPlan
+                    in
+                    result |> Result.map (\workPlan -> { board | workPlan = workPlan })
 
         SetPendingLink reference link ->
             setPendingLink now reference link board
@@ -329,6 +418,237 @@ syncLinkedPending now previous updated =
                             )
                             synced.processes
                 }
+            )
+
+
+
+-- A converted process activity is completed only by finishing its work, never
+-- by scheduling or realizing a block. Reopening clears that exact owner's part.
+
+
+syncWorkOrigins : String -> Board -> Board -> Result String Board
+syncWorkOrigins now previous updated =
+    Dict.toList updated.activity.workOrigins
+        |> List.foldl
+            (\( id, origin ) result ->
+                result
+                    |> Result.andThen
+                        (\board ->
+                            case ( Dict.get id previous.workPlan.works, Dict.get id updated.workPlan.works ) of
+                                ( Just old, Just work ) ->
+                                    if old.status == work.status || work.status == WorkPlan.Deleted then
+                                        Ok board
+
+                                    else
+                                        let
+                                            item =
+                                                Pending id (PendingFields (PendingTask work.title Approved) Rolando) False 1 now now 0 origin OnBoard
+                                        in
+                                        linkedTask item board
+                                            |> Result.map
+                                                (\( process, state ) ->
+                                                    case origin of
+                                                        ProcessTask _ taskId ->
+                                                            let
+                                                                completion =
+                                                                    if work.status == WorkPlan.Finished then
+                                                                        Done
+
+                                                                    else
+                                                                        Todo
+
+                                                                changed =
+                                                                    setOwnerState (OwnerState Rolando completion Reviewed) state
+                                                            in
+                                                            { board | processes = Dict.insert process.id (touch now { process | states = Dict.insert taskId changed process.states }) board.processes }
+
+                                                        Standalone ->
+                                                            board
+                                                )
+
+                                _ ->
+                                    Ok board
+                        )
+            )
+            (Ok updated)
+
+
+checkRevision : Int -> Board -> Result String ()
+checkRevision revision board =
+    if revision == board.revision then
+        Ok ()
+
+    else
+        Err "El tablero cambió. Vuelve a revisar esta operación."
+
+
+setRequirements : User -> String -> ActivityTarget -> List ActivityRef -> Board -> Result String Board
+setRequirements actor now target requirements board =
+    if not (List.all (Activity.exists board) requirements) then
+        Err "Uno de los requisitos ya no existe."
+
+    else
+        setCheckedReqs actor now target requirements board
+
+
+setCheckedReqs : User -> String -> ActivityTarget -> List ActivityRef -> Board -> Result String Board
+setCheckedReqs actor now target requirements board =
+    let
+        save source updated =
+            let
+                activity =
+                    updated.activity
+            in
+            { updated | activity = { activity | requirements = List.filter (\edge -> edge.dependent /= source) activity.requirements ++ List.map (Requirement source) requirements } }
+    in
+    case target of
+        PendingTarget reference ->
+            active reference board.pending
+                |> Result.andThen
+                    (\item ->
+                        if pendingCompletion item.fields.content == Nothing then
+                            Err "Un separador no puede tener requisitos."
+
+                        else
+                            Ok (save (PendingRef item.id) { board | pending = Dict.insert item.id (touch now item) board.pending })
+                    )
+
+        WorkTarget reference ->
+            current reference board.workPlan.works
+                |> Result.andThen
+                    (\work ->
+                        if actor /= UserOne || work.status /= WorkPlan.Open then
+                            Err "Solo Rolo puede editar los requisitos de un trabajo abierto."
+
+                        else
+                            let
+                                plan =
+                                    board.workPlan
+                            in
+                            Ok (save (WorkRef work.id) { board | workPlan = { plan | works = Dict.insert work.id { work | version = work.version + 1 } plan.works } })
+                    )
+
+
+convertToWork : User -> String -> Ref -> WorkPlan.Fields -> Board -> Result String Board
+convertToWork actor now reference fields board =
+    active reference board.pending
+        |> Result.andThen
+            (\item ->
+                if actor /= UserOne || item.fields.owner /= Rolando || pendingStatus item /= Just Approved then
+                    Err "Solo Rolo puede convertir un pendiente suyo aprobado y sin completar."
+
+                else if pendingLink board item |> Maybe.map ((/=) fields.link) |> Maybe.withDefault False then
+                    Err "El trabajo debe conservar la relación del pendiente."
+
+                else
+                    let
+                        workId =
+                            "work-" ++ String.fromInt board.workPlan.nextId
+
+                        activity =
+                            board.activity
+                    in
+                    changeBoard actor now (WorkChange (WorkPlan.Apply (WorkPlan.Create fields))) board
+                        |> Result.map
+                            (\created ->
+                                { created
+                                    | pending = Dict.remove item.id created.pending
+                                    , pendingLinks = Dict.remove item.id created.pendingLinks
+                                    , activity =
+                                        { activity
+                                            | workOrigins =
+                                                if item.origin == Standalone then
+                                                    activity.workOrigins
+
+                                                else
+                                                    Dict.insert workId item.origin activity.workOrigins
+                                        }
+                                }
+                                    |> Activity.redirect (PendingRef item.id) (WorkRef workId)
+                                    |> normalizePending Rolando
+                                    |> advancePendingOrder board
+                            )
+            )
+
+
+convertToPending : User -> String -> Ref -> Board -> Result String Board
+convertToPending actor now reference board =
+    current reference board.workPlan.works
+        |> Result.andThen
+            (\work ->
+                if actor /= UserOne || work.status /= WorkPlan.Open then
+                    Err "Solo Rolo puede convertir un trabajo abierto en pendiente."
+
+                else
+                    let
+                        ( id, nextId ) =
+                            freshId board
+
+                        origin =
+                            Dict.get work.id board.activity.workOrigins |> Maybe.withDefault Standalone
+
+                        item =
+                            Pending id (PendingFields (PendingTask work.title Approved) Rolando) False initialVersion now now (List.length (orderedPending Rolando board)) origin OnBoard
+
+                        plan =
+                            board.workPlan
+
+                        activity =
+                            board.activity
+                    in
+                    Ok
+                        { board
+                            | pending = Dict.insert id item board.pending
+                            , pendingLinks = Dict.insert id work.link board.pendingLinks
+                            , nextId = nextId
+                            , workPlan = { plan | works = Dict.remove work.id plan.works }
+                            , activity = { activity | workOrigins = Dict.remove work.id activity.workOrigins }
+                        }
+                        |> Result.map (Activity.redirect (WorkRef work.id) (PendingRef id) >> advancePendingOrder board)
+            )
+
+
+moveWork : User -> Ref -> Int -> Board -> Result String Board
+moveWork actor reference steps board =
+    current reference board.workPlan.works
+        |> Result.andThen
+            (\work ->
+                if actor /= UserOne || work.status /= WorkPlan.Open then
+                    Err "Solo Rolo puede ordenar trabajos abiertos."
+
+                else
+                    let
+                        openIds =
+                            Activity.orderedWorks board |> List.filter (\item -> item.status == WorkPlan.Open) |> List.map .id
+
+                        index =
+                            openIds |> List.indexedMap Tuple.pair |> List.filter (Tuple.second >> (==) work.id) |> List.head |> Maybe.map Tuple.first |> Maybe.withDefault 0
+
+                        rest =
+                            List.filter ((/=) work.id) openIds
+
+                        destination =
+                            clamp 0 (List.length rest) (index + steps)
+
+                        ordered =
+                            List.take destination rest ++ [ work.id ] ++ List.drop destination rest
+
+                        replace id ( available, result ) =
+                            if List.member id openIds then
+                                case available of
+                                    first :: tail ->
+                                        ( tail, result ++ [ first ] )
+
+                                    [] ->
+                                        ( [], result ++ [ id ] )
+
+                            else
+                                ( available, result ++ [ id ] )
+
+                        activity =
+                            board.activity
+                    in
+                    Ok { board | activity = { activity | workOrder = List.foldl replace ( ordered, [] ) activity.workOrder |> Tuple.second } }
             )
 
 
@@ -1242,8 +1562,15 @@ checkTaskLink : String -> String -> TaskChange -> Board -> Result String ()
 checkTaskLink processId taskId change board =
     case change of
         SetCompletion owner _ ->
-            if Dict.values board.pending |> List.any (\item -> item.origin == ProcessTask processId taskId && item.fields.owner == owner && not item.deleted) then
+            if linkedWork processId taskId owner board || (Dict.values board.pending |> List.any (\item -> item.origin == ProcessTask processId taskId && item.fields.owner == owner && not item.deleted)) then
                 Err "Gestiona el cumplimiento de este responsable desde Pendientes."
+
+            else
+                Ok ()
+
+        ExcludeTask ->
+            if linkedWork processId taskId Rolando board then
+                Err "Convierte el trabajo vinculado en pendiente antes de cancelar esta actividad."
 
             else
                 Ok ()
@@ -1264,7 +1591,7 @@ sendToPending actor now reference taskId board =
 
                         else
                             taskOwners task
-                                |> List.filter (\owner -> (ownerState owner state).completion /= Done)
+                                |> List.filter (\owner -> (ownerState owner state).completion /= Done && not (linkedWork process.id task.id owner board))
                                 |> List.foldl (sendOwnerPending actor now process task) board
                                 |> advancePendingOrder board
                                 |> advanceLinkVersion now process board
@@ -1322,6 +1649,15 @@ sendOwnerPending actor now process task owner board =
 
 withdrawPending : String -> Ref -> String -> Board -> Result String Board
 withdrawPending now reference taskId board =
+    if linkedWork reference.id taskId Rolando board then
+        Err "Convierte primero el trabajo vinculado en pendiente para retirar sus copias."
+
+    else
+        withdrawCopies now reference taskId board
+
+
+withdrawCopies : String -> Ref -> String -> Board -> Result String Board
+withdrawCopies now reference taskId board =
     activeProcess reference board
         |> Result.andThen
             (\process ->
@@ -1454,7 +1790,7 @@ completeProcess actor now reference board =
         activeProcess reference board
             |> Result.andThen
                 (\process ->
-                    if Dict.values board.pending |> List.any (\item -> pendingProcess item == Just process.id && not item.deleted && not (pendingIsComplete item.fields.content)) then
+                    if WorkPlan.hasUnfinished (WorkPlan.ProcessLink process.id) board.workPlan || (Dict.values board.pending |> List.any (\item -> pendingProcess item == Just process.id && not item.deleted && not (pendingIsComplete item.fields.content))) then
                         Err "Finaliza o descarta los pendientes vinculados antes de completar el proceso."
 
                     else

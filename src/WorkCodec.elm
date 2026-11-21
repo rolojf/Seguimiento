@@ -118,6 +118,9 @@ block value =
                 W.Scheduled time ->
                     [ ( "estado", E.string "agendado" ), ( "horario", slot time ) ]
 
+                W.Started time history ->
+                    [ ( "estado", E.string "iniciado" ), ( "horario", slot time ), ( "historial", snapshot history ) ]
+
                 W.Realized time history ->
                     [ ( "estado", E.string "realizado" ), ( "horario", slot time ), ( "historial", snapshot history ) ]
     in
@@ -137,6 +140,9 @@ blockDecoder =
 
                         "agendado" ->
                             D.map W.Scheduled (D.field "horario" slotDecoder)
+
+                        "iniciado" ->
+                            D.map2 W.Started (D.field "horario" slotDecoder) (D.field "historial" snapshotDecoder)
 
                         "realizado" ->
                             D.map2 W.Realized (D.field "horario" slotDecoder) (D.field "historial" snapshotDecoder)
@@ -357,6 +363,9 @@ modelDecoder =
                                             Nothing
 
                                         W.Scheduled time ->
+                                            Just (W.slotKey time)
+
+                                        W.Started time _ ->
                                             Just (W.slotKey time)
 
                                         W.Realized time _ ->

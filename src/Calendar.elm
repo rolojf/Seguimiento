@@ -471,7 +471,7 @@ viewTimed options dates =
                     dates
                 ++ List.concatMap
                     (\index ->
-                        Html.div [ Html.Attributes.class "work-hour" ]
+                        Html.div [ Html.Attributes.classList [ ( "work-hour", True ), ( "work-half-hour", modBy 2 index == 1 ) ] ]
                             [ Html.text
                                 (String.padLeft 2 '0' (String.fromInt (7 + index // 2))
                                     ++ (if modBy 2 index == 0 then

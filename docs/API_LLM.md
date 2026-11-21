@@ -416,7 +416,7 @@ la sugerencia en `false`.
 
 El actor sigue siendo Dot y el responsable de todo trabajo es Rolo. No hay operaciones API para realizar bloques, terminar trabajos, cambiar bloqueos o comida, aceptar o rechazar propuestas. Solo Rolo hace esas acciones desde el tablero. Las propuestas se guardan separadas de la agenda confirmada y se revisan completas.
 
-Desde el tablero, Rolo también puede eliminar un bloque concreto (incluso realizado), regresar un trabajo a «Por agendar», reactivar trabajos terminados/borrados o borrarlos definitivamente. Eliminar el último bloque deja el trabajo como borrado recuperable. Desagendar y reactivar conservan los bloques realizados y sus historiales; si no quedan bloques pendientes, añaden uno por agendar. Reactivar exige que la relación siga disponible. El borrado normal del trabajo conserva lo realizado; el borrado definitivo elimina también ese historial y solo admite trabajos cerrados. Estas acciones no amplían las operaciones API de Dot.
+Desde el tablero, Rolo también puede eliminar un bloque concreto (incluso realizado), regresar un trabajo a «Por agendar», reactivar trabajos terminados/borrados o borrarlos definitivamente. Eliminar el último bloque deja el trabajo como borrado recuperable. Desagendar y reactivar conservan los bloques realizados y sus historiales; si no quedan bloques pendientes, añaden uno por agendar. Reactivar exige que la relación siga disponible. La candidata V6 conserva también los bloques empezados sin marcar realizado; reactivar un trabajo de proceso se rechaza si ese origen ya tiene otro pendiente o trabajo activo de Rolo. El borrado normal del trabajo conserva ambos tipos de historial; el borrado definitivo elimina también ese historial y solo admite trabajos cerrados. Estas acciones no amplían las operaciones API de Dot.
 
 ### Consulta `POST /_r/trabajo-profundo`
 
@@ -449,7 +449,15 @@ Un trabajo contiene `id`, `titulo`, `relacion`, `version`, `estado` (`abierto`, 
 {"id":"work-demo-block-3","estado":"realizado","horario":{"fecha":"2026-10-28","hora":"09:30"},"historial":{"relacion":{"tipo":"oportunidad","id":"oportunidad-demo-1"},"titulo":"Padre ficticio al realizar","color":"ventex-oportunidad"}}
 ```
 
-Una relación es `{"tipo":"oportunidad","id":"…"}` (también para responsabilidades) o `{"tipo":"proceso","id":"…"}`. Un historial y cada elemento de `relaciones` contienen `relacion`, `titulo` y `color`: `ventex-oportunidad`, `ventex-responsabilidad`, `contratista-oportunidad`, `contratista-responsabilidad` o `proceso`. El historial fija esos datos al realizar el bloque y se conserva al borrar el trabajo o permitir el borrado del padre.
+La candidata V6 añade historial empezado **sin marcar realizado** al terminar un trabajo:
+
+```json
+{"id":"work-demo-block-4","estado":"iniciado","horario":{"fecha":"2026-10-28","hora":"10:00"},"historial":{"relacion":{"tipo":"oportunidad","id":"oportunidad-demo-1"},"titulo":"Padre ficticio al terminar","color":"ventex-oportunidad"}}
+```
+
+`iniciado` no significa `realizado`; conserva la celda original y no incrementa el número de bloques realizados. El respaldo v7 usa la misma distinción; no se amplían las operaciones de escritura de Dot.
+
+Una relación es `{"tipo":"oportunidad","id":"…"}` (también para responsabilidades) o `{"tipo":"proceso","id":"…"}`. Un historial y cada elemento de `relaciones` contienen `relacion`, `titulo` y `color`: `ventex-oportunidad`, `ventex-responsabilidad`, `contratista-oportunidad`, `contratista-responsabilidad` o `proceso`. El historial fija esos datos al realizar el bloque o al conservarlo empezado cuando termina el trabajo. Se conserva en el borrado recuperable del trabajo o del padre; el borrado definitivo del trabajo elimina también ese historial.
 
 Cada fecha de `disponibilidad` contiene `fecha`, `bloqueados` (lista de horas), `libres` (lista de horas) y `propuestas` (objetos `id`, `titulo`, `horario`). Los horarios civiles válidos son `07:00`, `07:30`, …, `22:30`, en la referencia fija UTC−06:00 de Rolo, sin conversión por dispositivo. Comida, bloqueos, bloques confirmados y propuestas visibles excluyen horas de `libres`. Una propuesta visible puede señalar también el origen de un movimiento, edición o borrado; no equivale a una reserva confirmada. Sin rango, `disponibilidad` es `[]`.
 
@@ -491,7 +499,7 @@ Ejemplo ficticio para proponer una reubicación:
 
 El acuse usa el sobre común con `operacion:"proponer-trabajo"`, `recurso:"trabajo-profundo"` e `id:null`. **202 no confirma almacenamiento ni aprobación de Rolo.** Después consultar `trabajo-profundo`: una propuesta almacenada contiene `id`, `revision` de origen, `nextId` y `cambios`. `nextId` es la semilla reservada de los trabajos nuevos para su proyección estable, no un campo admitido en esta escritura ni un ID de solicitud HTTP. Aceptar o rechazar elimina la propuesta pendiente; no hay historial API de decisiones ni endpoint de estado de solicitudes.
 
-Rolo acepta o rechaza todo el conjunto y resuelve conflictos antes de confirmar. Se revalidan la revisión actual, versiones de trabajos y agenda final; un fallo conserva todo el estado anterior. Los bloques realizados no se mueven ni se inventan mediante propuestas. Tras una respuesta perdida, mantener revisión y versiones originales al reintentar; no renovarlas automáticamente ni deducir éxito solo del título o de una consulta vacía.
+Rolo acepta o rechaza todo el conjunto y resuelve conflictos antes de confirmar. Se revalidan la revisión actual, versiones de trabajos y agenda final; un fallo conserva todo el estado anterior. Los bloques realizados y los empezados conservados no se mueven ni se inventan mediante propuestas. Tras una respuesta perdida, mantener revisión y versiones originales al reintentar; no renovarlas automáticamente ni deducir éxito solo del título o de una consulta vacía.
 
 ## Escrituras: contrato y recepción diferida
 

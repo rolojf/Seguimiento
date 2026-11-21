@@ -1,5 +1,6 @@
-module Pending exposing (Model, Msg, add, init, isAdd, isLocal, isReview, isWaiting, settle, subscriptions, update, view)
+module Pending exposing (Model, Msg(..), add, init, isAdd, isLocal, isReview, isWaiting, settle, subscriptions, update, view)
 
+import ActivityUi
 import Bitwise
 import Box
 import Browser.Dom
@@ -22,6 +23,7 @@ type alias Model =
     , submitting : Submission
     , error : Maybe String
     , nextReview : Int
+    , rightOwner : Owner
     }
 
 
@@ -133,6 +135,10 @@ type Msg
     | ReleaseDrag
     | CancelDrag
     | FocusedInput
+    | ActivityAction ActivityUi.Msg
+    | RightOwner Owner
+    | RestoreRow Ref
+    | PurgeRow Ref
 
 
 add : Msg
@@ -147,7 +153,7 @@ isAdd msg =
 
 init : Model
 init =
-    { ui = Browsing, filter = ActiveItems, submitting = Idle, error = Nothing, nextReview = 0 }
+    { ui = Browsing, filter = ActiveItems, submitting = Idle, error = Nothing, nextReview = 0, rightOwner = Dot }
 
 
 reviewDelay : Float
@@ -225,15 +231,15 @@ isLocal msg =
             False
 
 
-update : User -> Msg -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
-update user msg board model =
+update : User -> Domain.ActivityFilter -> Msg -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
+update user selected msg board model =
     case ( msg, model.ui ) of
         ( AddTask, Browsing ) ->
             let
                 ( updated, change ) =
                     newDraft (TaskDraft "" Approved) board model
             in
-            ( updated, Browser.Dom.focus "pending-content" |> Task.attempt (\_ -> FocusedInput), change )
+            ( preselect selected updated, Browser.Dom.focus "pending-content" |> Task.attempt (\_ -> FocusedInput), change )
 
         ( ReviewClick reference clickedAt, Browsing ) ->
             if canReview user reference board then
@@ -280,9 +286,50 @@ update user msg board model =
         _ ->
             let
                 ( updated, change ) =
-                    updateReady msg board model
+                    if selected /= Domain.AllActivities && isOrderDrag msg then
+                        ( { model | ui = Browsing }, Nothing )
+
+                    else
+                        updateReady msg board (withoutShift selected model)
             in
             ( updated, Cmd.none, change )
+
+
+isOrderDrag : Msg -> Bool
+isOrderDrag msg =
+    case msg of
+        BeginDrag _ ->
+            True
+
+        ReleaseDrag ->
+            True
+
+        _ ->
+            False
+
+
+preselect : Domain.ActivityFilter -> Model -> Model
+preselect selected model =
+    case ( selected, model.ui ) of
+        ( Domain.OpportunityFilter id, Editing draft ) ->
+            { model | ui = Editing { draft | relation = ExistingRelation (WorkPlan.OpportunityLink id) } }
+
+        _ ->
+            model
+
+
+withoutShift : Domain.ActivityFilter -> Model -> Model
+withoutShift selected model =
+    case model.ui of
+        Editing draft ->
+            if selected /= Domain.AllActivities then
+                { model | ui = Editing { draft | shift = "0" } }
+
+            else
+                model
+
+        _ ->
+            model
 
 
 canReview : User -> Ref -> Board -> Bool
@@ -311,6 +358,15 @@ finishReview user board waiting change model =
 updateReady : Msg -> Board -> Model -> ( Model, Maybe Change )
 updateReady msg board model =
     case ( msg, model.ui ) of
+        ( RightOwner owner, Browsing ) ->
+            ( { model | rightOwner = owner }, Nothing )
+
+        ( RestoreRow reference, Browsing ) ->
+            ( model, Just (RestorePending reference) )
+
+        ( PurgeRow reference, Browsing ) ->
+            ( model, Just (PurgePending reference) )
+
         ( AddSeparator, Browsing ) ->
             newDraft (SeparatorDraft "") board model
 
@@ -840,8 +896,8 @@ escapeKey =
             )
 
 
-view : SaveState -> User -> Board -> Maybe String -> Model -> Html Msg
-view state user board selected model =
+view : SaveState -> User -> Board -> Domain.ActivityFilter -> Model -> Html msg -> (Msg -> msg) -> Html msg
+view state user board selected model central toMsg =
     let
         items =
             Dict.values board.pending |> List.filter (\item -> item.location == Domain.OnBoard && matchesRelation board selected item)
@@ -864,84 +920,122 @@ view state user board selected model =
     in
     -- section-pending supplies the section accent; neutral surfaces follow the global theme.
     Html.section [ A.id "pendientes", A.class "section-pending rounded-xl border border-slate-200 bg-white p-5 sm:p-7" ]
-        [ Html.div [ A.class "mb-5 flex flex-wrap items-center justify-between gap-3" ]
-            [ Html.div []
-                [ Html.h2 [ A.class "text-xl font-semibold text-slate-900" ] [ Html.text "Pendientes" ]
-                , Html.p [ A.class "text-base text-slate-500" ]
-                    [ Html.text
+        (List.map (Html.map toMsg)
+            [ Html.div [ A.class "mb-5 flex flex-wrap items-center justify-between gap-3" ]
+                [ Html.div []
+                    [ Html.h2 [ A.class "text-xl font-semibold text-slate-900" ] [ Html.text "Pendientes" ]
+                    , Html.p [ A.class "text-base text-slate-500" ]
+                        [ Html.text
+                            (case model.filter of
+                                ActiveItems ->
+                                    String.fromInt count ++ " por resolver"
+
+                                CompletedItems ->
+                                    String.fromInt completedCount ++ " completados · más recientes primero"
+
+                                DiscardedItems ->
+                                    String.fromInt (List.length discarded) ++ " descartados · más recientes primero"
+
+                                BoxItems ->
+                                    "Elementos en espera de esta sección"
+                            )
+                        ]
+                    ]
+                , Html.div [ A.class "flex flex-wrap gap-2" ]
+                    [ button locked AddTask "Añadir pendiente", button locked AddSeparator "Añadir separador" ]
+                ]
+            , filterView locked model.filter
+            , case model.error of
+                Just error ->
+                    Html.p [ A.class "mb-4 rounded border border-red-200 bg-red-50 p-3 text-base text-red-800", A.attribute "role" "alert" ] [ Html.text error ]
+
+                Nothing ->
+                    Html.text ""
+            , case model.ui of
+                Editing draft ->
+                    editorView state user board selected model.error model.submitting draft
+
+                Dragging _ ->
+                    Html.div [ A.class "mb-4 flex flex-wrap items-center gap-3 text-base", A.attribute "role" "status" ]
+                        [ Html.text "Suelta sobre otro elemento del mismo responsable. Fuera del grupo o Escape cancela."
+                        , button Ready CancelDrag "Cancelar arrastre"
+                        ]
+
+                Reviewing _ ->
+                    Html.span [ A.class "sr-only", A.attribute "role" "status" ]
+                        [ Html.text "Esperando tres segundos. Otro clic deja la tarea pendiente; sin otro clic confirma el cumplimiento." ]
+
+                Browsing ->
+                    Html.text ""
+            ]
+            ++ [ if model.filter == ActiveItems then
+                    Html.div [ A.class "grid gap-5 lg:grid-cols-3" ]
+                        [ Html.map toMsg (groupView state user board selected model Rolando)
+                        , central
+                        , Html.div []
+                            [ Html.map toMsg
+                                (Html.label [ A.class "mb-2 flex items-center gap-2" ]
+                                    [ Html.text "Responsable"
+                                    , Html.select
+                                        [ A.disabled (locked == Saving)
+                                        , E.onInput
+                                            (\value ->
+                                                RightOwner
+                                                    (if value == "dot" then
+                                                        Dot
+
+                                                     else
+                                                        Others
+                                                    )
+                                            )
+                                        ]
+                                        [ Html.option [ A.value "dot", A.selected (model.rightOwner == Dot) ] [ Html.text "Dot" ]
+                                        , Html.option [ A.value "others", A.selected (model.rightOwner == Others) ] [ Html.text "Otros" ]
+                                        ]
+                                    ]
+                                )
+                            , Html.map toMsg (groupView state user board selected model model.rightOwner)
+                            ]
+                        ]
+
+                 else
+                    Html.map toMsg
                         (case model.filter of
+                            BoxItems ->
+                                boxView state user board selected model
+
                             ActiveItems ->
-                                String.fromInt count ++ " por resolver"
+                                Html.text ""
 
                             CompletedItems ->
-                                String.fromInt completedCount ++ " completados · más recientes primero"
+                                Html.div [ A.class "grid gap-5 lg:grid-cols-3" ]
+                                    (List.map (completedGroup locked user board selected) [ Rolando, Dot, Others ])
 
                             DiscardedItems ->
-                                String.fromInt (List.length discarded) ++ " descartados · más recientes primero"
+                                if List.isEmpty discarded then
+                                    Html.p [ A.class "text-base text-slate-600" ] [ Html.text "No hay pendientes descartados." ]
 
-                            BoxItems ->
-                                "Elementos en espera de esta sección"
+                                else
+                                    Keyed.node "ul" [ A.class "grid gap-3 md:grid-cols-2" ] (List.map (\item -> ( item.id, discardedRow locked item )) discarded)
                         )
-                    ]
-                ]
-            , Html.div [ A.class "flex flex-wrap gap-2" ]
-                [ button locked AddTask "Añadir pendiente", button locked AddSeparator "Añadir separador" ]
-            ]
-        , filterView locked model.filter
-        , case model.error of
-            Just error ->
-                Html.p [ A.class "mb-4 rounded border border-red-200 bg-red-50 p-3 text-base text-red-800", A.attribute "role" "alert" ] [ Html.text error ]
-
-            Nothing ->
-                Html.text ""
-        , case model.ui of
-            Editing draft ->
-                editorView state user board model.error model.submitting draft
-
-            Dragging _ ->
-                Html.div [ A.class "mb-4 flex flex-wrap items-center gap-3 text-base", A.attribute "role" "status" ]
-                    [ Html.text "Suelta sobre otro elemento del mismo responsable. Fuera del grupo o Escape cancela."
-                    , button Ready CancelDrag "Cancelar arrastre"
-                    ]
-
-            Reviewing _ ->
-                Html.span [ A.class "sr-only", A.attribute "role" "status" ]
-                    [ Html.text "Esperando tres segundos. Otro clic deja la tarea pendiente; sin otro clic confirma el cumplimiento." ]
-
-            Browsing ->
-                Html.text ""
-        , case model.filter of
-            BoxItems ->
-                boxView state user board selected model
-
-            ActiveItems ->
-                Html.div [ A.class "grid gap-5 lg:grid-cols-3" ]
-                    (List.map (groupView state user board selected model) [ Rolando, Dot, Others ])
-
-            CompletedItems ->
-                Html.div [ A.class "grid gap-5 lg:grid-cols-3" ]
-                    (List.map (completedGroup locked user board selected) [ Rolando, Dot, Others ])
-
-            DiscardedItems ->
-                if List.isEmpty discarded then
-                    Html.p [ A.class "text-base text-slate-600" ] [ Html.text "No hay pendientes descartados." ]
-
-                else
-                    Keyed.node "ul" [ A.class "grid gap-3 md:grid-cols-2" ] (List.map (\item -> ( item.id, discardedRow locked item )) discarded)
-        ]
+               ]
+        )
 
 
-matchesRelation : Board -> Maybe String -> Domain.Pending -> Bool
+matchesRelation : Board -> Domain.ActivityFilter -> Domain.Pending -> Bool
 matchesRelation board selected item =
     case selected of
-        Nothing ->
+        Domain.AllActivities ->
             True
 
-        Just id ->
-            Dict.get item.id board.pendingLinks == Just (WorkPlan.OpportunityLink id)
+        Domain.OpportunityFilter id ->
+            Domain.pendingLink board item == Just (WorkPlan.OpportunityLink id)
+
+        Domain.UnlinkedPending ->
+            Domain.pendingLink board item == Nothing
 
 
-boxView : SaveState -> User -> Board -> Maybe String -> Model -> Html Msg
+boxView : SaveState -> User -> Board -> Domain.ActivityFilter -> Model -> Html Msg
 boxView state user board selected model =
     let
         locked =
@@ -957,7 +1051,7 @@ boxView state user board selected model =
     Html.div [ A.class "space-y-4", A.attribute "aria-label" "Box de pendientes" ]
         [ Html.p [ A.class "text-sm text-slate-600" ]
             [ Html.text "En espera. Completar conserva el elemento en Box; el cuadro contiguo lo reactiva conservando su estado." ]
-        , if selected == Nothing && hasItems then
+        , if selected == Domain.AllActivities && hasItems then
             button locked (BoxAction (Box.All Box.PendingBox board.revision)) "Reactivar todos"
 
           else
@@ -997,7 +1091,7 @@ filterView state current =
         )
 
 
-groupView : SaveState -> User -> Board -> Maybe String -> Model -> Owner -> Html Msg
+groupView : SaveState -> User -> Board -> Domain.ActivityFilter -> Model -> Owner -> Html Msg
 groupView state user board selected model owner =
     let
         items =
@@ -1012,7 +1106,7 @@ groupView state user board selected model owner =
                 |> List.filter (matchesRelation board selected)
 
         ids =
-            if selected == Nothing && model.filter == ActiveItems then
+            if selected == Domain.AllActivities && model.filter == ActiveItems then
                 List.map .id items
 
             else
@@ -1026,11 +1120,11 @@ groupView state user board selected model owner =
           else
             Keyed.node "ul"
                 [ A.class "space-y-2" ]
-                (List.map (\item -> ( item.id, activeRow state user board.pendingOrderRevision ids model.ui item )) items)
+                (List.map (\item -> ( item.id, activeRow state user board board.pendingOrderRevision ids model.ui item )) items)
         ]
 
 
-completedGroup : SaveState -> User -> Board -> Maybe String -> Owner -> Html Msg
+completedGroup : SaveState -> User -> Board -> Domain.ActivityFilter -> Owner -> Html Msg
 completedGroup state user board selected owner =
     let
         items =
@@ -1084,8 +1178,8 @@ completedGroup state user board selected owner =
         ]
 
 
-activeRow : SaveState -> User -> Int -> List String -> Ui -> Domain.Pending -> Html Msg
-activeRow state user revision ids ui item =
+activeRow : SaveState -> User -> Board -> Int -> List String -> Ui -> Domain.Pending -> Html Msg
+activeRow state user board revision ids ui item =
     let
         locked =
             if ui == Browsing then
@@ -1108,6 +1202,17 @@ activeRow state user revision ids ui item =
     in
     Html.li
         [ A.class ("rounded px-1 py-2 " ++ dragClass ui item.id)
+        , A.draggable
+            (if locked == Ready && Domain.pendingCompletion item.fields.content /= Nothing then
+                "true"
+
+             else
+                "false"
+            )
+        , E.on "dragstart" (Decode.succeed (ActivityAction (ActivityUi.BeginDrag (Domain.PendingRef item.id))))
+        , E.on "dragend" (Decode.succeed (ActivityAction ActivityUi.EndDrag))
+        , E.preventDefaultOn "dragover" (Decode.succeed ( ActivityAction ActivityUi.Noop, True ))
+        , E.preventDefaultOn "drop" (Decode.succeed ( ActivityAction (ActivityUi.DropOn (Domain.PendingRef item.id)), True ))
         , E.onMouseEnter (HoverRow item.fields.owner item.id)
         , E.onMouseLeave (LeaveRow item.fields.owner item.id)
         ]
@@ -1128,6 +1233,11 @@ activeRow state user revision ids ui item =
                     item
             , Html.div [ A.class "min-w-0 flex-1 space-y-2" ]
                 [ contentView checkboxState user ui item
+                , if locked == Ready && Domain.pendingCompletion item.fields.content /= Nothing then
+                    Html.map ActivityAction (ActivityUi.row user board (Domain.PendingRef item.id))
+
+                  else
+                    Html.text ""
                 , if item.location == Domain.OnBoard && not item.deleted && Domain.pendingApproval item.fields.content == Just user then
                     Html.div [ A.class "flex flex-wrap items-center gap-2" ]
                         [ Html.span [ A.class "font-bold text-amber-700", A.attribute "role" "img", A.attribute "aria-label" "Elemento nuevo por revisar" ] [ Html.text "!" ]
@@ -1335,7 +1445,11 @@ discardedRow state item =
         , Html.p [ A.class "text-sm text-slate-600" ] [ Html.text (Domain.ownerLabel item.fields.owner ++ " · Descartado") ]
         , Html.time [ A.datetime item.updatedAt, A.class "block text-sm text-slate-600" ]
             [ Html.text ((String.left 19 item.updatedAt |> String.replace "T" " ") ++ " UTC") ]
-        , itemActions state item
+        , Html.div [ A.class "flex items-center gap-2" ]
+            [ button state (RestoreRow (Domain.ref item)) "Reactivar"
+            , reviewButton state (PurgeRow (Domain.ref item)) ("Borrar definitivamente: " ++ itemLabel item) "✕"
+            , itemActions state item
+            ]
         ]
 
 
@@ -1352,8 +1466,8 @@ itemLabel item =
             content
 
 
-editorView : SaveState -> User -> Board -> Maybe String -> Submission -> Draft -> Html Msg
-editorView state user board error submission draft =
+editorView : SaveState -> User -> Board -> Domain.ActivityFilter -> Maybe String -> Submission -> Draft -> Html Msg
+editorView state user board selected error submission draft =
     let
         fieldState =
             if isReadOnly draft then
@@ -1394,7 +1508,7 @@ editorView state user board error submission draft =
                 (List.map (\owner -> Html.option [ A.value (Domain.ownerLabel owner) ] [ Html.text (Domain.ownerLabel owner) ]) [ Rolando, Dot, Others ])
             )
         , completionField fieldState user draft
-        , editorOptions fieldState board draft
+        , editorOptions fieldState board selected draft
         , if draft.origin /= Standalone then
             Html.p [ A.class "text-sm text-slate-600" ]
                 [ Html.text "Vinculado a una actividad de proceso. Su responsable y tipo son fijos; puedes editar el texto. Al confirmar su cumplimiento se marca su casilla en el proceso; reabrirlo la desmarca." ]
@@ -1432,8 +1546,8 @@ editorView state user board error submission draft =
         ]
 
 
-editorOptions : SaveState -> Board -> Draft -> Html Msg
-editorOptions state board draft =
+editorOptions : SaveState -> Board -> Domain.ActivityFilter -> Draft -> Html Msg
+editorOptions state board selected draft =
     Html.div [ A.class "space-y-4" ]
         [ relationField state board draft
         , if draft.target == Adding then
@@ -1468,7 +1582,7 @@ editorOptions state board draft =
                         , A.required True
                         , A.class inputClass
                         , A.value draft.shift
-                        , A.disabled (state == Saving)
+                        , A.disabled (state == Saving || selected /= Domain.AllActivities)
                         , E.onInput ShiftChanged
                         , A.attribute "aria-describedby" "pending-shift-hint"
                         ]

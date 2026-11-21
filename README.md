@@ -660,6 +660,29 @@ con datos ficticios, conservando tanto el original como el convertido. El activa
 real solo se ejecutó en modo de comprobación: no se activó el candidato ni se
 arrancó el entorno de uso real. Producción no se modificó.
 
+## Candidata V6: tablero, requisitos y agenda (sin publicar)
+
+La ronda del 20 de noviembre de 2026 integra Activos en tres columnas,
+requisitos por ID, conversiones atómicas, orden de trabajos y agendado por
+cantidad, con «Elegir celda inicial» separado. Terminar conserva los bloques ya
+empezados sin declararlos realizados y libera los futuros;
+convertir en pendiente retira todos los bloques; borrar definitivamente retira
+el registro y su historial. Solo Rolo confirma impactos sobre dependientes.
+El respaldo y la API distinguen `iniciado` de `realizado`; restaurar conserva
+las revisiones del respaldo sin retroceder las del receptor.
+
+El [diseño y mapeo V5→V6](docs/plan_context/candidata-v6.md) explica los módulos,
+los gestos, el respaldo v7 y los límites. Se conservaron los formatos anteriores
+y el contrato de escritura de la API. No hay dependencias nuevas.
+
+Las correcciones y recorridos reales con datos ficticios están en
+`HANDOFF-CORRECCIONES.md`: historial en cuatro vistas y arranques secuenciales
+V5/V6 estables con puertos libres. Frontend, Backend, RPC y migración compilan.
+El nuevo `lamdera check` se detuvo en HTTP525 al consultar producción, antes de
+comprobar autenticación; el anterior había registrado `No CLI auth`.
+No es una validación completa de entrega. La última versión comprobada fue V5. No se publicó, no se activaron datos reales y no se
+verificó todavía un respaldo recuperable de la nube.
+
 ## Auditoría de dependencias
 
 La última auditoría, realizada al retirar Elm Land, pasó de 19 a **5 alertas

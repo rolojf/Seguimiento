@@ -1,4 +1,4 @@
-module WorkDate exposing (Day, fromTimestamp, iso, minute, parse, shift, today)
+module WorkDate exposing (Day(..), fromTimestamp, iso, minute, parse, shift, today)
 
 import Date
 import Time

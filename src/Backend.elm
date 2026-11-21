@@ -81,8 +81,8 @@ update msg model =
                             -- Keep client revisions and IDs monotonic even after all rows were purged.
                             restored =
                                 { board
-                                    | revision = model.board.revision + 1
-                                    , pendingOrderRevision = model.board.pendingOrderRevision + 1
+                                    | revision = max board.revision (model.board.revision + 1)
+                                    , pendingOrderRevision = max board.pendingOrderRevision (model.board.pendingOrderRevision + 1)
                                     , nextId = max model.board.nextId board.nextId
                                 }
                         in

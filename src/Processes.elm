@@ -1108,9 +1108,11 @@ ownerCell saving user board editor process task owner =
 
 hasLinkedPending : Board -> Process -> Task -> Owner -> Bool
 hasLinkedPending board process task owner =
-    Domain.linkedPending process.id task.id owner board
-        |> Maybe.map (\pending -> not pending.deleted)
-        |> Maybe.withDefault False
+    Domain.linkedWork process.id task.id owner board
+        || (Domain.linkedPending process.id task.id owner board
+                |> Maybe.map (\pending -> not pending.deleted)
+                |> Maybe.withDefault False
+           )
 
 
 sendBox : SaveState -> Board -> Editor -> Process -> Task -> Html Msg
@@ -1129,11 +1131,15 @@ sendBox saving board editor process task =
         unavailable =
             process.status
                 == CompletedProcess
+                || Domain.linkedWork process.id task.id Rolando board
                 || (not hasCopies && (current.applicability == NotApplicable || List.isEmpty incomplete))
 
         explanation =
             if process.status == CompletedProcess then
                 "Proceso completado: solo lectura."
+
+            else if Domain.linkedWork process.id task.id Rolando board then
+                "Actividad convertida en trabajo: gestiona su cumplimiento desde Trabajo Profundo; conviértela en pendiente antes de retirar las copias."
 
             else if hasCopies then
                 "Desmarca para mover las copias abiertas a Descartados y desvincular las completadas, conservándolas en Completados. El cumplimiento del proceso no cambia."

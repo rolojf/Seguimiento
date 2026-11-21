@@ -1,4 +1,4 @@
-module WorkPlan exposing (Actor(..), Block, BlockState(..), Color(..), Command(..), Context, Edit(..), Fields, Link(..), Model, Proposal, Ref, Slot, Snapshot, Status(..), Work, apply, blocked, canExtend, empty, hasUnfinished, isFree, linkId, lunch, maxTitleLength, preview, proposalSlots, realized, remaining, slotKey, slotLabel, validate)
+module WorkPlan exposing (Actor(..), Block, BlockState(..), Color(..), Command(..), Context, Edit(..), Fields, Link(..), Model, Proposal, Ref, Slot, Snapshot, Status(..), Work, apply, blocked, canExtend, empty, hasUnfinished, isFree, linkId, lunch, maxTitleLength, preview, proposalSlots, realized, remaining, scheduleNext, slotKey, slotLabel, started, validate)
 
 import Dict exposing (Dict)
 import Set
@@ -29,6 +29,7 @@ type alias Slot =
 type BlockState
     = Unscheduled
     | Scheduled Slot
+    | Started Slot Snapshot
     | Realized Slot Snapshot
 
 
@@ -102,6 +103,7 @@ type Command
     | Propose (List Edit)
     | Accept String Int (List Edit)
     | Reject String
+    | ScheduleNext Ref Int
 
 
 maxTitleLength : Int
@@ -159,6 +161,24 @@ realized work =
         work.blocks
 
 
+
+-- Finishing records that a slot started, never that Rolo marked it realized.
+
+
+started : Work -> List ( Slot, Snapshot )
+started work =
+    List.filterMap
+        (\block ->
+            case block.state of
+                Started slot snapshot ->
+                    Just ( slot, snapshot )
+
+                _ ->
+                    Nothing
+        )
+        work.blocks
+
+
 hasUnfinished : Link -> Model -> Bool
 hasUnfinished link model =
     Dict.values model.works |> List.any (\work -> work.link == link && work.status == Open)
@@ -189,6 +209,9 @@ stateSlot state =
             Nothing
 
         Scheduled slot ->
+            Just slot
+
+        Started slot _ ->
             Just slot
 
         Realized slot _ ->
@@ -306,26 +329,41 @@ applyRolo context command model =
         Finish reference ->
             changeWork reference
                 (\work ->
-                    Ok
-                        { work
-                            | status = Finished
-                            , blocks =
-                                List.filter
-                                    (\block ->
-                                        case block.state of
-                                            Unscheduled ->
-                                                False
+                    case List.filter (\snapshot -> snapshot.link == work.link) context.links |> List.head of
+                        Nothing ->
+                            Err "La relación del trabajo ya no existe."
 
-                                            Scheduled _ ->
-                                                False
+                        Just snapshot ->
+                            Ok
+                                { work
+                                    | status = Finished
+                                    , blocks =
+                                        List.filterMap
+                                            (\block ->
+                                                case block.state of
+                                                    Unscheduled ->
+                                                        Nothing
 
-                                            Realized _ _ ->
-                                                True
-                                    )
-                                    work.blocks
-                        }
+                                                    Scheduled slot ->
+                                                        if future context slot then
+                                                            Nothing
+
+                                                        else
+                                                            Just { block | state = Started slot snapshot }
+
+                                                    Started _ _ ->
+                                                        Just block
+
+                                                    Realized _ _ ->
+                                                        Just block
+                                            )
+                                            work.blocks
+                                }
                 )
                 model
+
+        ScheduleNext reference count ->
+            scheduleNext context Nothing reference count model
 
         DeleteBlock reference blockId ->
             findWork reference model
@@ -482,6 +520,58 @@ applyRolo context command model =
 
         Propose _ ->
             Err "Operación de propuesta no válida."
+
+
+
+-- Bound the search rather than looping forever on a full calendar. No model
+-- is returned unless the complete requested quantity fits within that horizon.
+
+
+scheduleHorizon : Int
+scheduleHorizon =
+    366
+
+
+scheduleNext : Context -> Maybe Slot -> Ref -> Int -> Model -> Result String Model
+scheduleNext context after reference count model =
+    if context.actor /= Rolo then
+        Err "Solo Rolo puede agendar directamente."
+
+    else
+        changeWork reference
+            (\work ->
+                if count < 1 || count > remaining work then
+                    Err "Elige entre uno y el número de bloques aún por agendar."
+
+                else
+                    let
+                        allowed slot =
+                            future context slot
+                                && (after |> Maybe.map (\limit -> slotKey slot > slotKey limit) |> Maybe.withDefault True)
+                                && isFree model slot
+
+                        slots =
+                            List.range 0 (scheduleHorizon - 1)
+                                |> List.concatMap (\offset -> List.range 0 31 |> List.map (\index -> Slot (WorkDate.shift offset context.day) index))
+                                |> List.filter allowed
+                                |> List.take count
+
+                        place block ( available, accumulated ) =
+                            case ( block.state, available ) of
+                                ( Unscheduled, slot :: rest ) ->
+                                    ( rest, { block | state = Scheduled slot } :: accumulated )
+
+                                _ ->
+                                    ( available, block :: accumulated )
+                    in
+                    if List.length slots /= count then
+                        Err "No caben todos los bloques solicitados en el próximo año; no se cambió la agenda."
+
+                    else
+                        Ok { work | blocks = List.foldl place ( slots, [] ) work.blocks |> Tuple.second |> List.reverse }
+            )
+            model
+            |> Result.andThen (validateFinal context)
 
 
 newBlockId : Work -> String
@@ -776,6 +866,9 @@ applyEdit context edit model =
                                                 List.filter
                                                     (\block ->
                                                         case block.state of
+                                                            Started _ _ ->
+                                                                True
+
                                                             Realized _ _ ->
                                                                 True
 
@@ -863,6 +956,9 @@ moveState slot state =
 
         Unscheduled ->
             Ok (Scheduled slot)
+
+        Started _ _ ->
+            Err "Un bloque empezado conserva su fecha histórica."
 
         Realized _ _ ->
             Err "Un bloque realizado conserva su fecha histórica."
@@ -1136,6 +1232,9 @@ validate context model =
                 && List.all
                     (\block ->
                         case ( work.status, block.state ) of
+                            ( Deleted, Started _ _ ) ->
+                                True
+
                             ( Deleted, Realized _ _ ) ->
                                 True
 

@@ -6,3 +6,6 @@
 /node_modules
 .DS_Store
 *.pem
+
+# Documentos locales de relevo de sesión
+HANDOFF*

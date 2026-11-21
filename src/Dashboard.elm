@@ -1,8 +1,11 @@
 module Dashboard exposing (Model, Msg, Section(..), init, initCmd, isLocal, isModal, isReview, isWaiting, notice, open, reconcile, settle, subscriptions, update, view)
 
+import ActivityUi
+import BoardStore
+import Browser.Dom
 import DeepWork
 import Dict
-import Domain exposing (Board, Change, SaveState(..), User)
+import Domain exposing (ActivityFilter(..), Board, Change, SaveState(..), User)
 import Html exposing (Html)
 import Html.Attributes as A
 import Html.Events as E
@@ -10,6 +13,8 @@ import Json.Encode as Encode
 import Opportunities
 import Pending
 import Processes
+import Task
+import Time
 
 
 type Section
@@ -27,7 +32,8 @@ type alias Model =
     , message : Maybe (Result String String)
     , openSection : Maybe Section
     , deepWork : DeepWork.Model
-    , opportunityFilter : Maybe String
+    , opportunityFilter : ActivityFilter
+    , activity : ActivityUi.Model
     }
 
 
@@ -39,6 +45,8 @@ type Msg
     | ToggleSection Section
     | OpenSection Section
     | ClearFilters
+    | UnlinkedFilter
+    | ActivityMsg ActivityUi.Msg
 
 
 open : Section -> Msg
@@ -55,7 +63,8 @@ init =
     , message = Nothing
     , openSection = Nothing
     , deepWork = DeepWork.init
-    , opportunityFilter = Nothing
+    , opportunityFilter = AllActivities
+    , activity = ActivityUi.init
     }
 
 
@@ -66,7 +75,7 @@ initCmd =
 
 isModal : Model -> Bool
 isModal model =
-    Processes.isModal model.processes || DeepWork.isModal model.deepWork
+    Processes.isModal model.processes || DeepWork.isModal model.deepWork || ActivityUi.isModal model.activity
 
 
 isWaiting : Model -> Bool
@@ -105,6 +114,18 @@ isLocal msg =
         ClearFilters ->
             True
 
+        UnlinkedFilter ->
+            True
+
+        ActivityMsg ActivityUi.Cancel ->
+            True
+
+        ActivityMsg ActivityUi.Noop ->
+            True
+
+        ActivityMsg (ActivityUi.Focus _) ->
+            True
+
         _ ->
             False
 
@@ -120,9 +141,76 @@ subscriptions model =
 
 update : User -> Msg -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
 update user msg board model =
+    let
+        ( updated, cmd, change ) =
+            updateRaw user msg board model
+    in
+    case change of
+        Nothing ->
+            ( updated, cmd, Nothing )
+
+        Just (Domain.ConfirmImpact _ _ _) ->
+            ( updated, cmd, change )
+
+        Just proposed ->
+            case model.deepWork.clock of
+                Nothing ->
+                    ( updated, cmd, change )
+
+                Just clock ->
+                    case BoardStore.preview user (BoardStore.timestamp (Time.millisToPosix clock)) proposed board of
+                        Err error ->
+                            ( settle (Err error) updated, cmd, Nothing )
+
+                        Ok ( _, impact ) ->
+                            if impact == { releases = [], removed = [] } then
+                                ( updated, cmd, change )
+
+                            else
+                                ( { updated | activity = ActivityUi.review board.revision proposed impact updated.activity }
+                                , Cmd.batch [ cmd, Task.attempt (\_ -> ActivityMsg ActivityUi.Noop) (Browser.Dom.focus "activity-cancel") ]
+                                , Nothing
+                                )
+
+
+updateRaw : User -> Msg -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
+updateRaw user msg board model =
     case msg of
         ClearFilters ->
-            ( { model | opportunityFilter = Nothing }, Cmd.none, Nothing )
+            ( { model | opportunityFilter = AllActivities }, Cmd.none, Nothing )
+
+        UnlinkedFilter ->
+            ( { model | opportunityFilter = UnlinkedPending }, Cmd.none, Nothing )
+
+        ActivityMsg (ActivityUi.Focus id) ->
+            ( model, Task.attempt (\_ -> ActivityMsg ActivityUi.Noop) (Browser.Dom.focus id), Nothing )
+
+        ActivityMsg action ->
+            let
+                ( activity, change ) =
+                    ActivityUi.update user model.opportunityFilter action board model.activity
+
+                updated =
+                    { model | activity = activity }
+            in
+            ( if action == ActivityUi.Cancel && model.active /= Nothing then
+                settle (Err "Cambio cancelado; no se guardó nada.") updated
+
+              else
+                updated
+            , if ActivityUi.isModal activity && not (ActivityUi.isModal model.activity) then
+                Task.attempt (\_ -> ActivityMsg ActivityUi.Noop) (Browser.Dom.focus "activity-cancel")
+
+              else
+                Cmd.none
+            , change
+            )
+
+        PendingMsg (Pending.ActivityAction action) ->
+            updateRaw user (ActivityMsg action) board model
+
+        WorkMsg (DeepWork.ActivityAction action) ->
+            updateRaw user (ActivityMsg action) board model
 
         OpenSection section ->
             ( { model | openSection = Just section }, Cmd.none, Nothing )
@@ -143,9 +231,19 @@ update user msg board model =
         WorkMsg action ->
             let
                 ( section, cmd, change ) =
-                    DeepWork.update user action board model.deepWork
+                    DeepWork.update user (selectedOpportunity model.opportunityFilter) action board model.deepWork
             in
-            ( markActive WorkSection change { model | deepWork = section }
+            ( markActive WorkSection
+                change
+                { model
+                    | deepWork = section
+                    , openSection =
+                        if opensWork action then
+                            Just WorkSection
+
+                        else
+                            model.openSection
+                }
             , Cmd.map WorkMsg cmd
             , change
             )
@@ -162,7 +260,7 @@ update user msg board model =
                 opportunityFilter =
                     case selected of
                         Just item ->
-                            Just item.id
+                            OpportunityFilter item.id
 
                         Nothing ->
                             model.opportunityFilter
@@ -182,7 +280,7 @@ update user msg board model =
         PendingMsg action ->
             let
                 ( section, cmd, change ) =
-                    Pending.update user action board model.pending
+                    Pending.update user model.opportunityFilter action board model.pending
             in
             ( markActive PendingSection change (openFor PendingSection (Pending.isAdd action) { model | pending = section }), Cmd.map PendingMsg cmd, change )
 
@@ -193,12 +291,42 @@ update user msg board model =
 
 reconcile : Board -> Model -> Model
 reconcile board model =
-    { model
-        | opportunityFilter =
-            model.opportunityFilter
-                |> Maybe.andThen (\id -> Dict.get id board.opportunities)
-                |> Maybe.map .id
-    }
+    case model.opportunityFilter of
+        OpportunityFilter id ->
+            if Dict.member id board.opportunities then
+                model
+
+            else
+                { model | opportunityFilter = AllActivities }
+
+        _ ->
+            model
+
+
+opensWork : DeepWork.Msg -> Bool
+opensWork action =
+    case action of
+        DeepWork.ToggleEditor ->
+            True
+
+        DeepWork.Edit _ ->
+            True
+
+        DeepWork.Choose _ ->
+            True
+
+        _ ->
+            False
+
+
+selectedOpportunity : ActivityFilter -> Maybe String
+selectedOpportunity filter =
+    case filter of
+        OpportunityFilter id ->
+            Just id
+
+        _ ->
+            Nothing
 
 
 openFor : Section -> Bool -> Model -> Model
@@ -252,7 +380,7 @@ view : SaveState -> User -> Board -> Model -> Html Msg
 view state user board model =
     let
         opportunityFilter =
-            (reconcile board model).opportunityFilter
+            selectedOpportunity (reconcile board model).opportunityFilter
 
         sectionState =
             if isWaiting model then
@@ -306,14 +434,17 @@ view state user board model =
                 "process-shortcut"
                 (ProcessMsg Processes.add)
             ]
-        , viewFilter board opportunityFilter
+        , Html.map ActivityMsg (ActivityUi.view user board model.activity)
+        , Html.map WorkMsg (DeepWork.scheduleView board model.deepWork)
+        , Html.div [ A.property "inert" (Encode.bool (isModal model)) ] [ viewFilter board model.opportunityFilter ]
+        , Html.div [ A.property "inert" (Encode.bool (isModal model)) ] [ Html.map ActivityMsg (ActivityUi.zones user) ]
         , accordion model
-            MapSection
-            "map"
-            "Oportunidades y responsabilidades"
-            "text-emerald-700"
-            (isModal model)
-            (Html.map OpportunityMsg (Opportunities.view sectionState user board opportunityFilter model.opportunities))
+            WorkSection
+            "work"
+            "Trabajo Profundo"
+            "text-violet-700"
+            (Processes.isModal model.processes)
+            (Html.map WorkMsg (DeepWork.view sectionState user board opportunityFilter model.deepWork))
         , accordion model
             ProcessSection
             "process"
@@ -324,17 +455,17 @@ view state user board model =
         , accordion model
             PendingSection
             "pending"
-            "Tareas y pendientes"
+            "Pendientes"
             "text-blue-700"
             (isModal model)
-            (Html.map PendingMsg (Pending.view state user board opportunityFilter model.pending))
+            (Pending.view state user board model.opportunityFilter model.pending (Html.map WorkMsg (DeepWork.openView sectionState user board model.opportunityFilter model.deepWork)) PendingMsg)
         , accordion model
-            WorkSection
-            "work"
-            "Trabajo Profundo"
-            "text-violet-700"
-            (Processes.isModal model.processes)
-            (Html.map WorkMsg (DeepWork.view sectionState user board opportunityFilter model.deepWork))
+            MapSection
+            "map"
+            "Oportunidades y responsabilidades"
+            "text-emerald-700"
+            (isModal model)
+            (Html.map OpportunityMsg (Opportunities.view sectionState user board opportunityFilter model.opportunities))
         , Html.footer [ A.class "pb-6 text-center text-base text-slate-500" ]
             [ Html.text "Los cambios se guardan en Lamdera y se comparten entre los dos usuarios." ]
         ]
@@ -344,9 +475,9 @@ view state user board model =
 -- Keep the active filter reachable when its source accordion is collapsed.
 
 
-viewFilter : Board -> Maybe String -> Html Msg
-viewFilter board opportunityFilter =
-    case opportunityFilter |> Maybe.andThen (\id -> Dict.get id board.opportunities) of
+viewFilter : Board -> ActivityFilter -> Html Msg
+viewFilter board filter =
+    case selectedOpportunity filter |> Maybe.andThen (\id -> Dict.get id board.opportunities) of
         Just item ->
             Html.div [ A.class "flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3" ]
                 [ Html.p [ A.class "min-w-0 break-words text-base text-emerald-900", A.attribute "role" "status" ]
@@ -362,7 +493,26 @@ viewFilter board opportunityFilter =
                 ]
 
         Nothing ->
-            Html.text ""
+            Html.div [ A.class "flex items-center justify-between gap-3" ]
+                [ Html.button
+                    [ A.type_ "button"
+                    , E.onClick UnlinkedFilter
+                    , A.class "rounded border px-3 py-2"
+                    , A.attribute "aria-pressed"
+                        (if filter == UnlinkedPending then
+                            "true"
+
+                         else
+                            "false"
+                        )
+                    ]
+                    [ Html.text "Sin vínculo" ]
+                , if filter == UnlinkedPending then
+                    Html.button [ A.type_ "button", E.onClick ClearFilters, A.class "rounded border px-3 py-2" ] [ Html.text "Quitar filtros" ]
+
+                  else
+                    Html.text ""
+                ]
 
 
 accordion : Model -> Section -> String -> String -> String -> Bool -> Html Msg -> Html Msg
@@ -377,7 +527,7 @@ accordion model section key title color inert content =
         headingId =
             "section-" ++ key ++ "-heading"
     in
-    Html.section [ A.class "rounded-xl border border-slate-200 bg-white", A.property "inert" (Encode.bool inert) ]
+    Html.section [ A.class "rounded-xl border border-slate-200 bg-white", A.property "inert" (Encode.bool (inert || ActivityUi.isModal model.activity || model.deepWork.scheduling /= Nothing)) ]
         [ Html.h2 []
             [ Html.button
                 [ A.id headingId

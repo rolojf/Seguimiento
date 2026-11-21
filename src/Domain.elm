@@ -225,6 +225,46 @@ type alias Task =
     }
 
 
+
+-- A dependency names the record, never its mutable title. Conversion redirects
+-- both ends of these edges in the same board transaction.
+
+
+type ActivityFilter
+    = AllActivities
+    | OpportunityFilter String
+    | UnlinkedPending
+
+
+type ActivityRef
+    = PendingRef String
+    | WorkRef String
+
+
+type alias Requirement =
+    { dependent : ActivityRef, requirement : ActivityRef }
+
+
+type alias Reservation =
+    { workId : String, blockId : String, slot : WorkPlan.Slot }
+
+
+type alias Impact =
+    { releases : List Reservation, removed : List Requirement }
+
+
+type ActivityTarget
+    = PendingTarget Ref
+    | WorkTarget Ref
+
+
+type alias ActivityState =
+    { requirements : List Requirement
+    , workOrigins : Dict String PendingOrigin
+    , workOrder : List String
+    }
+
+
 type alias Board =
     { opportunities : Dict String Opportunity
     , pending : Dict String Pending
@@ -234,6 +274,7 @@ type alias Board =
     , pendingOrderRevision : Int
     , workPlan : WorkPlan.Model
     , pendingLinks : Dict String WorkPlan.Link
+    , activity : ActivityState
     }
 
 
@@ -290,6 +331,11 @@ type Change
     | SetPendingLink Ref (Maybe WorkPlan.Link)
     | SaveLinkedPending Target PendingFields PendingMove CompletionEdit (Maybe WorkPlan.Link)
     | SaveRelatedPending Target PendingFields PendingMove CompletionEdit OpportunityFields
+    | SetRequirements Int ActivityTarget (List ActivityRef)
+    | ConvertToWork Int Ref WorkPlan.Fields
+    | ConvertToPending Int Ref
+    | MoveWork Int Ref Int
+    | ConfirmImpact Int Impact Change
 
 
 empty : Board
@@ -302,6 +348,7 @@ empty =
     , pendingOrderRevision = 0
     , workPlan = WorkPlan.empty
     , pendingLinks = Dict.empty
+    , activity = { requirements = [], workOrigins = Dict.empty, workOrder = [] }
     }
 
 
@@ -570,6 +617,20 @@ taskComplete : Task -> TaskState -> Bool
 taskComplete task state =
     not (List.isEmpty (taskOwners task))
         && List.all (\owner -> (ownerState owner state).completion == Done) (taskOwners task)
+
+
+linkedWork : String -> String -> Owner -> Board -> Bool
+linkedWork processId taskId owner board =
+    owner
+        == Rolando
+        && List.member (ProcessTask processId taskId) (activeWorkOrigins board)
+
+
+activeWorkOrigins : Board -> List PendingOrigin
+activeWorkOrigins board =
+    Dict.toList board.activity.workOrigins
+        |> List.filter (\( id, _ ) -> Dict.get id board.workPlan.works |> Maybe.map (\work -> work.status /= WorkPlan.Deleted) |> Maybe.withDefault False)
+        |> List.map Tuple.second
 
 
 linkedPending : String -> String -> Owner -> Board -> Maybe Pending
