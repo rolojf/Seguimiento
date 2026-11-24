@@ -22,3 +22,8 @@
   - Dentro de una sección: `Ctrl+n` / `Ctrl+p` para moverse entre pendientes o trabajos de una lista, `Ctrl+f` / `Ctrl+b` para saltar entre columnas, `Ctrl+o` para insertar un pendiente, `Enter` para editar y `Ctrl+c Ctrl+c` para completar una tarea.
   - Edición de texto: `Ctrl+a` (inicio), `Ctrl+e` (fin) y `Ctrl+k` (borrar hasta el final de línea).
 - Revisar antes de implementar las limitaciones del navegador y la regla de evitar JavaScript: implementar la navegación en Elm hasta donde sea posible, comprobar qué atajos `Ctrl+...` bloquea o reserva el navegador (p. ej. `Ctrl+n` para nueva ventana) para acordar alternativas si aplica, y pedir autorización explícita antes de añadir JS si la edición de cursor (`Ctrl+a`, `Ctrl+e`, `Ctrl+k`) no se resuelve solo desde Elm o el sistema operativo.
+
+## Validación por defecto en Oportunidades y Responsabilidades
+
+- Conservar el campo booleano `proposed` («Por validar») en oportunidades y responsabilidades, pero retirar el subtítulo obsoleto «Valor sugerido; no es una comisión confirmada.» del formulario (`src/Opportunities.elm`).
+- Cambiar el estado inicial al crear una nueva oportunidad o responsabilidad según el usuario: cuando la crea **Rolo** debe nacer confirmada/validada por defecto (`proposed = False`), y cuando la crea **Dot** debe nacer por validar/propuesta (`proposed = True`), aplicando la misma regla desde cualquier punto de alta (mapa, pendientes, trabajo profundo y API en `src/Opportunities.elm`, `src/Pending.elm`, `src/BoardStore.elm`, `src/BoardApi.elm`).
