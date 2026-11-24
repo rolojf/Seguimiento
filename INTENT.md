@@ -1,34 +1,24 @@
-# Intención de Seguimiento
+## Reemplazar el tablero desde un respaldo (sesión posterior)
 
-Seguimiento permite a Rolo organizar sus compromisos, planear su tiempo y colaborar con Dot. Está construido con Elm y Lamdera para expresar las reglas mediante tipos y conservar el estado compartido. El código debe ser comprensible y modificable por Rolo, quien también busca aprender desarrollo de backend.
+- Extender «Importar respaldo» para que el JSON de «Descargar respaldo» reemplace por completo los datos del tablero receptor, aunque ya tenga registros: nube → local y local → nube, una sola copia activa, sin comparar, combinar ni sincronizar; los registros ausentes del JSON se retiran del receptor.
+- Validar el archivo completo antes de pedir confirmación explícita del reemplazo y aplicar el cambio en una sola operación de backend; cancelar o rechazar un archivo inválido debe dejar el tablero intacto (`src/Frontend.elm`, `src/Backend.elm`, `src/Backup.elm`).
+- Comprobar compilación y el recorrido descarga → edición → importación sobre un tablero poblado con datos ficticios; verificar que desaparecen los registros exclusivos del receptor, y que cancelar o usar un JSON inválido no cambia nada.
 
-## Conceptos principales
+## Procesos simplificados, plantillas editables y filtrado unificado
 
-- **Oportunidades y responsabilidades:** dan contexto y propósito al trabajo.
-- **Procesos:** organizan actividades mediante plantillas y seguimiento de avance.
-- **Pendientes:** compromisos asignados a Rolo, Dot u otros; pueden vincularse a una oportunidad, responsabilidad o proceso, o permanecer sin relación.
-- **Trabajo Profundo:** agenda exclusiva de Rolo. Cada trabajo pertenece a una sola oportunidad, responsabilidad o proceso y se programa en bloques de 20 minutos de trabajo y 10 de descanso.
+- Simplificar la sección «Procesos» para que muestre un listado compacto ordenado por fecha de creación/inicio (sin la tabla embebida de pasos, casillas ni notas por paso), con el avance entre paréntesis como `(completadas/total)` y las acciones de completar y borrar (sin descartar).
+- Unificar el comportamiento con «Oportunidades y responsabilidades»: seleccionar un proceso filtra «Pendientes» y «Trabajo Profundo» por ese proceso, y lo deja preseleccionado al crear nuevos pendientes o trabajos (`src/Domain.elm`, `src/Dashboard.elm`, `src/Processes.elm`, `src/Pending.elm`, `src/DeepWork.elm`).
+- Retirar las plantillas en duro (`Nueva OTI` y `Entregas` en `src/Domain.elm`) y convertirlas en plantillas de proceso editables, igual que cualquier nuevo proceso que se quiera integrar. Añadir una hoja o formulario para crear y editar plantillas de proceso (reutilizando al máximo las funciones y vistas que manejan pendientes), definiendo su listado de actividades, el responsable de cada una (`Rolo`, `Dot`, `Otros`) y su secuencia.
+- Al instanciar un proceso a partir de una plantilla, crear automáticamente sus pendientes vinculados en «Pendientes» siguiendo el flujo normal de aprobación entre Rolo y Dot, y traducir la secuencia definida en la plantilla en requisitos previos (dependencias) automáticos entre esas tareas (`src/BoardStore.elm`). Los casos condicionales, descartes y notas pasan a gestionarse mediante el flujo estándar de pendientes.
+- Contemplar compatibilidad con respaldos JSON (`src/Backup.elm`), API LLM (`src/WorkApi.elm`, `src/WorkCodec.elm`) y migración Evergreen al cambiar el modelo persistido de procesos y plantillas.
 
-Pendientes y trabajos son registros distintos que pueden convertirse uno en otro sin perder su contexto, requisitos ni origen exacto de proceso. Un requisito identifica al registro, no a su título. Terminar un trabajo conserva los bloques ya empezados sin marcarlos realizados automáticamente y libera los futuros; no se lleva un contador de minutos. Box permite apartar pendientes y oportunidades/responsabilidades conservando sus datos y recuperarlos después.
+## Rediseño compacto orientado a texto y navegación estilo Emacs
 
-## Colaboración y datos
-
-Un asistente LLM puede consultar el tablero y actuar mediante la API dentro de sus permisos. Sus propuestas de cambios a Trabajo Profundo requieren confirmación de Rolo. El backend valida permisos, versiones y transiciones; el historial realizado debe conservarse.
-
-Los datos reales están en Lamdera. Los datos y respaldos de desarrollo local son independientes. Los cambios de tipos persistentes deben atender las migraciones Evergreen y preservar la información existente.
-
-## Estado actual
-
-**V5 está publicada en [Seguimiento](https://seguimiento.lamdera.app).** Se volvió a comprobar el 20 de noviembre de 2026 mediante una consulta de lectura a `/_i`, que respondió `"v": 5`. Esta ronda no publicó ni modificó producción.
-
-## Para continuar
-
-La candidata local V6 contiene la implementación de los pasos 2–5 del plan y la migración V5 → V6; la validación sigue incompleta. Conserva el backend, reinicia la interfaz e ignora mensajes V5 en tránsito. El respaldo nuevo es formato 7; ese número no es la versión Evergreen. El [diseño y mapeo](docs/plan_context/candidata-v6.md) describe las reglas y los cambios de persistencia.
-
-Las correcciones C1–C5 y sus recorridos con ambos usuarios están en `HANDOFF-CORRECCIONES.md`; `HANDOFF-RESULTADO.md` se conserva como antecedente. Frontend, Backend, RPC y la migración compilan. Se comprobó el historial en día, seis días, mes y año y se compararon arranques fríos estables de V5/V6 con puertos libres. El `lamdera check` actual se detuvo por HTTP525 al consultar producción, antes de verificar autenticación; el antecedente registraba `No CLI auth`. Primero corresponde revisar el diff; antes de cualquier publicación faltan además un respaldo recuperable de producción, el procedimiento de recuperación y la confirmación del despliegue. No se usaron credenciales ni respaldos reales para validar esta candidata.
-
-Los [ajustes del 30 de octubre](docs/plan_context/ajustes-2026-10-30.md) están implementados y verificados localmente, sin commit ni despliegue. Incluyen los menús y listados de trabajos, el límite de título, el formulario de pendientes y el borrado desde Descartados. El 31 de octubre se añadió la excepción acordada: Rolo puede completar pendientes de Dot sin aprobación previa, conservando la revisión posterior del cumplimiento.
-
-Leer las instrucciones de [AGENTS.md](../AGENTS.md), este documento y [PLAN.md](PLAN.md). La próxima tarea se define con Rolo.
-
-Consultar según el cambio: [decisiones de arquitectura](docs/adr/), [contrato del API](docs/API_LLM.md) y [diseño implementado](docs/plan_context/trabajo-profundo-diseno.md). Los detalles de rondas anteriores quedan como referencia en esos documentos y en el [historial del plan](docs/PLAN_LOG.md); el estado vigente de publicación es el registrado aquí.
+- Rediseñar los estilos (`src/styles.css` y vistas de secciones) para pasar de una estética de página web comercial con tarjetas amplias a una vista compacta, densa y orientada a texto (estilo Emacs), conservando los modos claro, oscuro y sistema.
+- Usar tipografía monoespaciada —con preferencia por **Iosevka** (y respaldo monoespaciado estándar)— en la interfaz principal, manteniendo tipografía de ancho variable para cuadros de texto y secciones de notas.
+- Compactar el gráfico XY 5×5 de «Oportunidades y responsabilidades» (`src/Opportunities.elm`): cada cuadrante parte del espacio mínimo para un elemento y se amplía únicamente cuando se agregan varias oportunidades en ese cuadrante, en lugar de expandir por igual toda la cuadrícula.
+- Incorporar navegación y operación por teclado estilo Emacs/Org-mode, unificando los atajos actuales (`src/Dashboard.elm`, `src/Pending.elm`, `src/Processes.elm`, `src/Opportunities.elm`, `src/DeepWork.elm`):
+  - Secciones: `n` / `p` para saltar entre secciones y `Tab` sobre la sección actual para desplegarla o cerrarla (sin interferir cuando el foco está en un campo o diálogo).
+  - Dentro de una sección: `Ctrl+n` / `Ctrl+p` para moverse entre pendientes o trabajos de una lista, `Ctrl+f` / `Ctrl+b` para saltar entre columnas, `Ctrl+o` para insertar un pendiente, `Enter` para editar y `Ctrl+c Ctrl+c` para completar una tarea.
+  - Edición de texto: `Ctrl+a` (inicio), `Ctrl+e` (fin) y `Ctrl+k` (borrar hasta el final de línea).
+- Revisar antes de implementar las limitaciones del navegador y la regla de evitar JavaScript: implementar la navegación en Elm hasta donde sea posible, comprobar qué atajos `Ctrl+...` bloquea o reserva el navegador (p. ej. `Ctrl+n` para nueva ventana) para acordar alternativas si aplica, y pedir autorización explícita antes de añadir JS si la edición de cursor (`Ctrl+a`, `Ctrl+e`, `Ctrl+k`) no se resuelve solo desde Elm o el sistema operativo.

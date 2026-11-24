@@ -1,83 +1,73 @@
-# Seguimiento · Elm y Lamdera
+# Seguimiento a Oportunidades, Responsabilidades, Procesos sus Tareas y Trabajos
 
+## Que es
+Un sistema de administración y seguimiento a pendientes y tareas para uso personal con colaboración de un asistente de inteligencia artificial (LLM).  Es para operación en internet para que sea accesible desde diferentes partes.
+
+## Objetivo
+Este proyecto tiene la finalidad de ayudar con:
+- coordinar los trabajos entre un asistente LLM y un usuario.
+- Que nos se pierdan de vista oportunidades importantes y priorizar según esas.
+- Ayudar a enfocar y proteger los tiempos asignados para trabajo profundo (que requiere concentración).
+- Establecer meta de que quiero lograr antes que acabe el día.
+- No abrumarme por tener demasiadas cosas por hacer, mejor enfocar los esfuerzos y aprovechar mi tiempo inteligentemente.
 Base para migrar el tablero de oportunidades, responsabilidades, procesos y
 pendientes a Elm, con la persistencia integrada de Lamdera y estilos Tailwind.
 
-Repositorio: <https://github.com/rolojf/Seguimiento>.
 
-## Estado actual
+# Intención de Seguimiento
 
-Una sola pantalla con `Lamdera.frontend`, sin Elm Land ni Google. El acceso usa
-dos usuarios fijos, `Rolo` y `Dot`, cada uno con su propia clave aleatoria.
+Seguimiento permite a Rolo organizar sus compromisos, planear su tiempo y colaborar con Dot. Está construido con Elm y Lamdera para expresar las reglas mediante tipos y conservar el estado compartido. El código debe ser comprensible y modificable por Rolo, quien también busca aprender desarrollo de backend.
+
+## Conceptos principales
+
+- **Oportunidades y responsabilidades:** Iniciativas de proyectos o áreas de responsabilidad que requieren tareas o trabajos.
+- **Procesos:** organizan actividades mediante plantillas
+- **Pendientes:** Tareas asignados a Rolo, Dot u otros; pueden vincularse a una oportunidad, responsabilidad o proceso, o permanecer sin relación.
+- **Trabajo Profundo:** Tareas que requieren concentración (trabajo profundo) las cuales se agendan. Se lleva seguimiento exclusiva para Rolo. Cada trabajo debe estar ligada a una sola oportunidad, responsabilidad o proceso y se programa en bloques de 20 minutos de trabajo con 10 de descanso.
+
+Pendientes y trabajos son registros distintos que pueden convertirse uno en otro sin perder su contexto, requisitos ni origen exacto de proceso.
+
+Los pendientes y las tareas pueden tener como requisito la realización previa de otras tareas o pendientes.
+
+Al terminar trabajos, y mientras no sean eliminados, permanecen en el calendario en los bloques anteriores y libera bloques agendados para el futuro.
+
+Box permite apartar pendientes y oportunidades/responsabilidades conservando sus datos y recuperarlos después.
+
+## Colaboración y datos
+
+Hay solo dos usuarios fijos, `Rolo` y `Dot`, cada uno con su propia clave de acceso.  Hay seguimiento de pendientes de Otros, pero eso es solo para no perder de vista las cosas.
+Un asistente LLM puede consultar el tablero, pero interactua mejor con una API que ya está programada en esta app, al acceder con permiso de un token.
+El trabajo que el asistente LLM hará es:
+- Ver los pendientes que tiene asignados y marcalos como completados al haber completado dicho trabajo.
+- Crear pendientes para Rolo (que deberá aceptar en un momento dado)
+- Agendar trabajos y reacomodarlos para el manejo de la agenda.,
+
+Los pendientes y trabajos que Dot asigne requieren confirmación de Rolo. Igual los trabajos terminados.
+Los datos reales están en Lamdera o localmente. Se trabaja en una sola fuente de la verdad y se exporta e importa en la otra para continuar.
+Rolo puede completar pendientes de Dot sin aprobación previa.
+Leer las instrucciones de [AGENTS.md](../AGENTS.md), este documento y [PLAN.md](PLAN.md). La próxima tarea se define con Rolo.
+
+## Como se usa el tableo
+Vía un browser de html/css, de una sola página con `Lamdera.frontend` web que se accede dese https://seguimiento.lamdera.app/ y localmente cuando en ambiente de desarrollo.
+
 El backend exige sesión para enviar datos o aceptar modificaciones.
 
-El contador de la plantilla se sustituyó por el tablero:
+Diferentes secciones para facilitar visualización y administración.
 
-- Mapa 5×5 de oportunidades y responsabilidades, filtros Ventex/Contratista,
-  calificaciones, posición por arrastre o teclado, notas, fuente, validación,
-  edición, descarte, sugerencias de completado y archivo de completadas.
-- Procesos Nueva OTI y Entregas con sus 17 y 23 tareas, varios responsables por
-  tarea, cumplimiento independiente, envío a Pendientes, cancelación reversible,
-  notas y vista de completados. Evidencia, cierre
-  personal e historial se conservan sin confundir cierre con tareas completadas.
-- Pendientes agrupados por Rolo, Dot y Otros, con aprobación, confirmación del
-  cumplimiento, orden manual y separadores en blanco o con texto.
-- Importación de respaldos anteriores y descarga del formato Lamdera que conserva
-  los separadores y el orden manual.
+1. Sección de oportunidades y responsabilidades en Mapa 5×5 con escala X = Facilidad y Y = Impacto. Y con filtros según enfoque (Ventex/Contratista), Estado (Vigente, Completados, Descartados, Box) y Tipo (Oportunidad o Responsabilidad).
+2. Ciertos procesos (actualmente solo Nueva OTI y Entregas) para seguimiento a tareas.
+3. Pendientes y tareas en paneles por responsable (Rolo, Trabajos, Dot y Otros)
+3. Calendario de trabajos -
 
-Los dos usuarios comparten el mismo tablero. Las versiones de cada registro
-impiden que una edición antigua sobrescriba un cambio ajeno; las vistas conservan
-los formularios abiertos cuando llegan actualizaciones. No se necesita sondeo
-HTTP periódico ni una base SQL adicional.
+Acceso rápido con desde el tablero con Ctrl+T o Ctrl+A añade un pendiente, Ctrl+O una oportunidad y
+Ctrl+R un proceso.
 
-Desde el tablero, Ctrl+T o Ctrl+A añade un pendiente, Ctrl+O una oportunidad y
-Ctrl+R un proceso. Los navegadores pueden reservar Ctrl+T para abrir una pestaña;
-cuando no entregan esa tecla a la página, se puede usar Ctrl+A o «Añadir pendiente».
-Dentro de un campo o formulario se conservan los atajos habituales
-del navegador, incluido Ctrl+A para seleccionar texto. Los atajos respetan los
-botones deshabilitados y no abren formularios durante una confirmación o guardado.
-Al añadir un pendiente, el cursor comienza en su texto. Las opciones de relación
-y posición están siempre visibles antes de Guardar; el alta no incluye selector
-Tipo. «Añadir separador» abre un formulario con texto opcional: vacío deja un
-espacio y con texto crea un separador rotulado. Guardar cierra el formulario
-cuando Lamdera confirma.
+Los pendientes y trabajos deben ir ligados a oportunidades y responbabilidades.
 
-Los procesos se distribuyen en dos columnas en pantalla ancha y una en móvil.
-La explicación de cada tarea aparece al pasar el puntero, enfocar o tocar su
-nombre. La casilla inicial «Pend» crea un pendiente por cada responsable que
-aún no termina. El texto de las nuevas copias incluye cliente, tipo de proceso y
-actividad separados por espacios, sin diagonales; se puede editar sin perder el
-vínculo: la relación usa los identificadores del proceso y del paso, no el texto.
-Repetir el envío no duplica pendientes; los descartados se recuperan con la
-aprobación inicial correspondiente.
+El box es un espacio para mandar cosas temporalmente.
+Descartado lo que no se aceptó.
 
-«Pend» queda marcada mientras haya alguna copia vinculada no descartada, también
-si ya pasó a Completados. Desmarcarla mueve las copias abiertas a Descartados y
-desvincula las completadas sin cambiar su estado ni fecha de completado. El
-cumplimiento y los avisos del proceso se conservan. Volver a marcar recupera las
-partes que aún falten; no vuelve a copiar las ya completadas. Las descripciones
-anteriores se conservan, ya que pueden haber sido editadas.
-
-Cada tarea define `owner : List Owner` en `src/Domain.elm`, reutilizando
-`Rolando | Dot | Others`; por ejemplo, `owner = [ Rolando, Dot ]`. Las plantillas
-conservan sus asignaciones anteriores como listas de un elemento. Los nombres de
-responsables externos, como Compras o Lidia, quedan en el detalle de la actividad.
-Las columnas Rolo, Dot y Otros muestran hasta tres casillas independientes. El
-avance cuenta la tarea completa solo cuando todos sus responsables terminan.
-
-Las partes enviadas se completan o reabren desde Pendientes, respetando su
-aprobación y confirmación de cumplimiento: marcar un pendiente que aún necesita
-revisión no completa todavía su parte del proceso. Al confirmarse definitivamente,
-el backend marca solo la casilla de ese responsable; reabrirlo la desmarca. No se
-pide una segunda revisión en Procesos. Mientras el vínculo esté activo, la casilla
-del proceso refleja ese estado y no se edita directamente. El pendiente vinculado
-admite cambios de texto y orden, pero no de responsable ni conversión en separador.
-
-Las partes no enviadas conservan el cambio directo por cualquiera de los dos
-usuarios. Cada casilla de cumplimiento tiene su propio aviso: si `Rolo` la cambia,
-`Dot` ve «!»; su primer clic reconoce sin cambiar el valor y el siguiente lo cambia
-y avisa a `Rolo`. Reconocer no produce otro aviso. Los estados y revisiones se
-guardan en Lamdera, también al cerrar sesión.
+Al asignar tareas por cualquiera de los dos usuarios al otro, debe ser aceptada.
 
 La cancelación está al final de la fila, junto a Notas, mediante un botón X.
 Es reversible y tiene su propio aviso de revisión. Excluye la actividad del avance,
@@ -185,18 +175,6 @@ HTTP `202` solo reconoce recepción, no guardado ni aprobación. Tras pérdida d
 La ronda está implementada y compilada localmente; los recorridos de interfaz y sus límites están en el [diseño implementado](docs/plan_context/trabajo-profundo-diseno.md#comprobación-y-límites). No se han creado ni ejecutado tests ni se ha desplegado V4. El respaldo exporta v6 y admite D1 v1 y Lamdera v2–v5. El 29 de octubre se confirmó V3 en producción y `lamdera check` validó V4 con salida 0. La migración conserva los datos previos, normaliza las posiciones reservadas de Box e inicializa Trabajo Profundo vacío. Lamdera creó el commit autorizado `4ac86d3` de migración e instantáneas V4; V2/V3 se conservan. Tras el rechazo del primer despliegue por faltar el código de aplicación en Git, este commit incorpora también código, recursos y documentación. Se verificó Lamdera 0.19.3-1.5.0 y `lamdera check` volvió a terminar con salida 0; queda repetir el despliegue. Detalle en [preparación de Evergreen](docs/plan_context/trabajo-profundo-diseno.md#preparación-de-evergreen-y-lamdera-check).
 
 ## Arranque local
-
-Requisitos: Linux/WSL con Bash, `flock`, `pgrep`, GNU tar/coreutils, Node.js con npm
-y el compilador Lamdera. Las dependencias JavaScript
-son locales y se reproducen con `package-lock.json`. Se verificó con Node 22.23.3,
-npm 12.2.0 y Tailwind 3.4.19.
-
-En una copia nueva, instalar las dependencias:
-
-```sh
-npm ci
-```
-
 Configurar las claves una sola vez:
 
 ```sh
@@ -215,18 +193,11 @@ Iniciar la aplicación:
 npm start
 ```
 
-`npm start` (equivalente a `npm run start`) ejecuta Lamdera y Tailwind mediante
-`run-pty`. La aplicación se abre en <http://localhost:8000>. No hay generación
-previa de fuentes. Lamdera se inicia a través de `scripts/live.sh`, sin crear
-respaldos adicionales al arrancar ni al cerrar. Para hacer una copia local
-manualmente, usa `npm run backup` después de detener el servidor.
+`npm start` (equivalente a `npm run start`) ejecuta la aplicación que se abre en <http://localhost:8000>.
 
-Con npm 12 se autoriza únicamente el script de instalación revisado de
-`node-pty`. En esta máquina, una instalación limpia puede usar las cabeceras Node
-existentes con `npm_package_config_node_gyp_nodedir=/usr npm ci`.
+Para hacer una copia local manualmente, usa `npm run backup` después de detener el servidor.
 
 Para regenerar solo los estilos:
-
 ```sh
 npm run build:css
 ```
@@ -432,28 +403,6 @@ no debe copiarse a `.lamdera-bem-dev`. Los scripts de respaldo y restauración
 descritos arriba conservan el snapshot completo. Para otro entorno o ante cambios
 de tipos, conserva también una exportación JSON desde «Descargar respaldo».
 
-## Organización
-
-- `src/Domain.elm`: datos tipados, mensajes del tablero y plantillas de tareas.
-- `src/BoardStore.elm`: validación y cambios de estado con control de versiones.
-- `src/Backup.elm`: importación de respaldos D1 v1 y Lamdera v2–v6; exportación v6.
-- `src/WorkPlan.elm`, `src/WorkDate.elm`: modelo, transiciones y fechas de Trabajo Profundo.
-- `src/DeepWork.elm`, `src/Calendar.elm`: interfaz y calendario adaptado; atribución en `public/licenses`.
-- `src/WorkApi.elm`, `src/WorkCodec.elm`: consulta y formato de propuestas/respaldos.
-- `src/Opportunities.elm`, `src/Processes.elm`, `src/Pending.elm`: vistas y
-  formularios de cada sección, con Tailwind.
-- `src/Dashboard.elm`: reúne las secciones y sus avisos de guardado.
-- `src/Box.elm`: vista de espera con contador y reactivación individual o total.
-- `src/Frontend.elm`: acceso, estado de pantalla e importación/descarga de archivos.
-- `src/Types.elm`: modelos y mensajes de Lamdera.
-- `src/Backend.elm`: estado persistente, conexiones y autorización de cada operación.
-- `src/Access.elm`, `src/Env.elm`: validación de claves y sus hashes.
-- `scripts/setup-access.mjs`: generador local de claves con `node:crypto`.
-- `scripts/live.sh`: arranque local y registro de compatibilidad al cerrar, sin respaldo.
-- `scripts/backup.sh`: respaldo local manual, con Lamdera detenido.
-- `scripts/restore.sh`: selección, comprobación y restauración antes del arranque.
-- `scripts/persistence.sh`: bloqueo, copia privada y retención de cinco respaldos.
-- `src/styles.css`, `tailwind.config.js`, `public/styles.css`: estilos Tailwind.
 
 No se añadieron paquetes para el tablero: `elm/file` y `elm/time` ya estaban
 presentes y ahora se declaran como dependencias directas. No se añadieron servicios
@@ -693,19 +642,3 @@ Los paquetes señalados fueron `braces`, `chokidar`, `micromatch`, `fast-glob` y
 
 Se conservan Tailwind 3 y los overrides PostCSS 8.5.30 y
 postcss-selector-parser 7.1.6. Esta modificación no cambió las dependencias npm.
-
-## Procedencia
-
-La base fue
-[elm-land-lamdera-auth-tailwind-template](https://github.com/kraklin/elm-land-lamdera-auth-tailwind-template),
-commit `a9615c37c6edd934f0632e7b66e502bd582d19cf` del 15 de noviembre de 2023.
-La interfaz y el acceso se reescribieron con Lamdera directamente; Tailwind
-continúa generando los estilos.
-
-Referencias:
-
-- [Desarrollo local de Lamdera](https://dashboard.lamdera.app/docs/building)
-- [Mensajes entre frontend y backend](https://dashboard.lamdera.app/docs/wire)
-- [Evergreen](https://dashboard.lamdera.app/docs/evergreen)
-- [Configuración de entorno](https://dashboard.lamdera.app/docs/environment)
-- [Tailwind CLI](https://v3.tailwindcss.com/docs/installation)
