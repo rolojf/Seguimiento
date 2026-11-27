@@ -1,77 +1,120 @@
-module ActivityCodec exposing (decoder, encode)
+module ActivityCodec exposing (LegacyState, decoder, encode, legacyDecoder, modality, modalityDecoder)
 
-import Domain exposing (ActivityRef(..), ActivityState, PendingOrigin(..), Requirement)
+import Dict exposing (Dict)
+import Domain exposing (ActivityRef(..), ActivityState, Modalidad(..), PendingOrigin(..), Requirement)
 import Json.Decode as D exposing (Decoder)
 import Json.Encode as E
-
-
-
--- Kept outside WorkCodec: backup metadata must not grant new API writes.
+import WorkCodec
 
 
 encode : ActivityState -> E.Value
 encode state =
     E.object
         [ ( "requirements", E.list edge state.requirements )
-        , ( "workOrigins", E.dict identity origin state.workOrigins )
         , ( "workOrder", E.list E.string state.workOrder )
         ]
 
 
 edge : Requirement -> E.Value
 edge value =
-    E.object [ ( "dependent", reference value.dependent ), ( "requirement", reference value.requirement ) ]
-
-
-reference : ActivityRef -> E.Value
-reference ref =
-    let
-        ( kind, id ) =
-            case ref of
-                PendingRef value ->
-                    ( "pending", value )
-
-                WorkRef value ->
-                    ( "work", value )
-    in
-    E.object [ ( "type", E.string kind ), ( "id", E.string id ) ]
-
-
-refDecoder : Decoder ActivityRef
-refDecoder =
-    D.field "type" D.string
-        |> D.andThen
-            (\kind ->
-                case kind of
-                    "pending" ->
-                        D.map PendingRef (D.field "id" D.string)
-
-                    "work" ->
-                        D.map WorkRef (D.field "id" D.string)
-
-                    _ ->
-                        D.fail "Tipo de referencia desconocido."
-            )
-
-
-origin : PendingOrigin -> E.Value
-origin value =
-    case value of
-        ProcessTask processId taskId ->
-            E.object [ ( "processId", E.string processId ), ( "taskId", E.string taskId ) ]
-
-        Standalone ->
-            E.null
-
-
-originDecoder : Decoder PendingOrigin
-originDecoder =
-    D.map2 ProcessTask (D.field "processId" D.string) (D.field "taskId" D.string)
+    E.object
+        [ ( "dependent", E.string (Domain.activityId value.dependent) )
+        , ( "requirement", E.string (Domain.activityId value.requirement) )
+        ]
 
 
 decoder : Decoder ActivityState
 decoder =
-    D.map3 ActivityState
-        (D.field "requirements" (D.list (D.map2 Requirement (D.field "dependent" refDecoder) (D.field "requirement" refDecoder))))
-        (D.field "workOrigins" (D.dict originDecoder))
+    D.map2 ActivityState
+        (D.field "requirements" (D.list (edgeDecoder (D.map ActivityRef D.string))))
         (D.field "workOrder" (D.list D.string))
+
+
+edgeDecoder : Decoder ActivityRef -> Decoder Requirement
+edgeDecoder ref =
+    D.map2 Requirement (D.field "dependent" ref) (D.field "requirement" ref)
+
+
+modality : Modalidad -> E.Value
+modality value =
+    let
+        fields kind extra =
+            E.object (( "type", E.string kind ) :: extra)
+
+        link maybeLink =
+            Maybe.map WorkCodec.link maybeLink |> Maybe.withDefault E.null
+
+        blocks list =
+            ( "blocks", E.list WorkCodec.block list )
+    in
+    case value of
+        Simple relation ->
+            fields "simple" [ ( "link", link relation ) ]
+
+        Trabajo relation list ->
+            fields "work" [ ( "link", WorkCodec.link relation ), blocks list ]
+
+        Cita relation list ->
+            fields "appointment" [ ( "link", link relation ), blocks list ]
+
+        Separador ->
+            fields "separator" []
+
+
+modalityDecoder : Decoder Modalidad
+modalityDecoder =
+    let
+        optionalLink =
+            D.field "link" (D.nullable WorkCodec.linkDecoder)
+
+        blocks =
+            D.field "blocks" (D.list WorkCodec.blockDecoder)
+    in
+    D.field "type" D.string
+        |> D.andThen
+            (\kind ->
+                case kind of
+                    "simple" ->
+                        WorkCodec.strict [ "type", "link" ] (D.map Simple optionalLink)
+
+                    "work" ->
+                        WorkCodec.strict [ "type", "link", "blocks" ] (D.map2 Trabajo (D.field "link" WorkCodec.linkDecoder) blocks)
+
+                    "appointment" ->
+                        WorkCodec.strict [ "type", "link", "blocks" ] (D.map2 Cita optionalLink blocks)
+
+                    "separator" ->
+                        WorkCodec.strict [ "type" ] (D.succeed Separador)
+
+                    _ ->
+                        D.fail "Modalidad de actividad desconocida."
+            )
+
+
+-- V7–V8 encoded the current modality at both ends of each edge.
+type alias LegacyState =
+    { requirements : List Requirement
+    , workOrigins : Dict String PendingOrigin
+    , workOrder : List String
+    }
+
+
+legacyDecoder : Decoder LegacyState
+legacyDecoder =
+    D.map3 LegacyState
+        (D.field "requirements" (D.list (edgeDecoder legacyRef)))
+        (D.field "workOrigins" (D.dict (D.map2 ProcessTask (D.field "processId" D.string) (D.field "taskId" D.string))))
+        (D.field "workOrder" (D.list D.string))
+
+
+legacyRef : Decoder ActivityRef
+legacyRef =
+    D.field "type" D.string
+        |> D.andThen
+            (\kind ->
+                if kind == "pending" || kind == "work" then
+                    D.map ActivityRef (D.field "id" D.string)
+
+                else
+                    D.fail "Tipo de referencia desconocido."
+            )

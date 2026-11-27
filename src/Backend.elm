@@ -71,19 +71,20 @@ update msg model =
             if not (sameSession sid session model) then
                 denied cid model
 
-            else if not (isEmpty model) then
-                reject cid request "El tablero ya contiene datos o historial. La importación solo se permite sobre un tablero vacío." model
-
             else
                 case Backup.decode source of
                     Ok ( board, archive ) ->
                         let
-                            -- Keep client revisions and IDs monotonic even after all rows were purged.
+                            schedule =
+                                board.schedule
+
+                            -- Keep client revisions and IDs monotonic even after replacing existing data.
                             restored =
                                 { board
                                     | revision = max board.revision (model.board.revision + 1)
                                     , pendingOrderRevision = max board.pendingOrderRevision (model.board.pendingOrderRevision + 1)
                                     , nextId = max model.board.nextId board.nextId
+                                    , schedule = { schedule | nextId = max model.board.schedule.nextId schedule.nextId }
                                 }
                         in
                         accept cid request { model | board = restored, archive = archive }
@@ -172,20 +173,6 @@ sessionUser sid model =
 snapshot : SessionId -> BackendModel -> Maybe PrivateData
 snapshot sid model =
     sessionUser sid model |> Maybe.map (\user -> { user = user, board = model.board })
-
-
-isEmpty : BackendModel -> Bool
-isEmpty model =
-    Dict.isEmpty model.board.opportunities
-        && Dict.isEmpty model.board.pending
-        && Dict.isEmpty model.board.processes
-        && Dict.isEmpty model.board.workPlan.works
-        && Dict.isEmpty model.board.workPlan.proposals
-        && Dict.isEmpty model.board.workPlan.unavailable
-        && Dict.isEmpty model.board.workPlan.lunch
-        && Dict.isEmpty model.board.pendingLinks
-        && model.archive
-        == Domain.emptyArchive
 
 
 accept : ClientId -> Int -> BackendModel -> ( BackendModel, Cmd BackendMsg )

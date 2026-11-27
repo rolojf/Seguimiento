@@ -9,7 +9,7 @@ Documento de contexto para ejecutar [PLAN.md](../../PLAN.md) a partir de [INTENT
 - **Sin pruebas automatizadas**: no crear ni añadir suites de tests. Verificar la compilación al final de cada etapa (`ELM_HOME="$PWD/node_modules/.cache/elm" lamdera make src/Frontend.elm src/Backend.elm src/RPC.elm --output=/dev/null` y `npm run build:css`), pero **pausar para revisión interactiva de Rolo únicamente en 3 hitos** usando una réplica de prueba en `../seguimiento-dev`:
   1. **Revisión 1 (tras Etapas 1–3)**: reemplazo desde respaldo + validación por defecto de Oportunidades + rediseño compacto/Iosevka/mapa XY; en esa misma revisión se acuerdan los atajos de navegador y si se autoriza JS mínimo para edición de texto en la Etapa 4.
   2. **Revisión 2 (tras Etapa 4)**: navegación y atajos estilo Emacs (corte limpio sin cambios en `BackendModel`, que Rolo puede promover a producción local si desea usarlo antes de entrar al cambio de modelo).
-  3. **Revisión 3 (tras Etapas 5–6)**: procesos simplificados, plantillas editables, generación automática con dependencias, filtro por proceso, respaldo v8, migración Evergreen y `lamdera check` antes de autorizar promoción a `main` y Lamdera nube.
+  3. **Revisión 3 (desarrollo local)**: procesos simplificados, plantillas editables, generación automática con dependencias, filtro por proceso y respaldo v8 con datos ficticios. Evergreen y la promoción a `main` o Lamdera nube quedan en pausa.
 - **Elm primero**: evitar JavaScript salvo autorización explícita de Rolo después de explicar por qué no puede resolverse solo en Elm.
 - **Sin tocar `src/Env.elm` en commits** y sin hacer `push` ni `lamdera deploy` sin autorización explícita.
 
@@ -101,15 +101,15 @@ Documento de contexto para ejecutar [PLAN.md](../../PLAN.md) a partir de [INTENT
     - CRUD de plantillas (`SaveProcessTemplate`, `DeleteProcessTemplate` solo cuando corresponda/Rolo, validando títulos no vacíos, responsables válidos y secuencia sin ciclos ni autorreferencias).
     - Al ejecutar `CreateProcess` con una plantilla: crear el proceso y, en la misma transacción atómica, generar los pendientes vinculados (`WorkPlan.ProcessLink processId` / `origin = ProcessTask processId templateTaskId`) asignados a sus responsables con `initialApproval actor owner` (flujo normal Rolo/Dot) y crear automáticamente las aristas en `board.activity.requirements` traduciendo la secuencia de la plantilla a los IDs reales recién generados.
     - Editar una plantilla afecta únicamente a **nuevos** procesos creados después; los procesos existentes conservan sus pendientes ya generados.
-    - Completar proceso (solo Rolo, sin pendientes/trabajos activos sin finalizar) y borrar proceso definitivamente (solo Rolo, desde completados, desvinculando historial conservado sin descartar procesos).
+    - Solo Rolo puede completar un proceso, y solo si no quedan pendientes o trabajos vinculados sin finalizar. Solo Rolo puede borrar definitivamente un proceso desde Completados: tras confirmar, se eliminan también los pendientes completados o descartados y los trabajos terminados o borrados que sigan vinculados. No hay descarte de procesos.
   - **Interfaz**:
     - `src/Processes.elm`: reemplazar las tarjetas desplegables con tabla de pasos por un listado compacto ordenado por fecha de creación/inicio (`startDate` / `createdAt`), mostrando cliente, tipo/plantilla, avance `(completadas/total)`, selección para activar `ProcessFilter`, botón de completar y borrar, más botones para «+ Nuevo proceso» y «Plantillas de proceso» (crear/editar plantillas).
     - Hoja/formulario de plantillas de proceso: reutilizar al máximo las funciones y patrones visuales de `src/Pending.elm` (listado editable de tareas, selector de responsable `Rolo`/`Dot`/`Otros`, orden/secuencia y dependencias entre tareas de la plantilla).
     - `src/Dashboard.elm`, `src/Pending.elm`, `src/DeepWork.elm`: conectar `ProcessFilter String` igual que `OpportunityFilter String` (barra de filtro superior con nombre del proceso y «Quitar filtros», filtrado de Pendientes y atenuación/filtrado de Trabajo Profundo, preselección del proceso al añadir pendientes o trabajos, y `Dashboard.reconcile` limpiando el filtro si el proceso se borra).
   - **Respaldo y API**:
-    - `src/Backup.elm`: exportar formato v8 incluyendo `process_templates` y procesos simplificados; mantener importación retrocompatible de v1–v7 migrando `NewOti`/`Deliveries` a las dos plantillas editables iniciales (`Nueva OTI` y `Entregas`) y preservando procesos/vínculos previos sin pérdida.
+    - `src/Backup.elm`: exportar formato v8 con `process_templates` y procesos simplificados, y admitir respaldos v1–v7. La importación asigna `NewOti`/`Deliveries` a las dos plantillas editables iniciales (`Nueva OTI` y `Entregas`) y conserva los procesos y vínculos ya presentes, salvo el detalle interno antiguo descrito al final.
     - `src/BoardApi.elm` y `docs/API_LLM.md`: adaptar lectura y creación de procesos para trabajar con plantillas editables (`templateId` o nombre) y reflejar el avance real `(completadas/total)`.
-- **Comprobación de etapa**: verificar compilación (`lamdera make`) y continuar a la Etapa 6; la validación interactiva completa con Rolo (importación v7 → v8, edición de plantillas, generación automática con dependencias, filtro por proceso y `lamdera check`) se realiza en la **Revisión 3**.
+- **Comprobación de etapa**: verificar compilación (`lamdera make`). La **Revisión 3** con Rolo queda limitada a desarrollo local: importación v7 → v8, edición de plantillas, generación automática con dependencias y filtro por proceso, con datos ficticios.
 
 ---
 
@@ -118,7 +118,15 @@ Documento de contexto para ejecutar [PLAN.md](../../PLAN.md) a partir de [INTENT
 - **Objetivo**: preparar el salto limpio de `dev` → `main` (producción local) → Lamdera nube (producción estable) una vez que Rolo haya aprobado todas las etapas en `seguimiento-dev`.
 - **Pasos clave**:
   - Consultar `https://seguimiento.lamdera.app/_i` para confirmar la versión Evergreen publicada antes de generar la migración.
-  - Generar y revisar la migración Evergreen (`V6 → V7` o la versión correspondiente), asegurando migración fiel de procesos existentes, creación de las plantillas iniciales editables `Nueva OTI` y `Entregas` y conservación de todos los registros, historial y sesiones.
+  - Preparar la migración Evergreen (`V6 → V7` o la versión correspondiente), con las plantillas iniciales editables `Nueva OTI` y `Entregas`. La V7 conserva los registros y sesiones, con la excepción del detalle interno antiguo indicada abajo.
   - Ejecutar `lamdera check` y registrar resultado (o bloqueo de `lamdera login` si aplica).
   - Documentar cambios en `README.md`, `AGENTS.md` y `docs/API_LLM.md`.
   - Procedimiento de promoción a producción local (ejecutado con autorización de Rolo): descargar respaldo JSON desde `:8000` + detener servidor + `npm run backup` → fusionar en `main` → arrancar nueva versión e importar el respaldo JSON si cambiaron tipos persistidos → validar en uso real → finalmente desplegar a Lamdera nube solo cuando Rolo lo confirme.
+
+### Estado de la Revisión 3
+
+Producción reporta V6 en `/_i`. Compilaron Frontend, Backend, RPC y la migración V6→V7; el CSS generado coincide con el del worktree. `lamdera check --force` pasó Evergreen y configuración en una copia temporal, pero no verifica la conservación de datos.
+
+**Límite aceptado por Rolo:** la [migración Evergreen V6→V7](../../src/Evergreen/Migrate/V7.elm#L346) y la [importación de JSON antiguo](../../src/Backup.elm#L800) omiten el detalle guardado dentro de los [procesos antiguos](../../src/Evergreen/V6/Domain.elm#L155): cumplimiento por responsable, aplicabilidad, revisiones, evidencia, notas, cierre personal y resumen anterior. No convierten esos pasos en pendientes nuevos. Los pendientes y trabajos que ya existían como registros independientes conservan su vínculo si está presente en el origen.
+
+Rolo confirmó que realizó la validación interactiva de la Revisión 3 en la sesión anterior y que el recorrido funcionó bien a su parecer. La revisión local está cerrada; Evergreen y la promoción siguen en pausa.

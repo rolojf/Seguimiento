@@ -1,4 +1,4 @@
-module Types exposing (ActiveSession, BackendModel, BackendMsg(..), FrontendModel, FrontendMsg(..), LoginForm, LoginState(..), PrivateData, Session, Theme(..), ToBackend(..), ToFrontend(..), Work(..))
+module Types exposing (ActiveSession, BackendModel, BackendMsg(..), FrontendModel, FrontendMsg(..), ImportDialog(..), ImportDraft, ImportSummary, LoginForm, LoginState(..), PrivateData, Session, Theme(..), ToBackend(..), ToFrontend(..), Work(..))
 
 import BoardApi
 import Browser exposing (UrlRequest)
@@ -42,6 +42,28 @@ type alias ActiveSession =
     { data : PrivateData
     , dashboard : Dashboard.Model
     , work : Maybe Work
+    , importDialog : Maybe ImportDialog
+    }
+
+
+type ImportDialog
+    = ConfirmingImport ImportDraft
+    | ImportSucceeded ImportSummary
+    | ImportFailed String
+
+
+type alias ImportSummary =
+    { opportunities : Int
+    , pending : Int
+    , processes : Int
+    , works : Int
+    }
+
+
+type alias ImportDraft =
+    { fileName : String
+    , source : String
+    , summary : ImportSummary
     }
 
 
@@ -89,7 +111,12 @@ type FrontendMsg
     | BoardMsg Dashboard.Msg
     | ImportBackup
     | BackupSelected Int File
-    | BackupLoaded Int String
+    | BackupLoaded Int String String
+    | ConfirmImport
+    | CancelImport
+    | DismissImportResult
+    | FocusImport String
+    | Noop
     | ExportBackup
 
 

@@ -1,7 +1,7 @@
-module Activity exposing (checkCopies, dependents, earliest, exists, orderedWorks, prepare, prerequisites, redirect, title, unfinished, validate, validateAgenda)
+module Activity exposing (checkCopies, dependents, earliest, exists, orderedWorks, prepare, prerequisites, title, unfinished, validate, validateAgenda)
 
 import Dict
-import Domain exposing (ActivityRef(..), Board, PendingOrigin(..))
+import Domain exposing (ActivityRef(..), Board, Modalidad(..), PendingOrigin(..))
 import Set
 import WorkPlan
 
@@ -21,35 +21,22 @@ dependents ref board =
 
 
 exists : Board -> ActivityRef -> Bool
-exists board ref =
-    case ref of
-        PendingRef id ->
-            Dict.get id board.pending
-                |> Maybe.map (\item -> Domain.pendingCompletion item.fields.content /= Nothing)
-                |> Maybe.withDefault False
-
-        WorkRef id ->
-            Dict.member id board.workPlan.works
+exists board (ActivityRef id) =
+    Dict.get id board.activities
+        |> Maybe.map (\item -> item.modalidad /= Separador)
+        |> Maybe.withDefault False
 
 
 title : Board -> ActivityRef -> String
-title board ref =
-    case ref of
-        PendingRef id ->
-            Dict.get id board.pending |> Maybe.map (.fields >> .content >> Domain.pendingTitle) |> Maybe.withDefault id
-
-        WorkRef id ->
-            Dict.get id board.workPlan.works |> Maybe.map .title |> Maybe.withDefault id
+title board (ActivityRef id) =
+    Dict.get id board.activities |> Maybe.map .title |> Maybe.withDefault id
 
 
 complete : Board -> ActivityRef -> Bool
-complete board ref =
-    case ref of
-        PendingRef id ->
-            Dict.get id board.pending |> Maybe.map (.fields >> .content >> Domain.pendingIsComplete) |> Maybe.withDefault False
-
-        WorkRef id ->
-            Dict.get id board.workPlan.works |> Maybe.map (\work -> work.status == WorkPlan.Finished) |> Maybe.withDefault False
+complete board (ActivityRef id) =
+    Dict.get id board.activities
+        |> Maybe.map (\item -> item.deleted || Domain.activityDone item)
+        |> Maybe.withDefault False
 
 
 unfinished : ActivityRef -> Board -> List ActivityRef
@@ -66,40 +53,21 @@ earliest : ActivityRef -> Board -> Result String (Maybe WorkPlan.Slot)
 earliest ref board =
     let
         end prerequisite =
-            case prerequisite of
-                PendingRef _ ->
+            case Dict.get (Domain.activityId prerequisite) board.activities |> Maybe.andThen Domain.asWork of
+                Just work ->
+                    if work.status /= WorkPlan.Open || WorkPlan.remaining work > 0 || List.isEmpty work.blocks then
+                        Err ("Falta agendar o completar: " ++ work.title)
+
+                    else
+                        work.blocks
+                            |> List.filterMap (.state >> WorkPlan.stateSlot)
+                            |> List.sortBy WorkPlan.slotKey
+                            |> List.reverse
+                            |> List.head
+                            |> Ok
+
+                Nothing ->
                     Err ("Espera a completar: " ++ title board prerequisite)
-
-                WorkRef id ->
-                    case Dict.get id board.workPlan.works of
-                        Just work ->
-                            if work.status /= WorkPlan.Open || WorkPlan.remaining work > 0 || List.isEmpty work.blocks then
-                                Err ("Falta agendar o completar: " ++ work.title)
-
-                            else
-                                work.blocks
-                                    |> List.filterMap
-                                        (\block ->
-                                            case block.state of
-                                                WorkPlan.Scheduled slot ->
-                                                    Just slot
-
-                                                WorkPlan.Started slot _ ->
-                                                    Just slot
-
-                                                WorkPlan.Realized slot _ ->
-                                                    Just slot
-
-                                                WorkPlan.Unscheduled ->
-                                                    Nothing
-                                        )
-                                    |> List.sortBy WorkPlan.slotKey
-                                    |> List.reverse
-                                    |> List.head
-                                    |> Ok
-
-                        Nothing ->
-                            Err "El requisito ya no existe."
 
         latest left right =
             case ( left, right ) of
@@ -121,33 +89,21 @@ earliest ref board =
 
 orderedWorks : Board -> List WorkPlan.Work
 orderedWorks board =
-    board.activity.workOrder |> List.filterMap (\id -> Dict.get id board.workPlan.works)
-
-
-redirect : ActivityRef -> ActivityRef -> Board -> Board
-redirect source destination board =
     let
-        activity =
-            board.activity
-
-        replace ref =
-            if ref == source then
-                destination
-
-            else
-                ref
+        works =
+            Domain.works board
     in
-    { board | activity = { activity | requirements = List.map (\edge -> { dependent = replace edge.dependent, requirement = replace edge.requirement }) activity.requirements } }
+    board.activity.workOrder |> List.filterMap (\id -> Dict.get id works)
 
 
 conflicts : Board -> List Domain.Reservation
 conflicts board =
-    Dict.values board.workPlan.works
+    Dict.values (Domain.works board)
         |> List.concatMap
             (\work ->
                 let
                     limit =
-                        earliest (WorkRef work.id) board
+                        earliest (ActivityRef work.id) board
 
                     invalid slot =
                         case limit of
@@ -191,8 +147,8 @@ validateAgenda board =
 -- may block its dependents too, so repeat until no conflicting reservation remains.
 
 
-prepare : Board -> Board -> Result String ( Board, Domain.Impact )
-prepare original changed =
+prepare : String -> Board -> Board -> Result String ( Board, Domain.Impact )
+prepare now original changed =
     let
         activity =
             changed.activity
@@ -205,7 +161,6 @@ prepare original changed =
                 | activity =
                     { activity
                         | requirements = List.filter (\edge -> not (List.member edge removed)) activity.requirements
-                        , workOrigins = Dict.filter (\id origin -> Dict.member id changed.workPlan.works && originExists origin changed) activity.workOrigins
                     }
             }
 
@@ -215,7 +170,8 @@ prepare original changed =
                     conflicts board
 
                 existed reservation =
-                    Dict.get reservation.workId original.workPlan.works
+                    Dict.get reservation.workId original.activities
+                        |> Maybe.andThen Domain.asWork
                         |> Maybe.map (\work -> List.any (\block -> block.id == reservation.blockId && block.state == WorkPlan.Scheduled reservation.slot) work.blocks)
                         |> Maybe.withDefault False
 
@@ -239,7 +195,7 @@ prepare original changed =
                         work
 
                 plan =
-                    board.workPlan
+                    Domain.agenda board
             in
             if List.isEmpty invalid then
                 Ok ( board, { releases = List.sortBy (\r -> r.workId ++ ":" ++ r.blockId) accumulated, removed = List.filter (\edge -> exists changed edge.dependent && not (exists changed edge.requirement)) removed } )
@@ -248,29 +204,12 @@ prepare original changed =
                 Err "Completa o agenda todos los requisitos y coloca el trabajo después de su último bloque."
 
             else
-                release { board | workPlan = { plan | works = Dict.map (\_ -> clear) plan.works } } (accumulated ++ invalid)
+                release (Domain.setAgenda now { plan | works = Dict.map (\_ -> clear) plan.works } board) (accumulated ++ invalid)
     in
     validate cleaned |> Result.andThen (\_ -> release cleaned [])
 
 
-originExists : PendingOrigin -> Board -> Bool
-originExists origin board =
-    case origin of
-        ProcessTask processId _ ->
-            Dict.member processId board.processes
 
-        Standalone ->
-            False
-
-
-key : ActivityRef -> String
-key ref =
-    case ref of
-        PendingRef id ->
-            "pending:" ++ id
-
-        WorkRef id ->
-            "work:" ++ id
 
 
 
@@ -279,11 +218,11 @@ key ref =
 
 cyclic : Board -> Set.Set String -> ActivityRef -> Bool
 cyclic board path ref =
-    if Set.member (key ref) path then
+    if Set.member (Domain.activityId ref) path then
         True
 
     else
-        prerequisites ref board |> List.any (cyclic board (Set.insert (key ref) path))
+        prerequisites ref board |> List.any (cyclic board (Set.insert (Domain.activityId ref) path))
 
 
 
@@ -294,11 +233,9 @@ checkCopies : Board -> Result String Board
 checkCopies board =
     let
         origins =
-            Domain.activeWorkOrigins board
-                ++ (Dict.values board.pending
-                        |> List.filter (\item -> not item.deleted && item.fields.owner == Domain.Rolando)
-                        |> List.map .origin
-                   )
+            Dict.values board.activities
+                |> List.filter (\item -> not item.deleted && item.owner == Domain.Rolando)
+                |> List.map .origin
 
         keys =
             List.filterMap
@@ -326,23 +263,18 @@ validate board =
             board.activity.requirements
 
         edgeKeys =
-            List.map (\edge -> key edge.dependent ++ "/" ++ key edge.requirement) edges
+            List.map (\edge -> ( Domain.activityId edge.dependent, Domain.activityId edge.requirement )) edges
 
         unique values =
             Set.size (Set.fromList values) == List.length values
 
-        validOrigin ( id, origin ) =
-            case ( Dict.get id board.workPlan.works, origin ) of
-                ( Just work, ProcessTask processId taskId ) ->
-                    work.link
-                        == WorkPlan.ProcessLink processId
-                        && (Dict.get processId board.processes
-                                |> Maybe.map (\process -> List.any (\task -> task.id == taskId && List.member Domain.Rolando (Domain.taskOwners task)) (Domain.tasks process.fields.kind))
-                                |> Maybe.withDefault False
-                           )
+        validOrigin item =
+            case item.origin of
+                ProcessTask processId _ ->
+                    Domain.activityLink item == Just (WorkPlan.ProcessLink processId) && Dict.member processId board.processes
 
-                _ ->
-                    False
+                Standalone ->
+                    True
     in
     if not (unique edgeKeys) || List.any (\edge -> edge.dependent == edge.requirement || not (exists board edge.dependent && exists board edge.requirement)) edges then
         Err "Hay requisitos duplicados, propios o inexistentes."
@@ -350,11 +282,11 @@ validate board =
     else if List.any (\edge -> cyclic board Set.empty edge.dependent) edges then
         Err "Los requisitos forman una cadena circular."
 
-    else if not (unique board.activity.workOrder) || Set.fromList board.activity.workOrder /= Set.fromList (Dict.keys board.workPlan.works) then
+    else if not (unique board.activity.workOrder) || Set.fromList board.activity.workOrder /= Set.fromList (Dict.keys (Domain.works board)) then
         Err "El orden de trabajos debe contener cada trabajo exactamente una vez."
 
-    else if not (List.all validOrigin (Dict.toList board.activity.workOrigins)) then
-        Err "El origen de actividad de un trabajo no es válido."
+    else if not (List.all validOrigin (Dict.values board.activities)) then
+        Err "El origen de una actividad no corresponde a su proceso."
 
     else
         checkCopies board |> Result.map (always ())

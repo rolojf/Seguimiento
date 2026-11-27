@@ -1,8 +1,9 @@
-module BoardStore exposing (apply, preview, timestamp, validDate, validOffset, validTimestamp, validateOpportunity, validatePending, validateProcess)
+module BoardStore exposing (apply, preview, timestamp, validDate, validOffset, validTimestamp, validateOpportunity, validatePending, validateProcess, validateTemplate)
 
 import Activity
 import Dict exposing (Dict)
 import Domain exposing (..)
+import Set exposing (Set)
 import Time
 import Url
 import WorkDate
@@ -24,11 +25,6 @@ contextLimit =
     240
 
 
-taskNotesLimit : Int
-taskNotesLimit =
-    10000
-
-
 offsetLimit : Float
 offsetLimit =
     0.32
@@ -45,11 +41,6 @@ cornerOffset =
 
 initialVersion : Int
 initialVersion =
-    1
-
-
-templateVersion : Int
-templateVersion =
     1
 
 
@@ -103,11 +94,10 @@ preview actor now change board =
             _ ->
                 changeBoard actor now change board
                     |> Result.andThen Activity.checkCopies
-                    |> Result.andThen (syncLinkedPending now board)
-                    |> Result.andThen (syncWorkOrigins now board)
                     |> Result.andThen validatePendLinks
+                    |> Result.andThen (checkClosedLinks board)
                     |> Result.map syncWorkOrder
-                    |> Result.andThen (Activity.prepare board)
+                    |> Result.andThen (Activity.prepare now board)
 
 
 
@@ -121,10 +111,10 @@ syncWorkOrder board =
             board.activity
 
         retained =
-            List.filter (\id -> Dict.member id board.workPlan.works) activity.workOrder
+            List.filter (\id -> Dict.member id (works board)) activity.workOrder
 
         added =
-            Dict.keys board.workPlan.works |> List.filter (\id -> not (List.member id retained))
+            Dict.keys (works board) |> List.filter (\id -> not (List.member id retained))
     in
     { board | activity = { activity | workOrder = retained ++ added } }
 
@@ -139,9 +129,9 @@ changeBoard actor now change board =
             checkRevision revision board
                 |> Result.andThen (\_ -> setRequirements actor now target requirements board)
 
-        ConvertToWork revision reference fields ->
+        ConvertToWork revision reference link count ->
             checkRevision revision board
-                |> Result.andThen (\_ -> convertToWork actor now reference fields board)
+                |> Result.andThen (\_ -> convertToWork actor now reference link count board)
 
         ConvertToPending revision reference ->
             checkRevision revision board
@@ -171,16 +161,35 @@ changeBoard actor now change board =
                             , revision = board.revision
                             }
 
+                        plan =
+                            agenda board
+
                         result =
                             case command of
                                 WorkPlan.ScheduleNext reference count ->
-                                    Activity.earliest (WorkRef reference.id) board
-                                        |> Result.andThen (\limit -> WorkPlan.scheduleNext context limit reference count board.workPlan)
+                                    Activity.earliest (ActivityRef reference.id) board
+                                        |> Result.andThen (\limit -> WorkPlan.scheduleNext context limit reference count plan)
+
+                                WorkPlan.Finish reference ->
+                                    checkPrerequisites (ActivityRef reference.id) board
+                                        |> Result.andThen (\_ -> WorkPlan.apply context command plan)
 
                                 _ ->
-                                    WorkPlan.apply context command board.workPlan
+                                    WorkPlan.apply context command plan
                     in
-                    result |> Result.map (\workPlan -> { board | workPlan = workPlan })
+                    result
+                        |> Result.andThen
+                            (\updated ->
+                                let
+                                    collides id =
+                                        Dict.member id board.activities && not (Dict.member id plan.works)
+                                in
+                                if List.any collides (Dict.keys updated.works) then
+                                    Err "El ID de agenda ya pertenece a otra actividad."
+
+                                else
+                                    Ok (setAgenda now updated board)
+                            )
 
         SetPendingLink reference link ->
             setPendingLink now reference link board
@@ -197,9 +206,9 @@ changeBoard actor now change board =
                                         reference.id
 
                                     New ->
-                                        Dict.keys updated.pending |> List.filter (\key -> not (Dict.member key board.pending)) |> List.head |> Maybe.withDefault ""
+                                        Dict.keys (pendings updated) |> List.filter (\key -> not (Dict.member key (pendings board))) |> List.head |> Maybe.withDefault ""
                         in
-                        case Dict.get id updated.pending of
+                        case Dict.get id (pendings updated) of
                             Just pending ->
                                 setPendingLink now { id = id, version = pending.version } link updated
 
@@ -231,14 +240,14 @@ changeBoard actor now change board =
                 |> Result.map (\item -> { board | opportunities = Dict.insert item.id (touch now { item | location = InBox }) board.opportunities })
 
         BoxPending reference ->
-            active reference board.pending
+            active reference (pendings board)
                 |> Result.andThen
                     (\item ->
                         if pendingCompletion item.fields.content == Nothing || pendingIsComplete item.fields.content then
                             Err "Solo se pueden enviar tareas pendientes a Box."
 
                         else
-                            Ok { board | pending = Dict.insert item.id (touch now { item | location = InBox }) board.pending }
+                            Ok (putPending (touch now { item | location = InBox }) board)
                                 |> Result.map (advancePendingOrder board)
                     )
 
@@ -248,11 +257,11 @@ changeBoard actor now change board =
                 |> Result.map (\item -> { board | opportunities = Dict.insert item.id item board.opportunities })
 
         ReactivatePending reference ->
-            current reference board.pending
+            current reference (pendings board)
                 |> Result.andThen (reactivateItem now)
                 |> Result.map
                     (\item ->
-                        { board | pending = Dict.insert item.id item board.pending }
+                        (putPending item board)
                             |> normalizePending item.fields.owner
                     )
                 |> Result.map (advancePendingOrder board)
@@ -265,7 +274,7 @@ changeBoard actor now change board =
                 Ok
                     { board
                         | opportunities = Dict.map (\_ -> reactivateIfBoxed now) board.opportunities
-                        , pending = Dict.map (\_ -> reactivateIfBoxed now) board.pending
+                        , activities = Dict.map (\_ -> reactivateIfBoxed now) board.activities
                     }
                     |> Result.map normalizeAllPending
                     |> Result.map (advancePendingOrder board)
@@ -360,19 +369,7 @@ changeBoard actor now change board =
 
         CreateProcess fields ->
             validateProcess fields
-                |> Result.map (\_ -> createProcess now fields board)
-
-        SendToPending reference taskId ->
-            sendToPending actor now reference taskId board
-
-        WithdrawPending reference taskId ->
-            withdrawPending now reference taskId board
-
-        ChangeTask reference taskId changeTask ->
-            changeProcess actor now reference taskId changeTask board
-
-        SaveTaskNotes reference taskId notes ->
-            saveTaskNotes now reference taskId notes board
+                |> Result.andThen (\_ -> createProcess actor now fields board)
 
         CompleteProcess reference ->
             completeProcess actor now reference board
@@ -380,97 +377,11 @@ changeBoard actor now change board =
         PurgeProcess reference ->
             purgeProcess actor reference board
 
+        SaveProcessTemplate target fields ->
+            saveTemplate actor now target fields board
 
-
--- Synchronize only status transitions, never deletions: purging a pending preserves its result.
-
-
-syncLinkedPending : String -> Board -> Board -> Result String Board
-syncLinkedPending now previous updated =
-    Dict.values updated.pending
-        |> List.filter
-            (\item ->
-                item.origin
-                    /= Standalone
-                    && not item.deleted
-                    && (case Dict.get item.id previous.pending of
-                            Nothing ->
-                                True
-
-                            Just old ->
-                                old.deleted || pendingStatus old /= pendingStatus item
-                       )
-            )
-        |> List.foldl
-            (\item result -> Result.andThen (syncPendingTask item) result)
-            (Ok updated)
-        |> Result.map
-            (\synced ->
-                { synced
-                    | processes =
-                        Dict.map
-                            (\id process ->
-                                if Maybe.map .states (Dict.get id updated.processes) /= Just process.states then
-                                    touch now process
-
-                                else
-                                    process
-                            )
-                            synced.processes
-                }
-            )
-
-
-
--- A converted process activity is completed only by finishing its work, never
--- by scheduling or realizing a block. Reopening clears that exact owner's part.
-
-
-syncWorkOrigins : String -> Board -> Board -> Result String Board
-syncWorkOrigins now previous updated =
-    Dict.toList updated.activity.workOrigins
-        |> List.foldl
-            (\( id, origin ) result ->
-                result
-                    |> Result.andThen
-                        (\board ->
-                            case ( Dict.get id previous.workPlan.works, Dict.get id updated.workPlan.works ) of
-                                ( Just old, Just work ) ->
-                                    if old.status == work.status || work.status == WorkPlan.Deleted then
-                                        Ok board
-
-                                    else
-                                        let
-                                            item =
-                                                Pending id (PendingFields (PendingTask work.title Approved) Rolando) False 1 now now 0 origin OnBoard
-                                        in
-                                        linkedTask item board
-                                            |> Result.map
-                                                (\( process, state ) ->
-                                                    case origin of
-                                                        ProcessTask _ taskId ->
-                                                            let
-                                                                completion =
-                                                                    if work.status == WorkPlan.Finished then
-                                                                        Done
-
-                                                                    else
-                                                                        Todo
-
-                                                                changed =
-                                                                    setOwnerState (OwnerState Rolando completion Reviewed) state
-                                                            in
-                                                            { board | processes = Dict.insert process.id (touch now { process | states = Dict.insert taskId changed process.states }) board.processes }
-
-                                                        Standalone ->
-                                                            board
-                                                )
-
-                                _ ->
-                                    Ok board
-                        )
-            )
-            (Ok updated)
+        DeleteProcessTemplate reference ->
+            deleteTemplate actor reference board
 
 
 checkRevision : Int -> Board -> Result String ()
@@ -503,114 +414,86 @@ setCheckedReqs actor now target requirements board =
     in
     case target of
         PendingTarget reference ->
-            active reference board.pending
+            active reference (pendings board)
                 |> Result.andThen
                     (\item ->
                         if pendingCompletion item.fields.content == Nothing then
                             Err "Un separador no puede tener requisitos."
 
                         else
-                            Ok (save (PendingRef item.id) { board | pending = Dict.insert item.id (touch now item) board.pending })
+                            Ok (save (ActivityRef item.id) (putPending (touch now item) board))
                     )
 
         WorkTarget reference ->
-            current reference board.workPlan.works
+            current reference (works board)
                 |> Result.andThen
                     (\work ->
                         if actor /= UserOne || work.status /= WorkPlan.Open then
                             Err "Solo Rolo puede editar los requisitos de un trabajo abierto."
 
                         else
-                            let
-                                plan =
-                                    board.workPlan
-                            in
-                            Ok (save (WorkRef work.id) { board | workPlan = { plan | works = Dict.insert work.id { work | version = work.version + 1 } plan.works } })
+                            Ok (save (ActivityRef work.id) (putWork now { work | version = work.version + 1 } board))
                     )
 
 
-convertToWork : User -> String -> Ref -> WorkPlan.Fields -> Board -> Result String Board
-convertToWork actor now reference fields board =
-    active reference board.pending
+convertToWork : User -> String -> Ref -> WorkPlan.Link -> Int -> Board -> Result String Board
+convertToWork actor now reference link count board =
+    active reference board.activities
         |> Result.andThen
             (\item ->
-                if actor /= UserOne || item.fields.owner /= Rolando || pendingStatus item /= Just Approved then
-                    Err "Solo Rolo puede convertir un pendiente suyo aprobado y sin completar."
+                case item.modalidad of
+                    Simple previous ->
+                        if actor /= UserOne || item.owner /= Rolando || item.status /= Approved then
+                            Err "Solo Rolo puede convertir un pendiente suyo aprobado y sin completar."
 
-                else if pendingLink board item |> Maybe.map ((/=) fields.link) |> Maybe.withDefault False then
-                    Err "El trabajo debe conservar la relación del pendiente."
+                        else if previous /= Nothing && previous /= Just link then
+                            Err "El trabajo debe conservar la relación del pendiente."
 
-                else
-                    let
-                        workId =
-                            "work-" ++ String.fromInt board.workPlan.nextId
+                        else if not (List.any (\snapshot -> snapshot.link == link) (workLinks board)) then
+                            Err "La relación seleccionada ya no existe."
 
-                        activity =
-                            board.activity
-                    in
-                    changeBoard actor now (WorkChange (WorkPlan.Apply (WorkPlan.Create fields))) board
-                        |> Result.map
-                            (\created ->
-                                { created
-                                    | pending = Dict.remove item.id created.pending
-                                    , pendingLinks = Dict.remove item.id created.pendingLinks
-                                    , activity =
-                                        { activity
-                                            | workOrigins =
-                                                if item.origin == Standalone then
-                                                    activity.workOrigins
+                        else
+                            WorkPlan.initBlocks item.id count
+                                |> Result.map
+                                    (\blocks ->
+                                        { board | activities = Dict.insert item.id (touch now { item | modalidad = Trabajo link blocks }) board.activities }
+                                            |> normalizePending Rolando
+                                            |> advancePendingOrder board
+                                    )
 
-                                                else
-                                                    Dict.insert workId item.origin activity.workOrigins
-                                        }
-                                }
-                                    |> Activity.redirect (PendingRef item.id) (WorkRef workId)
-                                    |> normalizePending Rolando
-                                    |> advancePendingOrder board
-                            )
+                    _ ->
+                        Err "Solo una actividad simple puede convertirse en trabajo."
             )
 
 
 convertToPending : User -> String -> Ref -> Board -> Result String Board
 convertToPending actor now reference board =
-    current reference board.workPlan.works
+    active reference board.activities
         |> Result.andThen
-            (\work ->
-                if actor /= UserOne || work.status /= WorkPlan.Open then
-                    Err "Solo Rolo puede convertir un trabajo abierto en pendiente."
+            (\item ->
+                case item.modalidad of
+                    Trabajo link _ ->
+                        if actor /= UserOne || item.status /= Approved then
+                            Err "Solo Rolo puede convertir un trabajo abierto en pendiente."
 
-                else
-                    let
-                        ( id, nextId ) =
-                            freshId board
+                        else
+                            let
+                                position =
+                                    List.length (orderedPending item.owner board)
 
-                        origin =
-                            Dict.get work.id board.activity.workOrigins |> Maybe.withDefault Standalone
+                                converted =
+                                    touch now { item | modalidad = Simple (Just link), position = position }
+                            in
+                            Ok ({ board | activities = Dict.insert item.id converted board.activities } |> advancePendingOrder board)
 
-                        item =
-                            Pending id (PendingFields (PendingTask work.title Approved) Rolando) False initialVersion now now (List.length (orderedPending Rolando board)) origin OnBoard
-
-                        plan =
-                            board.workPlan
-
-                        activity =
-                            board.activity
-                    in
-                    Ok
-                        { board
-                            | pending = Dict.insert id item board.pending
-                            , pendingLinks = Dict.insert id work.link board.pendingLinks
-                            , nextId = nextId
-                            , workPlan = { plan | works = Dict.remove work.id plan.works }
-                            , activity = { activity | workOrigins = Dict.remove work.id activity.workOrigins }
-                        }
-                        |> Result.map (Activity.redirect (WorkRef work.id) (PendingRef id) >> advancePendingOrder board)
+                    _ ->
+                        Err "Solo un trabajo puede convertirse en pendiente."
             )
 
 
 moveWork : User -> Ref -> Int -> Board -> Result String Board
 moveWork actor reference steps board =
-    current reference board.workPlan.works
+    current reference (works board)
         |> Result.andThen
             (\work ->
                 if actor /= UserOne || work.status /= WorkPlan.Open then
@@ -652,73 +535,6 @@ moveWork actor reference steps board =
             )
 
 
-pendingStatus : Pending -> Maybe PendingStatus
-pendingStatus item =
-    case item.fields.content of
-        PendingTask _ status ->
-            Just status
-
-        Separator _ ->
-            Nothing
-
-
-syncPendingTask : Pending -> Board -> Result String Board
-syncPendingTask item board =
-    linkedTask item board
-        |> Result.map
-            (\( process, state ) ->
-                let
-                    completion =
-                        if pendingIsComplete item.fields.content then
-                            Done
-
-                        else
-                            Todo
-
-                    updated =
-                        setOwnerState (OwnerState item.fields.owner completion Reviewed) state
-                in
-                case item.origin of
-                    ProcessTask _ taskId ->
-                        { board | processes = Dict.insert process.id { process | states = Dict.insert taskId updated process.states } board.processes }
-
-                    Standalone ->
-                        board
-            )
-
-
-linkedTask : Pending -> Board -> Result String ( Process, TaskState )
-linkedTask item board =
-    case item.origin of
-        Standalone ->
-            Err "El pendiente no está vinculado a un proceso."
-
-        ProcessTask processId taskId ->
-            case Dict.get processId board.processes of
-                Nothing ->
-                    Err "El proceso vinculado ya no existe."
-
-                Just process ->
-                    activeProcess (ref process) board
-                        |> Result.andThen
-                            (\_ ->
-                                case ( List.filter (\task -> task.id == taskId) (tasks process.fields.kind), Dict.get taskId process.states ) of
-                                    ( [ task ], Just state ) ->
-                                        assignedOwner task item.fields.owner
-                                            |> Result.andThen
-                                                (\_ ->
-                                                    if state.applicability == Applicable then
-                                                        Ok ( process, state )
-
-                                                    else
-                                                        Err "Restaura la actividad cancelada antes de recuperar o reabrir sus pendientes."
-                                                )
-
-                                    _ ->
-                                        Err "La actividad vinculada no pertenece al proceso."
-                            )
-
-
 pendingProcess : Pending -> Maybe String
 pendingProcess item =
     case item.origin of
@@ -737,14 +553,28 @@ saveOpportunity actor now target fields board =
                 reference
                 (\item ->
                     let
+                        normalizedFields =
+                            if actor == UserTwo then
+                                { fields | proposed = item.fields.proposed || fields.proposed }
+
+                            else
+                                fields
+
                         offset =
-                            if item.fields.x == fields.x && item.fields.z == fields.z then
+                            if item.fields.x == normalizedFields.x && item.fields.z == normalizedFields.z then
                                 Offset item.dx item.dy
 
                             else
-                                nextOffset fields (Just item.id) board
+                                nextOffset normalizedFields (Just item.id) board
+
+                        nextReview =
+                            if actor == UserOne && not normalizedFields.proposed then
+                                Reviewed
+
+                            else
+                                item.review
                     in
-                    { item | fields = fields, dx = offset.dx, dy = offset.dy }
+                    { item | fields = normalizedFields, dx = offset.dx, dy = offset.dy, review = nextReview }
                 )
                 board
 
@@ -753,11 +583,25 @@ saveOpportunity actor now target fields board =
                 ( id, nextId ) =
                     freshId board
 
+                normalizedFields =
+                    if actor == UserTwo then
+                        { fields | proposed = True }
+
+                    else
+                        fields
+
+                initialReview =
+                    if actor == UserOne then
+                        Reviewed
+
+                    else
+                        NeedsReview UserOne
+
                 offset =
-                    nextOffset fields Nothing board
+                    nextOffset normalizedFields Nothing board
 
                 item =
-                    Opportunity id fields offset.dx offset.dy (ActiveOpportunity NoCompletionProposal) initialVersion now now (NeedsReview (otherUser actor)) OnBoard
+                    Opportunity id normalizedFields offset.dx offset.dy (ActiveOpportunity NoCompletionProposal) initialVersion now now initialReview OnBoard
             in
             Ok { board | opportunities = Dict.insert id item board.opportunities, nextId = nextId }
 
@@ -769,7 +613,7 @@ savePending actor now target fields move completionEdit board =
             (\_ ->
                 case target of
                     Existing reference ->
-                        active reference board.pending
+                        active reference (pendings board)
                             |> Result.andThen (\item -> saveExistingPending actor now fields move completionEdit item board)
 
                     New ->
@@ -787,7 +631,7 @@ savePending actor now target fields move completionEdit board =
                                                         Pending id updatedFields False initialVersion now now (List.length (orderedPending updatedFields.owner board)) Standalone OnBoard
 
                                                     saved =
-                                                        { board | pending = Dict.insert id item board.pending, nextId = nextId }
+                                                        putPending item { board | nextId = nextId }
                                                 in
                                                 shiftIfRequested move item saved
                                             )
@@ -798,10 +642,7 @@ savePending actor now target fields move completionEdit board =
 
 saveExistingPending : User -> String -> PendingFields -> PendingMove -> CompletionEdit -> Pending -> Board -> Result String Board
 saveExistingPending actor now fields move completionEdit item board =
-    if item.origin /= Standalone && fields.owner /= item.fields.owner then
-        Err "El responsable de un pendiente vinculado pertenece al proceso y no se puede cambiar."
-
-    else if item.origin /= Standalone && pendingCompletion fields.content == Nothing then
+    if item.origin /= Standalone && pendingCompletion fields.content == Nothing then
         Err "Un pendiente vinculado a un proceso no se puede convertir en separador."
 
     else if pendingCompletion item.fields.content == Just Done && fields.owner /= item.fields.owner then
@@ -811,7 +652,13 @@ saveExistingPending actor now fields move completionEdit item board =
         Err "Reabre el pendiente antes de convertirlo en separador."
 
     else
-        applyCompletionEdit actor completionEdit (editPendingFields actor fields item)
+        (if pendingCompletion item.fields.content /= Just Done && completionEdit == ChangeCompletion Done then
+            checkPrerequisites (ActivityRef item.id) board
+
+         else
+            Ok ()
+        )
+            |> Result.andThen (\_ -> applyCompletionEdit actor completionEdit (editPendingFields actor fields item))
             |> Result.andThen
                 (\updatedFields ->
                     checkCompletedMove move updatedFields.content
@@ -837,7 +684,7 @@ saveExistingPending actor now fields move completionEdit item board =
                                         }
 
                                     saved =
-                                        { board | pending = Dict.insert item.id edited board.pending }
+                                        (putPending edited board)
                                             |> normalizePending item.fields.owner
                                             |> normalizePending updatedFields.owner
                                 in
@@ -953,7 +800,7 @@ editPendingFields actor fields item =
 
 pendingAction : Ref -> Board -> Result String Pending
 pendingAction reference board =
-    current reference board.pending
+    current reference (pendings board)
         |> Result.andThen
             (\item ->
                 if item.deleted then
@@ -962,6 +809,16 @@ pendingAction reference board =
                 else
                     Ok item
             )
+
+
+checkPrerequisites : ActivityRef -> Board -> Result String ()
+checkPrerequisites ref board =
+    case Activity.unfinished ref board of
+        [] ->
+            Ok ()
+
+        missing ->
+            Err ("No se puede completar todavía. Completa primero: " ++ String.join ", " (List.map (Activity.title board) missing))
 
 
 togglePending : User -> String -> Ref -> Board -> Result String Board
@@ -974,7 +831,13 @@ togglePending actor now reference board =
                         Err "Un separador no se puede marcar como completado."
 
                     PendingTask title status ->
-                        togglePendingStatus actor item.fields.owner status
+                        (if pendingCompletion item.fields.content == Just Todo then
+                            checkPrerequisites (ActivityRef item.id) board
+
+                         else
+                            Ok ()
+                        )
+                            |> Result.andThen (\_ -> togglePendingStatus actor item.fields.owner status)
                             |> Result.map (\updated -> storePendingStatus now item title updated board)
             )
 
@@ -1072,17 +935,17 @@ storePendingStatus now item title status board =
     in
     if item.location == InBox then
         -- Completion changes no Box position or location.
-        { board | pending = Dict.insert item.id updated board.pending }
+        (putPending updated board)
 
     else
-        { board | pending = Dict.insert item.id updated board.pending }
+        (putPending updated board)
             |> normalizePending fields.owner
             |> advancePendingOrder board
 
 
 discardPending : String -> Ref -> Board -> Result String Board
 discardPending now reference board =
-    active reference board.pending
+    active reference (pendings board)
         |> Result.andThen
             (\item ->
                 case item.fields.content of
@@ -1091,7 +954,7 @@ discardPending now reference board =
 
                     PendingTask _ _ ->
                         Ok
-                            ({ board | pending = Dict.insert item.id (touch now { item | deleted = True }) board.pending }
+                            (putPending (touch now { item | deleted = True }) board
                                 |> normalizePending item.fields.owner
                                 |> advancePendingOrder board
                             )
@@ -1100,7 +963,7 @@ discardPending now reference board =
 
 restorePending : User -> String -> Ref -> Board -> Result String Board
 restorePending actor now reference board =
-    onBoard reference board.pending
+    onBoard reference (pendings board)
         |> Result.andThen
             (\item ->
                 if item.deleted then
@@ -1124,7 +987,7 @@ restorePending actor now reference board =
                                 }
                     in
                     Ok
-                        ({ board | pending = Dict.insert item.id restored board.pending }
+                        ((putPending restored board)
                             |> advancePendingOrder board
                         )
 
@@ -1135,7 +998,7 @@ restorePending actor now reference board =
 
 purgePending : Ref -> Board -> Result String Board
 purgePending reference board =
-    onBoard reference board.pending
+    onBoard reference (pendings board)
         |> Result.andThen
             (\item ->
                 if item.deleted then
@@ -1148,7 +1011,7 @@ purgePending reference board =
 
 purgeCompleted : Owner -> Ref -> Board -> Result String Board
 purgeCompleted owner reference board =
-    active reference board.pending
+    active reference (pendings board)
         |> Result.andThen
             (\item ->
                 if item.fields.owner /= owner || not (pendingIsComplete item.fields.content) then
@@ -1164,7 +1027,7 @@ purgeCompleted owner reference board =
 
 purgeSeparator : Ref -> Board -> Result String Board
 purgeSeparator reference board =
-    onBoard reference board.pending
+    onBoard reference (pendings board)
         |> Result.andThen
             (\item ->
                 case item.fields.content of
@@ -1179,13 +1042,13 @@ purgeSeparator reference board =
 removePendingItem : Pending -> Board -> Board
 removePendingItem item board =
     -- Keep nextId unchanged: deleting a record never makes its identifier reusable.
-    { board | pending = Dict.remove item.id board.pending, pendingLinks = Dict.remove item.id board.pendingLinks, pendingOrderRevision = board.pendingOrderRevision + 1 }
+    { board | activities = Dict.remove item.id board.activities, pendingOrderRevision = board.pendingOrderRevision + 1 }
         |> normalizePending item.fields.owner
 
 
 movePending : String -> Ref -> PendingShift -> Board -> Result String Board
 movePending now reference shift board =
-    active reference board.pending
+    active reference (pendings board)
         |> Result.andThen
             (\item ->
                 if pendingIsComplete item.fields.content then
@@ -1203,7 +1066,7 @@ movePending now reference shift board =
                                     moved
 
                                 else
-                                    { moved | pending = Dict.update item.id (Maybe.map (touch now)) moved.pending }
+                                    { moved | activities = Dict.update item.id (Maybe.map (touch now)) moved.activities }
                             )
             )
 
@@ -1324,12 +1187,12 @@ normalizePending owner board =
 setPendingOrder : List String -> Board -> Board
 setPendingOrder ids board =
     { board
-        | pending =
+        | activities =
             ids
                 |> List.indexedMap Tuple.pair
                 |> List.foldl
                     (\( position, id ) items -> Dict.update id (Maybe.map (\item -> { item | position = position })) items)
-                    board.pending
+                    board.activities
     }
 
 
@@ -1348,29 +1211,28 @@ advancePendingOrder previous updated =
 
 validateProposal : User -> String -> Ref -> Board -> Result String Board
 validateProposal actor now reference board =
-    activeOpportunity reference board
-        |> Result.andThen
-            (\item ->
-                case item.review of
-                    NeedsReview _ ->
-                        confirmOpportunity actor now reference board
+    if actor /= UserOne then
+        Err "Solo Rolo puede validar oportunidades."
 
-                    Reviewed ->
-                        changeOpportunity now reference markValidated board
-            )
+    else
+        changeOpportunity now reference markValidated board
 
 
 confirmOpportunity : User -> String -> Ref -> Board -> Result String Board
 confirmOpportunity actor now reference board =
-    activeOpportunity reference board
-        |> Result.andThen
-            (\item ->
-                requireReview actor item.review
-                    |> Result.map
-                        (\_ ->
-                            { board | opportunities = Dict.insert item.id (touch now (markValidated item)) board.opportunities }
-                        )
-            )
+    if actor /= UserOne then
+        Err "Solo Rolo puede confirmar oportunidades."
+
+    else
+        activeOpportunity reference board
+            |> Result.andThen
+                (\item ->
+                    if item.review == Reviewed then
+                        Err "Este elemento ya fue confirmado."
+
+                    else
+                        Ok { board | opportunities = Dict.insert item.id (touch now (markValidated item)) board.opportunities }
+                )
 
 
 markValidated : Opportunity -> Opportunity
@@ -1397,7 +1259,7 @@ confirmPending actor reference board =
                                 approved =
                                     { item | fields = { fields | content = PendingTask title Approved }, version = item.version + 1 }
                             in
-                            Ok { board | pending = Dict.insert item.id approved board.pending }
+                            Ok (putPending approved board)
 
                         else
                             Err "La aprobación de este pendiente corresponde al otro usuario."
@@ -1407,30 +1269,159 @@ confirmPending actor reference board =
             )
 
 
-requireReview : User -> Review -> Result String ()
-requireReview actor review =
-    if review == NeedsReview actor then
-        Ok ()
+-- Creating a process generates one linked pending per template task and translates
+-- template sequence rules into standard board activity requirements atomically.
+
+
+createProcess : User -> String -> ProcessFields -> Board -> Result String Board
+createProcess actor now fields board =
+    case Dict.get fields.templateId board.processTemplates of
+        Nothing ->
+            Err "La plantilla seleccionada ya no existe."
+
+        Just template ->
+            let
+                client =
+                    String.trim fields.client
+
+                context =
+                    String.trim fields.context
+
+                ( processId, afterProcessNextId ) =
+                    freshId board
+
+                process =
+                    Process processId { fields | client = client, context = context } template.name ActiveProcess initialVersion now now
+
+                withProcess =
+                    { board
+                        | processes = Dict.insert processId process board.processes
+                        , nextId = afterProcessNextId
+                    }
+
+                prefix =
+                    String.left 28 client ++ " · "
+
+                addTask task ( accBoard, accMap ) =
+                    let
+                        ( pendingId, nextId ) =
+                            freshId accBoard
+
+                        title =
+                            String.left titleLimit (prefix ++ String.trim task.title)
+
+                        pendingFields =
+                            PendingFields (PendingTask title (initialApproval actor task.owner)) task.owner
+
+                        item =
+                            Pending pendingId pendingFields False initialVersion now now (List.length (orderedPending task.owner accBoard)) (ProcessTask processId task.id) OnBoard
+                    in
+                    ( putPending item { accBoard | nextId = nextId }
+                    , Dict.insert task.id pendingId accMap
+                    )
+
+                ( withTasks, idMap ) =
+                    List.foldl addTask ( withProcess, Dict.empty ) template.tasks
+
+                newRequirements =
+                    template.tasks
+                        |> List.concatMap
+                            (\task ->
+                                case Dict.get task.id idMap of
+                                    Nothing ->
+                                        []
+
+                                    Just depId ->
+                                        task.requires
+                                            |> List.filterMap
+                                                (\reqTaskId ->
+                                                    Dict.get reqTaskId idMap
+                                                        |> Maybe.map (\reqId -> Requirement (ActivityRef depId) (ActivityRef reqId))
+                                                )
+                            )
+
+                activity =
+                    withTasks.activity
+            in
+            Ok
+                ({ withTasks
+                    | activity = { activity | requirements = activity.requirements ++ newRequirements }
+                 }
+                    |> normalizeAllPending
+                    |> advancePendingOrder board
+                )
+
+
+saveTemplate : User -> String -> Target -> ProcessTemplateFields -> Board -> Result String Board
+saveTemplate actor now target fields board =
+    if actor /= UserOne then
+        Err "Solo Rolo puede administrar plantillas de procesos."
 
     else
-        Err "No hay una confirmación pendiente para este usuario."
+        validateTemplate fields
+            |> Result.andThen
+                (\_ ->
+                    let
+                        normalizedName =
+                            String.trim fields.name
+
+                        normalizedTasks =
+                            List.map normalizeTemplateTask fields.tasks
+                    in
+                    case target of
+                        New ->
+                            let
+                                ( id, nextId ) =
+                                    freshId board
+
+                                template =
+                                    ProcessTemplate id normalizedName normalizedTasks initialVersion now now
+                            in
+                            Ok { board | processTemplates = Dict.insert id template board.processTemplates, nextId = nextId }
+
+                        Existing reference ->
+                            current reference board.processTemplates
+                                |> Result.map
+                                    (\existing ->
+                                        let
+                                            updated =
+                                                touch now { existing | name = normalizedName, tasks = normalizedTasks }
+                                        in
+                                        { board | processTemplates = Dict.insert existing.id updated board.processTemplates }
+                                    )
+                )
 
 
-createProcess : String -> ProcessFields -> Board -> Board
-createProcess now fields board =
+deleteTemplate : User -> Ref -> Board -> Result String Board
+deleteTemplate actor reference board =
+    if actor /= UserOne then
+        Err "Solo Rolo puede administrar plantillas de procesos."
+
+    else
+        current reference board.processTemplates
+            |> Result.map (\template -> { board | processTemplates = Dict.remove template.id board.processTemplates })
+
+
+normalizeTemplateTask : TemplateTask -> TemplateTask
+normalizeTemplateTask task =
     let
-        ( id, nextId ) =
-            freshId board
+        deduped =
+            List.foldl
+                (\req acc ->
+                    if List.member req acc then
+                        acc
 
-        states =
-            tasks fields.kind
-                |> List.map (\task -> ( task.id, initialTaskState task ))
-                |> Dict.fromList
-
-        item =
-            Process id { fields | client = String.trim fields.client } ActiveProcess states Open "" templateVersion initialVersion now now
+                    else
+                        acc ++ [ req ]
+                )
+                []
+                (List.map String.trim task.requires)
     in
-    { board | processes = Dict.insert id item board.processes, nextId = nextId }
+    { id = String.trim task.id
+    , title = String.trim task.title
+    , owner = task.owner
+    , requires = deduped
+    }
 
 
 
@@ -1529,245 +1520,6 @@ purgeOpportunity actor reference board =
                 )
 
 
-assignedOwner : Task -> Owner -> Result String ()
-assignedOwner task owner =
-    if List.member owner (taskOwners task) then
-        Ok ()
-
-    else
-        Err "El responsable no está asignado a esta actividad."
-
-
-setOwnerState : OwnerState -> TaskState -> TaskState
-setOwnerState part state =
-    { state
-        | completions =
-            if List.any (\currentPart -> currentPart.owner == part.owner) state.completions then
-                List.map
-                    (\currentPart ->
-                        if currentPart.owner == part.owner then
-                            part
-
-                        else
-                            currentPart
-                    )
-                    state.completions
-
-            else
-                state.completions ++ [ part ]
-    }
-
-
-checkTaskLink : String -> String -> TaskChange -> Board -> Result String ()
-checkTaskLink processId taskId change board =
-    case change of
-        SetCompletion owner _ ->
-            if linkedWork processId taskId owner board || (Dict.values board.pending |> List.any (\item -> item.origin == ProcessTask processId taskId && item.fields.owner == owner && not item.deleted)) then
-                Err "Gestiona el cumplimiento de este responsable desde Pendientes."
-
-            else
-                Ok ()
-
-        ExcludeTask ->
-            if linkedWork processId taskId Rolando board then
-                Err "Convierte el trabajo vinculado en pendiente antes de cancelar esta actividad."
-
-            else
-                Ok ()
-
-        _ ->
-            Ok ()
-
-
-sendToPending : User -> String -> Ref -> String -> Board -> Result String Board
-sendToPending actor now reference taskId board =
-    activeProcess reference board
-        |> Result.andThen
-            (\process ->
-                case ( List.filter (\task -> task.id == taskId) (tasks process.fields.kind), Dict.get taskId process.states ) of
-                    ( [ task ], Just state ) ->
-                        if state.applicability == NotApplicable then
-                            Err "Restaura la actividad antes de enviarla a Pendientes."
-
-                        else
-                            taskOwners task
-                                |> List.filter (\owner -> (ownerState owner state).completion /= Done && not (linkedWork process.id task.id owner board))
-                                |> List.foldl (sendOwnerPending actor now process task) board
-                                |> advancePendingOrder board
-                                |> advanceLinkVersion now process board
-                                |> Ok
-
-                    _ ->
-                        Err "El paso no pertenece a la plantilla del proceso."
-            )
-
-
-sendOwnerPending : User -> String -> Process -> Task -> Owner -> Board -> Board
-sendOwnerPending actor now process task owner board =
-    case linkedPending process.id task.id owner board of
-        Just item ->
-            if not item.deleted || pendingIsComplete item.fields.content then
-                board
-
-            else
-                let
-                    restored =
-                        touch now
-                            { item
-                                | deleted = False
-                                , fields = withApproval actor item.fields
-                                , position = List.length (orderedPending owner board)
-                            }
-                in
-                { board | pending = Dict.insert item.id restored board.pending }
-                    |> normalizePending owner
-
-        Nothing ->
-            let
-                ( id, nextId ) =
-                    freshId board
-
-                prefix =
-                    String.left (titleLimit // 3) process.fields.client ++ " " ++ processLabel process.fields.kind ++ " "
-
-                title =
-                    prefix ++ String.left (titleLimit - String.length prefix) task.label
-
-                fields =
-                    PendingFields (PendingTask title (initialApproval actor owner)) owner
-
-                item =
-                    Pending id fields False initialVersion now now (List.length (orderedPending owner board)) (ProcessTask process.id task.id) OnBoard
-            in
-            { board | pending = Dict.insert id item board.pending, nextId = nextId }
-                |> normalizePending owner
-
-
-
--- Detach finalized copies without touching their completion date or the task's reviews.
-
-
-withdrawPending : String -> Ref -> String -> Board -> Result String Board
-withdrawPending now reference taskId board =
-    if linkedWork reference.id taskId Rolando board then
-        Err "Convierte primero el trabajo vinculado en pendiente para retirar sus copias."
-
-    else
-        withdrawCopies now reference taskId board
-
-
-withdrawCopies : String -> Ref -> String -> Board -> Result String Board
-withdrawCopies now reference taskId board =
-    activeProcess reference board
-        |> Result.andThen
-            (\process ->
-                case ( List.filter (\task -> task.id == taskId) (tasks process.fields.kind), Dict.get taskId process.states ) of
-                    ( [ _ ], Just _ ) ->
-                        { board
-                            | pending =
-                                Dict.map
-                                    (\_ item ->
-                                        if item.origin == ProcessTask process.id taskId && pendingIsComplete item.fields.content then
-                                            { item | origin = Standalone, version = item.version + 1 }
-
-                                        else
-                                            item
-                                    )
-                                    board.pending
-                        }
-                            |> discardTaskPending now process.id taskId
-                            |> advanceLinkVersion now process board
-                            |> Ok
-
-                    _ ->
-                        Err "El paso no pertenece a la plantilla del proceso."
-            )
-
-
-
--- Link changes invalidate earlier send/withdraw intentions even when task states stay the same.
-
-
-advanceLinkVersion : String -> Process -> Board -> Board -> Board
-advanceLinkVersion now process previous updated =
-    if previous.pending == updated.pending then
-        updated
-
-    else
-        { updated | processes = Dict.insert process.id (touch now process) updated.processes }
-
-
-
--- Cancellation retains finalized work and discards every unfinished linked pending atomically.
-
-
-discardTaskPending : String -> String -> String -> Board -> Board
-discardTaskPending now processId taskId board =
-    let
-        discarded =
-            { board
-                | pending =
-                    Dict.map
-                        (\_ item ->
-                            if item.origin == ProcessTask processId taskId && not item.deleted && not (pendingIsComplete item.fields.content) then
-                                touch now { item | deleted = True }
-
-                            else
-                                item
-                        )
-                        board.pending
-            }
-    in
-    List.foldl normalizePending discarded [ Rolando, Dot, Others ]
-        |> advancePendingOrder board
-
-
-changeProcess : User -> String -> Ref -> String -> TaskChange -> Board -> Result String Board
-changeProcess actor now reference taskId change board =
-    activeProcess reference board
-        |> Result.andThen
-            (\process ->
-                case ( List.filter (\task -> task.id == taskId) (tasks process.fields.kind), Dict.get taskId process.states ) of
-                    ( [ task ], Just state ) ->
-                        checkTaskLink process.id taskId change board
-                            |> Result.andThen (\_ -> updateTask actor task change state)
-                            |> Result.map
-                                (\updated ->
-                                    let
-                                        -- Recognizing an alert changes its version, not the business timestamp.
-                                        updatedAt =
-                                            if updated.applicability == state.applicability && List.map .completion updated.completions == List.map .completion state.completions then
-                                                process.updatedAt
-
-                                            else
-                                                now
-
-                                        changed =
-                                            { process
-                                                | states = Dict.insert taskId updated process.states
-                                                , version = process.version + 1
-                                                , updatedAt = updatedAt
-                                            }
-
-                                        saved =
-                                            { board | processes = Dict.insert process.id changed board.processes }
-                                    in
-                                    if updated.applicability == NotApplicable then
-                                        discardTaskPending now process.id taskId saved
-
-                                    else
-                                        saved
-                                )
-
-                    _ ->
-                        Err "El paso no pertenece a la plantilla del proceso."
-            )
-
-
-
--- Completed processes retain their task state, but reject every task mutation.
-
-
 activeProcess : Ref -> Board -> Result String Process
 activeProcess reference board =
     current reference board.processes
@@ -1790,12 +1542,16 @@ completeProcess actor now reference board =
         activeProcess reference board
             |> Result.andThen
                 (\process ->
-                    if WorkPlan.hasUnfinished (WorkPlan.ProcessLink process.id) board.workPlan || (Dict.values board.pending |> List.any (\item -> pendingProcess item == Just process.id && not item.deleted && not (pendingIsComplete item.fields.content))) then
-                        Err "Finaliza o descarta los pendientes vinculados antes de completar el proceso."
+                    if linkedUnfinished (WorkPlan.ProcessLink process.id) board then
+                        Err "Finaliza o descarta los pendientes y trabajos vinculados antes de completar el proceso."
 
                     else
                         Ok { board | processes = Dict.insert process.id (touch now { process | status = CompletedProcess }) board.processes }
                 )
+
+
+-- Purging a completed process cleans up all of its completed or discarded linked
+-- pendings and works together so no historical clutter remains attached to it.
 
 
 purgeProcess : User -> Ref -> Board -> Result String Board
@@ -1807,154 +1563,29 @@ purgeProcess actor reference board =
         current reference board.processes
             |> Result.andThen
                 (\process ->
-                    if linkedUnfinished (WorkPlan.ProcessLink process.id) board then
-                        Err "Termina los trabajos y pendientes vinculados antes de borrar el proceso."
+                    let
+                        targetLink =
+                            WorkPlan.ProcessLink process.id
+
+                        shouldPurge item =
+                            activityLink item == Just targetLink && (activityDone item || item.deleted)
+                    in
+                    if linkedUnfinished targetLink board then
+                        Err "Termina o descarta los trabajos y pendientes vinculados antes de borrar el proceso."
 
                     else if process.status == CompletedProcess then
                         Ok
-                            { board
+                            ({ board
                                 | processes = Dict.remove process.id board.processes
-                                , pending =
-                                    Dict.map
-                                        (\_ item ->
-                                            if pendingProcess item == Just process.id then
-                                                { item | origin = Standalone, version = item.version + 1 }
-
-                                            else
-                                                item
-                                        )
-                                        board.pending
-                            }
+                                , activities = Dict.filter (\_ item -> not (shouldPurge item)) board.activities
+                             }
+                                |> normalizeAllPending
+                                |> advancePendingOrder board
+                            )
 
                     else
                         Err "Completa el proceso antes de borrarlo definitivamente."
                 )
-
-
-saveTaskNotes : String -> Ref -> String -> String -> Board -> Result String Board
-saveTaskNotes now reference taskId notes board =
-    if String.length notes > taskNotesLimit then
-        Err "Las notas del paso admiten hasta 10000 caracteres."
-
-    else
-        activeProcess reference board
-            |> Result.andThen
-                (\process ->
-                    case ( List.filter (\task -> task.id == taskId) (tasks process.fields.kind), Dict.get taskId process.states ) of
-                        ( [ _ ], Just state ) ->
-                            let
-                                updated =
-                                    touch now { process | states = Dict.insert taskId { state | notes = String.trim notes } process.states }
-                            in
-                            Ok { board | processes = Dict.insert process.id updated board.processes }
-
-                        _ ->
-                            Err "El paso no pertenece a la plantilla del proceso."
-                )
-
-
-
--- Evidence and personal closure remain independent of task completion.
-
-
-updateTask : User -> Task -> TaskChange -> TaskState -> Result String TaskState
-updateTask actor task change state =
-    case change of
-        SetCompletion owner completion ->
-            assignedOwner task owner
-                |> Result.andThen (\_ -> canChange actor (ownerState owner state).review)
-                |> Result.andThen
-                    (\_ ->
-                        if state.applicability == NotApplicable then
-                            Err "Restaura el paso antes de cambiar su confirmación."
-
-                        else if (ownerState owner state).completion == completion then
-                            Ok state
-
-                        else
-                            Ok (setOwnerState (OwnerState owner completion (NeedsReview (otherUser actor))) state)
-                    )
-
-        ExcludeTask ->
-            canChange actor state.applicabilityReview
-                |> Result.andThen
-                    (\_ ->
-                        if not task.allowNotApplicable then
-                            Err "Este paso no permite marcar No aplica."
-
-                        else if state.applicability == NotApplicable then
-                            Ok state
-
-                        else
-                            Ok
-                                { state
-                                    | applicability = NotApplicable
-                                    , applicabilityReview = NeedsReview (otherUser actor)
-                                }
-                    )
-
-        RestoreTask ->
-            canChange actor state.applicabilityReview
-                |> Result.map
-                    (\_ ->
-                        if state.applicability == Applicable then
-                            state
-
-                        else
-                            { state
-                                | applicability = Applicable
-                                , applicabilityReview = NeedsReview (otherUser actor)
-                            }
-                    )
-
-        Acknowledge checkbox ->
-            case checkbox of
-                CompletionBox owner ->
-                    assignedOwner task owner
-                        |> Result.andThen (\_ -> acknowledge actor checkbox state)
-
-                ApplicabilityBox ->
-                    acknowledge actor checkbox state
-
-
-canChange : User -> Review -> Result String ()
-canChange actor review =
-    if review == NeedsReview actor then
-        Err "Primero reconoce el cambio del otro usuario en esta casilla."
-
-    else
-        Ok ()
-
-
-
--- Each control has its own recipient; acknowledgement never notifies the author.
-
-
-acknowledge : User -> Checkbox -> TaskState -> Result String TaskState
-acknowledge actor checkbox state =
-    let
-        review =
-            case checkbox of
-                ApplicabilityBox ->
-                    state.applicabilityReview
-
-                CompletionBox owner ->
-                    (ownerState owner state).review
-    in
-    if review /= NeedsReview actor then
-        Err "Esta casilla no tiene un cambio pendiente de tu reconocimiento."
-
-    else
-        case checkbox of
-            ApplicabilityBox ->
-                Ok { state | applicabilityReview = Reviewed }
-
-            CompletionBox owner ->
-                let
-                    part =
-                        ownerState owner state
-                in
-                Ok (setOwnerState { part | review = Reviewed } state)
 
 
 otherUser : User -> User
@@ -2030,7 +1661,7 @@ seekId board candidate =
         id =
             "elm-" ++ String.fromInt candidate
     in
-    if Dict.member id board.opportunities || Dict.member id board.pending || Dict.member id board.processes then
+    if Dict.member id board.opportunities || Dict.member id board.activities || Dict.member id board.processes || Dict.member id board.processTemplates then
         seekId board (candidate + 1)
 
     else
@@ -2073,13 +1704,71 @@ validatePending fields =
 validateProcess : ProcessFields -> Result String ()
 validateProcess fields =
     if not (validTitle fields.client) then
-        Err "El cliente es obligatorio y admite hasta 90 caracteres."
+        Err "OTI-Cliente es obligatorio y admite hasta 90 caracteres."
+
+    else if String.isEmpty (String.trim fields.templateId) then
+        Err "Selecciona una plantilla de proceso."
 
     else if not (validDate fields.startDate) then
         Err "La fecha de inicio debe ser una fecha real con formato AAAA-MM-DD."
 
     else if String.length fields.context > contextLimit then
         Err "El contexto admite hasta 240 caracteres."
+
+    else
+        Ok ()
+
+
+validateTemplate : ProcessTemplateFields -> Result String ()
+validateTemplate fields =
+    let
+        ids =
+            List.map (.id >> String.trim) fields.tasks
+
+        idSet =
+            Set.fromList ids
+
+        reqMap =
+            fields.tasks
+                |> List.map (\task -> ( String.trim task.id, List.map String.trim task.requires ))
+                |> Dict.fromList
+
+        hasCycle path taskId =
+            if Set.member taskId path then
+                True
+
+            else
+                Dict.get taskId reqMap
+                    |> Maybe.withDefault []
+                    |> List.any (hasCycle (Set.insert taskId path))
+
+        invalidTask task =
+            String.isEmpty (String.trim task.id) || not (validTitle task.title)
+
+        invalidReq task =
+            let
+                selfId =
+                    String.trim task.id
+            in
+            List.any (\req -> req == selfId || not (Set.member req idSet)) (List.map String.trim task.requires)
+    in
+    if not (validTitle fields.name) then
+        Err "El nombre de la plantilla es obligatorio y admite hasta 90 caracteres."
+
+    else if List.isEmpty fields.tasks then
+        Err "La plantilla debe tener al menos un pendiente."
+
+    else if List.any invalidTask fields.tasks then
+        Err "Cada pendiente de la plantilla debe tener identificador y título válido (hasta 90 caracteres)."
+
+    else if Set.size idSet /= List.length ids then
+        Err "Los pendientes de la plantilla tienen identificadores duplicados."
+
+    else if List.any invalidReq fields.tasks then
+        Err "Un requisito previo apunta a un pendiente inexistente o a sí mismo."
+
+    else if List.any (hasCycle Set.empty) ids then
+        Err "La secuencia de la plantilla forma una cadena circular."
 
     else
         Ok ()
@@ -2245,17 +1934,43 @@ monthNumber month =
             12
 
 
+-- A completed process is read-only for unfinished activity. Historical
+-- inconsistencies must not prevent unrelated fixes to an imported old board.
+checkClosedLinks : Board -> Board -> Result String Board
+checkClosedLinks before after =
+    let
+        activeOnClosed board =
+            Dict.values board.activities
+                |> List.filterMap
+                    (\item ->
+                        case activityLink item of
+                            Just (WorkPlan.ProcessLink id) ->
+                                if not item.deleted && not (activityDone item) && (Dict.get id board.processes |> Maybe.map .status) == Just CompletedProcess then
+                                    Just ( id, item.id )
+
+                                else
+                                    Nothing
+
+                            _ ->
+                                Nothing
+                    )
+                |> Set.fromList
+    in
+    if Set.isEmpty (Set.diff (activeOnClosed after) (activeOnClosed before)) then
+        Ok after
+
+    else
+        Err "El proceso está completado. No se pueden vincular ni reabrir actividades allí."
+
+
 linkedUnfinished : WorkPlan.Link -> Board -> Bool
 linkedUnfinished link board =
-    WorkPlan.hasUnfinished link board.workPlan
-        || (Dict.values board.pending
-                |> List.any (\pending -> pendingLink board pending == Just link && not (pendingIsComplete pending.fields.content) && pendingCompletion pending.fields.content /= Nothing)
-           )
+    linkedActivities link board |> List.any (not << activityDone)
 
 
 setPendingLink : String -> Ref -> Maybe WorkPlan.Link -> Board -> Result String Board
 setPendingLink now reference link board =
-    current reference board.pending
+    current reference (pendings board)
         |> Result.andThen
             (\pending ->
                 if link /= Nothing && not (List.any (\snapshot -> Just snapshot.link == link) (workLinks board)) then
@@ -2276,14 +1991,10 @@ setPendingLink now reference link board =
                         Standalone ->
                             Ok
                                 { board
-                                    | pendingLinks =
-                                        case link of
-                                            Nothing ->
-                                                Dict.remove pending.id board.pendingLinks
-
-                                            Just value ->
-                                                Dict.insert pending.id value board.pendingLinks
-                                    , pending = Dict.insert pending.id (touch now pending) board.pending
+                                    | activities =
+                                        Dict.update pending.id
+                                            (Maybe.map (\item -> touch now (if item.modalidad == Separador then item else { item | modalidad = Simple link })))
+                                            board.activities
                                 }
             )
 
@@ -2299,7 +2010,7 @@ reactivateSection now revision section board =
         Err "El tablero cambió. Revisa Box antes de reactivar."
 
     else if section == PendingSection then
-        Ok { board | pending = Dict.map (\_ -> reactivateIfBoxed now) board.pending }
+        Ok { board | activities = Dict.map (\_ -> reactivateIfBoxed now) board.activities }
             |> Result.map normalizeAllPending
             |> Result.map (advancePendingOrder board)
 
@@ -2322,7 +2033,7 @@ validatePendLinks board =
             not (pendingIsComplete pending.fields.content)
                 && (pendingLink board pending |> Maybe.map (\link -> not (List.member link links)) |> Maybe.withDefault False)
     in
-    if Dict.values board.pending |> List.any dangling then
+    if Dict.values (pendings board) |> List.any dangling then
         Err "El elemento relacionado fue borrado. Edita la tarea para elegir otra relación o ninguna."
 
     else

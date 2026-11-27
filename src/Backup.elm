@@ -1,4 +1,4 @@
-module Backup exposing (decode, encode)
+module Backup exposing (decode, encode, migrateLegacy)
 
 import Activity
 import ActivityCodec
@@ -20,7 +20,7 @@ formatName =
 
 formatVersion : Int
 formatVersion =
-    7
+    9
 
 
 singleOwnerVersion : Int
@@ -53,11 +53,6 @@ snapshotVersion =
     1
 
 
-maxTaskNotes : Int
-maxTaskNotes =
-    10000
-
-
 type RowFormat
     = LegacyRows
     | CurrentRows
@@ -65,11 +60,42 @@ type RowFormat
     | BoxRows
     | WorkRows
     | ActivityRows
+    | TemplateRows
 
 
 decode : String -> Result String ( Board, Archive )
 decode source =
     D.decodeString backupDecoder source |> Result.mapError decodeError
+
+
+-- Explicit conversion of an old export, never part of decode or app startup.
+migrateLegacy : String -> Result String String
+migrateLegacy source =
+    D.decodeString (D.map2 Tuple.pair (D.field "formatVersion" D.int) (D.field "exportedAt" timestampDecoder)) source
+        |> Result.mapError decodeError
+        |> Result.andThen
+            (\( version, exportedAt ) ->
+                if version >= formatVersion then
+                    Err "Este archivo ya usa el modelo de actividades. No se eliminará nada."
+
+                else
+                    decode source
+                        |> Result.map
+                            (\( board, archive ) ->
+                                let
+                                    schedule =
+                                        board.schedule
+
+                                    migrated =
+                                        { board
+                                            | activities = Dict.empty
+                                            , activity = { requirements = [], workOrder = [] }
+                                            , schedule = { schedule | proposals = Dict.empty }
+                                        }
+                                in
+                                encode exportedAt migrated archive
+                            )
+            )
 
 
 backupDecoder : Decoder ( Board, Archive )
@@ -78,6 +104,12 @@ backupDecoder =
         |> D.andThen
             (\( format, version ) ->
                 if format == formatName && version == formatVersion then
+                    readBackup unifiedTables
+
+                else if format == formatName && version == 8 then
+                    currentBackup TemplateRows (boxPendingRows TemplateRows)
+
+                else if format == formatName && version == 7 then
                     currentBackup ActivityRows (boxPendingRows ActivityRows)
 
                 else if format == formatName && version == 6 then
@@ -119,12 +151,17 @@ legacyBackup =
 
 currentBackup : RowFormat -> Decoder (Dict String Pending) -> Decoder ( Board, Archive )
 currentBackup rowFormat pendingRows =
+    readBackup (tablesDecoder rowFormat pendingRows)
+
+
+readBackup : Decoder ( Board, Archive ) -> Decoder ( Board, Archive )
+readBackup tables =
     strict [ "format", "formatVersion", "exportedAt", "nextId", "tables" ]
         []
-        (D.map3 (\_ nextId tables -> ( nextId, tables ))
+        (D.map3 (\_ nextId decoded -> ( nextId, decoded ))
             (D.field "exportedAt" timestampDecoder)
             (D.field "nextId" positiveInt)
-            (D.field "tables" (tablesDecoder rowFormat pendingRows))
+            (D.field "tables" tables)
             |> D.andThen
                 (\( nextId, ( board, archive ) ) ->
                     if nextId >= board.nextId then
@@ -134,6 +171,104 @@ currentBackup rowFormat pendingRows =
                         D.fail "nextId debe superar los identificadores elm- existentes."
                 )
         )
+
+
+unifiedTables : Decoder ( Board, Archive )
+unifiedTables =
+    strict
+        [ "checks", "opportunities", "activities", "processes", "process_templates", "process_snapshots", "agenda", "activity", "revision", "pending_order_revision", "reviews" ]
+        []
+        (D.map8
+            (\checks opportunities activities processes templates snapshots schedule activity ->
+                ( { opportunities = opportunities
+                  , activities = activities
+                  , processes = processes
+                  , processTemplates = templates
+                  , nextId = nextSequence (Set.fromList (Dict.keys opportunities ++ Dict.keys activities ++ Dict.keys processes ++ Dict.keys templates))
+                  , revision = 0
+                  , pendingOrderRevision = 0
+                  , schedule = schedule
+                  , activity = activity
+                  }
+                , Archive checks snapshots
+                )
+            )
+            (D.field "checks" (archiveRows checkDecoder))
+            (D.field "opportunities" (rows (opportunityDecoder TemplateRows)))
+            (D.field "activities" (rows activityRow))
+            (D.field "processes" (rows (processDecoder TemplateRows)))
+            (D.field "process_templates" (rows processTemplateDecoder))
+            (D.field "process_snapshots" (archiveRows snapshotDecoder))
+            (D.field "agenda" WorkCodec.agendaDecoder)
+            (D.field "activity" ActivityCodec.decoder)
+            |> restoreMeta
+            |> verified
+                (\( board, _ ) ->
+                    validPendingOrder (pendings board)
+                        |> Result.andThen (\_ -> validateLinks board)
+                        |> Result.andThen (\_ -> validateWork board)
+                        |> Result.andThen (\_ -> Activity.validate board)
+                        |> Result.andThen (\_ -> Activity.validateAgenda board)
+                )
+        )
+
+
+restoreMeta : Decoder ( Board, Archive ) -> Decoder ( Board, Archive )
+restoreMeta decoder =
+    D.map4
+        (\( board, archive ) revision orderRevision restore ->
+            restore { board | revision = revision, pendingOrderRevision = orderRevision }
+                |> Result.map (\updated -> ( updated, archive ))
+        )
+        decoder
+        (D.field "revision" nonnegativeInt)
+        (D.field "pending_order_revision" nonnegativeInt)
+        (D.field "reviews" (reviewsDecoder TemplateRows))
+        |> D.andThen fromResult
+
+
+activityRow : Decoder Actividad
+activityRow =
+    strict
+        [ "id", "title", "owner", "modality", "status", "deleted", "version", "created_at", "updated_at", "position", "origin", "location" ]
+        []
+        (D.map2 (\withRow applyMeta -> applyMeta withRow)
+            (D.map6 Actividad
+                (D.field "id" identifier)
+                (D.field "title" D.string)
+                (D.field "owner" ownerDecoder)
+                (D.field "modality" ActivityCodec.modalityDecoder)
+                (D.field "status" pendingStatus)
+                (D.field "deleted" sqliteBool)
+            )
+            (D.map6 (\version created updated position origin location make -> make version created updated position origin location)
+                (D.field "version" positiveInt)
+                (D.field "created_at" timestampDecoder)
+                (D.field "updated_at" timestampDecoder)
+                (D.field "position" nonnegativeInt)
+                (D.field "origin" originDecoder)
+                (D.field "location" locationDecoder)
+            )
+            |> verified validActivity
+        )
+
+
+validActivity : Actividad -> Result String ()
+validActivity item =
+    case asPending item of
+        Just row ->
+            if item.modalidad == Separador && item.status /= Approved then
+                Err "Un separador no puede tener estado de aprobación o cumplimiento."
+
+            else
+                BoardStore.validatePending row.fields
+
+        Nothing ->
+            if item.owner /= Rolando || item.location /= OnBoard || not (List.member item.status [ Approved, CompletedBy UserOne Reviewed ]) then
+                Err "El estado de un trabajo o cita no es válido."
+
+            else
+                Ok ()
 
 
 tablesDecoder : RowFormat -> Decoder (Dict String Pending) -> Decoder ( Board, Archive )
@@ -146,37 +281,47 @@ tablesDecoder rowFormat pendingRows =
                 else
                     []
                )
-            ++ (if rowFormat == ActivityRows then
+            ++ (if hasActivity rowFormat then
                     [ "activity", "revision", "pending_order_revision", "reviews" ]
+
+                else
+                    []
+               )
+            ++ (if rowFormat == TemplateRows then
+                    [ "process_templates" ]
 
                 else
                     []
                )
         )
         []
-        (D.map7
-            (\checks opportunities pending processes snapshots workPlan pendingLinks ->
+        (D.map8
+            (\checks opportunities pending processes templates snapshots workPlan pendingLinks ->
                 let
                     ids =
-                        Set.fromList (Dict.keys opportunities ++ Dict.keys pending ++ Dict.keys processes)
+                        Set.fromList (Dict.keys opportunities ++ Dict.keys pending ++ Dict.keys processes ++ Dict.keys templates)
                 in
-                ( { opportunities = opportunities
-                  , pending = pending
-                  , processes = processes
-                  , nextId = nextSequence ids
-                  , revision = 0
-                  , pendingOrderRevision = 0
-                  , workPlan = workPlan
-                  , pendingLinks = pendingLinks
-                  , activity = { requirements = [], workOrigins = Dict.empty, workOrder = Dict.keys workPlan.works }
-                  }
-                , Archive checks snapshots
-                )
+                ( { empty
+                        | opportunities = opportunities
+                        , processes = processes
+                        , processTemplates = templates
+                        , nextId = nextSequence ids
+                        , activity = { requirements = [], workOrder = Dict.keys workPlan.works }
+                    }
+                  , Archive checks snapshots
+                  , ( pending, pendingLinks, workPlan )
+                  )
             )
             (D.field "checks" (archiveRows checkDecoder))
             (D.field "opportunities" (rows (opportunityDecoder rowFormat)))
             (D.field "pending" pendingRows)
             (D.field "processes" (rows (processDecoder rowFormat)))
+            (if rowFormat == TemplateRows then
+                D.field "process_templates" (rows processTemplateDecoder)
+
+             else
+                D.succeed defaultTemplates
+            )
             (D.field "process_snapshots" (archiveRows snapshotDecoder))
             (if hasWork rowFormat then
                 D.field "work_plan" WorkCodec.modelDecoder
@@ -190,6 +335,12 @@ tablesDecoder rowFormat pendingRows =
              else
                 D.succeed Dict.empty
             )
+            |> D.andThen
+                (\( board, archive, ( pending, links, plan ) ) ->
+                    fromLegacy board pending links plan
+                        |> Result.map (\updated -> ( updated, archive ))
+                        |> fromResult
+                )
             |> withBoardState rowFormat
             |> verified
                 (\( board, _ ) ->
@@ -205,31 +356,107 @@ tablesDecoder rowFormat pendingRows =
         )
 
 
+fromResult : Result String a -> Decoder a
+fromResult value =
+    case value of
+        Ok decoded ->
+            D.succeed decoded
+
+        Err error ->
+            D.fail error
+
+
+-- Historical backups split the two modalities into separate tables.
+fromLegacy : Board -> Dict String Pending -> Dict String WorkPlan.Link -> WorkPlan.Model -> Result String Board
+fromLegacy board pending links plan =
+    let
+        validLink id link =
+            case Dict.get id pending of
+                Nothing ->
+                    False
+
+                Just item ->
+                    pendingCompletion item.fields.content /= Nothing
+                        && (case item.origin of
+                                ProcessTask processId _ ->
+                                    link == WorkPlan.ProcessLink processId
+
+                                Standalone ->
+                                    True
+                           )
+
+        addPending id item acc =
+            let
+                saved =
+                    putPending item acc
+            in
+            case ( item.origin, Dict.get id links ) of
+                ( Standalone, Just link ) ->
+                    { saved | activities = Dict.update id (Maybe.map (\entry -> { entry | modalidad = Simple (Just link) })) saved.activities }
+
+                _ ->
+                    saved
+    in
+    if List.any (\id -> Dict.member id plan.works) (Dict.keys pending) then
+        Err "El respaldo repite un identificador de actividad."
+
+    else if not (List.all (\( id, link ) -> validLink id link) (Dict.toList links)) then
+        Err "El respaldo contiene relaciones de pendientes no válidas."
+
+    else
+        Ok (setAgenda defaultTemplateTime plan (Dict.foldl addPending board pending))
+
+
+restoreLegacy : ActivityCodec.LegacyState -> Board -> Result String Board
+restoreLegacy state board =
+    if List.any (\id -> Dict.get id board.activities |> Maybe.andThen asWork |> (==) Nothing) (Dict.keys state.workOrigins) then
+        Err "El respaldo indica un origen para un trabajo inexistente."
+
+    else
+        Ok
+            { board
+                | activity = { requirements = state.requirements, workOrder = state.workOrder }
+                , activities =
+                    Dict.map
+                        (\id item -> { item | origin = Dict.get id state.workOrigins |> Maybe.withDefault item.origin })
+                        board.activities
+            }
+
+
+
+
 hasWork : RowFormat -> Bool
 hasWork format =
-    format == WorkRows || format == ActivityRows
+    format == WorkRows || format == ActivityRows || format == TemplateRows
+
+
+hasActivity : RowFormat -> Bool
+hasActivity format =
+    format == ActivityRows || format == TemplateRows
 
 
 
 -- V7 adds collaboration metadata separately from the shared work-plan codec.
+-- V8 simplifies reviews to opportunities only while remaining backward compatible with v7.
 
 
 withBoardState : RowFormat -> Decoder ( Board, Archive ) -> Decoder ( Board, Archive )
 withBoardState format decoder =
-    if format /= ActivityRows then
+    if not (hasActivity format) then
         decoder
 
     else
         D.map5
             (\( board, archive ) activity revision orderRevision restore ->
-                restore { board | activity = activity, revision = revision, pendingOrderRevision = orderRevision }
+                restoreLegacy activity { board | revision = revision, pendingOrderRevision = orderRevision }
+                    |> Result.andThen restore
                     |> Result.map (\restored -> ( restored, archive ))
             )
             decoder
-            (D.field "activity" ActivityCodec.decoder)
+            (D.field "activity" ActivityCodec.legacyDecoder)
             (D.field "revision" nonnegativeInt)
             (D.field "pending_order_revision" nonnegativeInt)
-            (D.field "reviews" reviewsDecoder)
+            (D.field "reviews" (reviewsDecoder format))
             |> D.andThen (Result.map D.succeed >> Result.withDefault (D.fail "Los avisos de revisión no corresponden al tablero."))
 
 
@@ -252,73 +479,35 @@ encodeReviews : Board -> E.Value
 encodeReviews board =
     E.object
         [ ( "opportunities", E.dict identity (\item -> reviewValue item.review) board.opportunities )
-        , ( "processes"
-          , E.dict identity
-                (\item ->
-                    E.dict identity
-                        (\state ->
-                            E.object
-                                [ ( "applicability", reviewValue state.applicabilityReview )
-                                , ( "completions", E.list (\part -> reviewValue part.review) state.completions )
-                                ]
-                        )
-                        item.states
-                )
-                board.processes
-          )
         ]
 
 
-reviewsDecoder : Decoder (Board -> Result String Board)
-reviewsDecoder =
-    D.map2
-        (\opportunities processes board ->
-            let
-                sameKeys left right =
-                    Dict.keys left == Dict.keys right
-
-                validProcess id process =
-                    Dict.get id processes
-                        |> Maybe.map
-                            (\states ->
-                                sameKeys states process.states
-                                    && List.all
-                                        (\( taskId, state ) ->
-                                            Dict.get taskId states
-                                                |> Maybe.map (\( _, reviews ) -> List.length reviews == List.length state.completions)
-                                                |> Maybe.withDefault False
-                                        )
-                                        (Dict.toList process.states)
-                            )
-                        |> Maybe.withDefault False
-
-                restoreProcess id process =
-                    { process
-                        | states =
-                            Dict.map
-                                (\taskId state ->
-                                    case Dict.get id processes |> Maybe.andThen (Dict.get taskId) of
-                                        Just ( applicability, completions ) ->
-                                            { state | applicabilityReview = applicability, completions = List.map2 (\part review -> { part | review = review }) state.completions completions }
-
-                                        Nothing ->
-                                            state
-                                )
-                                process.states
-                    }
-            in
-            if sameKeys opportunities board.opportunities && sameKeys processes board.processes && List.all (\( id, process ) -> validProcess id process) (Dict.toList board.processes) then
+reviewsDecoder : RowFormat -> Decoder (Board -> Result String Board)
+reviewsDecoder format =
+    let
+        applyOppReviews opportunities board =
+            if Dict.keys opportunities == Dict.keys board.opportunities then
                 Ok
                     { board
-                        | opportunities = Dict.map (\id item -> { item | review = Dict.get id opportunities |> Maybe.withDefault Reviewed }) board.opportunities
-                        , processes = Dict.map restoreProcess board.processes
+                        | opportunities =
+                            Dict.map (\id item -> { item | review = Dict.get id opportunities |> Maybe.withDefault Reviewed }) board.opportunities
                     }
 
             else
                 Err "Revisiones incompletas."
-        )
-        (D.field "opportunities" (D.dict reviewDecoder))
-        (D.field "processes" (D.dict (D.dict (D.map2 Tuple.pair (D.field "applicability" reviewDecoder) (D.field "completions" (D.list reviewDecoder))))))
+    in
+    if format == TemplateRows then
+        strict [ "opportunities" ]
+            []
+            (D.field "opportunities" (D.dict reviewDecoder) |> D.map applyOppReviews)
+
+    else
+        strict [ "opportunities", "processes" ]
+            []
+            (D.map2 (\opportunities _ -> applyOppReviews opportunities)
+                (D.field "opportunities" (D.dict reviewDecoder))
+                (D.field "processes" (D.dict (D.dict (D.map2 Tuple.pair (D.field "applicability" reviewDecoder) (D.field "completions" (D.list reviewDecoder))))))
+            )
 
 
 hasLinks : RowFormat -> Bool
@@ -690,7 +879,7 @@ reindexPending : Dict String Pending -> Dict String Pending
 reindexPending items =
     List.foldl
         (\owner result ->
-            orderedPending owner { empty | pending = result }
+            orderedPending owner (Dict.foldl (\_ item -> putPending item) empty result)
                 |> List.indexedMap (\position item -> { item | position = position })
                 |> List.foldl (\item indexed -> Dict.insert item.id item indexed) result
         )
@@ -734,7 +923,7 @@ validOldBoxOrder items =
 
 validPendingOrder : Dict String Pending -> Result String ()
 validPendingOrder items =
-    validateOrder (\owner -> orderedPending owner { empty | pending = items })
+    validateOrder (\owner -> orderedPending owner (Dict.foldl (\_ item -> putPending item) empty items))
 
 
 validPreviousOrder : Dict String Pending -> Result String ()
@@ -765,8 +954,60 @@ validateOrder ordered =
         Err "Las posiciones activas de cada responsable deben ser consecutivas, desde 0 y sin duplicados."
 
 
+processTemplateDecoder : Decoder ProcessTemplate
+processTemplateDecoder =
+    strict [ "id", "name", "tasks", "version", "created_at", "updated_at" ]
+        []
+        (D.map6 ProcessTemplate
+            (D.field "id" identifier)
+            (D.field "name" D.string)
+            (D.field "tasks" (D.list templateTaskDecoder))
+            (D.field "version" positiveInt)
+            (D.field "created_at" timestampDecoder)
+            (D.field "updated_at" timestampDecoder)
+            |> verified (\template -> BoardStore.validateTemplate { name = template.name, tasks = template.tasks })
+        )
+
+
+templateTaskDecoder : Decoder TemplateTask
+templateTaskDecoder =
+    strict [ "id", "title", "owner", "requires" ]
+        []
+        (D.map4 TemplateTask
+            (D.field "id" identifier)
+            (D.field "title" D.string)
+            (D.field "owner" ownerDecoder)
+            (D.field "requires" (D.list identifier))
+        )
+
+
 processDecoder : RowFormat -> Decoder Process
 processDecoder format =
+    if format == TemplateRows then
+        strict [ "id", "client", "template_id", "template_name", "start_date", "context", "status", "version", "created_at", "updated_at" ]
+            []
+            (D.map7 Process
+                (D.field "id" identifier)
+                (D.map4 ProcessFields
+                    (D.field "client" D.string)
+                    (D.field "template_id" identifier)
+                    (D.field "start_date" D.string)
+                    (D.field "context" D.string)
+                    |> verified BoardStore.validateProcess
+                )
+                (D.field "template_name" identifier)
+                (D.field "status" processStatus)
+                (D.field "version" positiveInt)
+                (D.field "created_at" timestampDecoder)
+                (D.field "updated_at" timestampDecoder)
+            )
+
+    else
+        legacyProcessDecoder format
+
+
+legacyProcessDecoder : RowFormat -> Decoder Process
+legacyProcessDecoder format =
     let
         ( extra, statusDecoder ) =
             case format of
@@ -777,44 +1018,52 @@ processDecoder format =
                     -- Earlier version 3 exports did not include a process status.
                     ( [ "status" ], optional "status" processStatus |> D.map (Maybe.withDefault ActiveProcess) )
 
-                BoxRows ->
-                    ( [ "status" ], D.field "status" processStatus )
-
-                WorkRows ->
-                    ( [ "status" ], D.field "status" processStatus )
-
-                ActivityRows ->
-                    ( [ "status" ], D.field "status" processStatus )
-
-                MultiOwnerRows ->
+                _ ->
                     ( [ "status" ], D.field "status" processStatus )
     in
     strict
         [ "id", "client", "type", "start_date", "context", "template_version", "states", "closed_override", "closed_reason", "legacy_summary", "version", "created_at", "updated_at" ]
         extra
-        (D.field "type" processKind
+        (D.field "type" legacyProcessKind
             |> D.andThen
-                (\kind ->
-                    D.succeed Process
-                        |> using (D.field "id" identifier)
-                        |> using
-                            (D.map4 ProcessFields
-                                (D.field "client" D.string)
-                                (D.succeed kind)
-                                (D.field "start_date" D.string)
-                                (D.field "context" D.string)
-                                |> verified BoardStore.validateProcess
-                            )
-                        |> using statusDecoder
-                        |> using (D.field "states" (jsonString (statesDecoder format kind)))
-                        |> using closureDecoder
-                        |> using (D.field "legacy_summary" D.string)
-                        |> using (D.field "template_version" (exactInt templateVersion))
-                        |> using (D.field "version" positiveInt)
-                        |> using (D.field "created_at" timestampDecoder)
-                        |> using (D.field "updated_at" timestampDecoder)
+                (\( templateId, templateName ) ->
+                    D.map8
+                        (\id fields status _ _ _ version ( createdAt, updatedAt ) ->
+                            Process id fields templateName status version createdAt updatedAt
+                        )
+                        (D.field "id" identifier)
+                        (D.map4 ProcessFields
+                            (D.field "client" D.string)
+                            (D.succeed templateId)
+                            (D.field "start_date" D.string)
+                            (D.field "context" D.string)
+                            |> verified BoardStore.validateProcess
+                        )
+                        statusDecoder
+                        (D.field "states" (jsonString (D.dict D.value)))
+                        (D.map2 Tuple.pair (D.field "closed_override" sqliteBool) (D.field "closed_reason" D.string))
+                        (D.map2 Tuple.pair (D.field "legacy_summary" D.string) (D.field "template_version" (exactInt templateVersion)))
+                        (D.field "version" positiveInt)
+                        (D.map2 Tuple.pair (D.field "created_at" timestampDecoder) (D.field "updated_at" timestampDecoder))
                 )
         )
+
+
+legacyProcessKind : Decoder ( String, String )
+legacyProcessKind =
+    D.string
+        |> D.andThen
+            (\value ->
+                case value of
+                    "nueva_oti" ->
+                        D.succeed ( newOtiTemplateId, "Nueva OTI" )
+
+                    "entregas" ->
+                        D.succeed ( deliveriesTemplateId, "Entregas" )
+
+                    _ ->
+                        D.fail "Tipo de proceso no reconocido."
+            )
 
 
 processStatus : Decoder ProcessStatus
@@ -834,200 +1083,9 @@ processStatus =
             )
 
 
-closureDecoder : Decoder Closure
-closureDecoder =
-    D.map2 Tuple.pair (D.field "closed_override" sqliteBool) (D.field "closed_reason" D.string)
-        |> D.andThen
-            (\( closed, reason ) ->
-                if closed then
-                    D.succeed (PersonallyClosed reason)
-
-                else if String.isEmpty reason then
-                    D.succeed Open
-
-                else
-                    D.fail "Un proceso abierto no puede contener un motivo de cierre."
-            )
-
-
-statesDecoder : RowFormat -> ProcessKind -> Decoder (Dict String TaskState)
-statesDecoder format kind =
-    let
-        template =
-            tasks kind
-    in
-    strict (List.map .id template)
-        []
-        (List.foldl
-            (\task decoder ->
-                D.map2 (Dict.insert task.id)
-                    (D.field task.id (taskDecoder format task))
-                    decoder
-            )
-            (D.succeed Dict.empty)
-            template
-        )
-        |> verified (validateStates kind)
-
-
-taskDecoder : RowFormat -> Task -> Decoder TaskState
-taskDecoder format task =
-    if hasLinks format then
-        strict [ "applicability", "completions", "notes" ]
-            [ "evidence" ]
-            (D.map4
-                (\applicability completions evidence notes ->
-                    TaskState applicability completions evidence notes Reviewed
-                )
-                (D.field "applicability" applicabilityDecoder)
-                (D.field "completions" (D.list ownerStateDecoder))
-                (optional "evidence" D.string)
-                (D.field "notes" taskNotes)
-            )
-
-    else
-        oldTaskDecoder format task
-
-
-applicabilityDecoder : Decoder Applicability
-applicabilityDecoder =
-    D.string
-        |> D.andThen
-            (\value ->
-                case value of
-                    "applicable" ->
-                        D.succeed Applicable
-
-                    "not_applicable" ->
-                        D.succeed NotApplicable
-
-                    _ ->
-                        D.fail "Aplicabilidad de tarea no reconocida."
-            )
-
-
-ownerStateDecoder : Decoder OwnerState
-ownerStateDecoder =
-    strict [ "owner", "completion" ]
-        []
-        (D.map2 (\owner completion -> OwnerState owner completion Reviewed)
-            (D.field "owner" ownerDecoder)
-            (D.field "completion" completionDecoder)
-        )
-
-
-oldTaskDecoder : RowFormat -> Task -> Decoder TaskState
-oldTaskDecoder format task =
-    let
-        ( extra, notesDecoder ) =
-            case format of
-                LegacyRows ->
-                    ( [], D.succeed "" )
-
-                _ ->
-                    ( [ "notes" ], optional "notes" taskNotes |> D.map (Maybe.withDefault "") )
-    in
-    strict [ "status" ]
-        ([ "reason", "evidence", "priorStatus" ] ++ extra)
-        (D.field "status" D.string
-            |> D.andThen
-                (\status ->
-                    if status == "not_applicable" then
-                        D.map4
-                            (\previous _ evidence notes ->
-                                TaskState NotApplicable (oldCompletions task previous) evidence notes Reviewed
-                            )
-                            (D.field "priorStatus" completionDecoder)
-                            (optional "reason" D.string)
-                            (optional "evidence" D.string)
-                            notesDecoder
-
-                    else
-                        completionValue status
-                            |> D.andThen
-                                (\completion ->
-                                    -- Legacy comments are deliberately discarded; reviews begin acknowledged.
-                                    D.map4 (\_ _ evidence notes -> TaskState Applicable (oldCompletions task completion) evidence notes Reviewed)
-                                        (optional "reason" D.string)
-                                        (optional "priorStatus" completionDecoder)
-                                        (optional "evidence" D.string)
-                                        notesDecoder
-                                )
-                )
-        )
-
-
-oldCompletions : Task -> Completion -> List OwnerState
-oldCompletions task completion =
-    List.map (\owner -> OwnerState owner completion Reviewed) (taskOwners task)
-
-
-taskNotes : Decoder String
-taskNotes =
-    D.string
-        |> verified
-            (\notes ->
-                if String.length notes <= maxTaskNotes then
-                    Ok ()
-
-                else
-                    Err ("Las notas de un paso no pueden superar " ++ String.fromInt maxTaskNotes ++ " caracteres.")
-            )
-
-
-validateStates : ProcessKind -> Dict String TaskState -> Result String ()
-validateStates kind states =
-    let
-        template =
-            tasks kind
-
-        expected =
-            List.map .id template |> List.sort
-
-        unsupported task =
-            case Dict.get task.id states |> Maybe.map .applicability of
-                Just NotApplicable ->
-                    not task.allowNotApplicable
-
-                _ ->
-                    False
-    in
-    if Dict.keys states /= expected then
-        Err "Los estados deben contener exactamente los pasos de la plantilla."
-
-    else if List.any unsupported template then
-        Err "Un paso de esta plantilla no permite No aplica."
-
-    else if
-        List.any
-            (\task ->
-                Dict.get task.id states
-                    |> Maybe.map
-                        (\state ->
-                            let
-                                owners =
-                                    List.map .owner state.completions
-
-                                assigned =
-                                    taskOwners task
-                            in
-                            List.length owners
-                                /= List.length assigned
-                                || not (List.all (\owner -> List.member owner owners) assigned)
-                        )
-                    |> Maybe.withDefault True
-            )
-            template
-    then
-        Err "El cumplimiento debe contener exactamente una entrada por responsable asignado."
-
-    else
-        Ok ()
-
-
 validateLinks : Board -> Result String ()
 validateLinks board =
-    Dict.values board.pending
+    Dict.values (pendings board)
         |> List.foldl
             (\item result ->
                 result
@@ -1046,7 +1104,7 @@ validateLinks board =
                                         Err "Hay pendientes con el mismo vínculo de proceso, tarea y responsable."
 
                                     else
-                                        validateLink board item processId taskId
+                                        validateLink board item processId
                                             |> Result.map (\_ -> key :: seen)
                         )
             )
@@ -1054,8 +1112,8 @@ validateLinks board =
         |> Result.map (\_ -> ())
 
 
-validateLink : Board -> Pending -> String -> String -> Result String ()
-validateLink board item processId taskId =
+validateLink : Board -> Pending -> String -> Result String ()
+validateLink board item processId =
     case item.fields.content of
         Separator _ ->
             Err "Un separador no puede estar vinculado a un proceso."
@@ -1066,36 +1124,14 @@ validateLink board item processId taskId =
                     Err "El proceso vinculado al pendiente no existe."
 
                 Just process ->
-                    case List.filter (\task -> task.id == taskId) (tasks process.fields.kind) |> List.head of
-                        Nothing ->
-                            Err "La tarea vinculada al pendiente no existe."
+                    if item.deleted then
+                        Ok ()
 
-                        Just task ->
-                            let
-                                state =
-                                    taskState taskId process
+                    else if not (pendingIsComplete item.fields.content) && process.status == CompletedProcess then
+                        Err "Un proceso completado no puede tener pendientes vinculados abiertos."
 
-                                complete =
-                                    pendingIsComplete item.fields.content
-                            in
-                            if not (List.member item.fields.owner (taskOwners task)) then
-                                Err "El responsable del pendiente no está asignado a la tarea vinculada."
-
-                            else if item.deleted then
-                                -- Discarded links retain their own history, not the current task completion.
-                                Ok ()
-
-                            else if not complete && state.applicability == NotApplicable then
-                                Err "Una actividad cancelada no puede tener pendientes vinculados abiertos."
-
-                            else if not complete && process.status == CompletedProcess then
-                                Err "Un proceso completado no puede tener pendientes vinculados abiertos."
-
-                            else if ((ownerState item.fields.owner state).completion == Done) /= complete then
-                                Err "El cumplimiento de la tarea no coincide con el pendiente vinculado."
-
-                            else
-                                Ok ()
+                    else
+                        Ok ()
 
 
 checkDecoder : Decoder { id : String }
@@ -1433,41 +1469,6 @@ ownerDecoder =
             )
 
 
-processKind : Decoder ProcessKind
-processKind =
-    D.string
-        |> D.andThen
-            (\value ->
-                case value of
-                    "nueva_oti" ->
-                        D.succeed NewOti
-
-                    "entregas" ->
-                        D.succeed Deliveries
-
-                    _ ->
-                        D.fail "Tipo de proceso no reconocido."
-            )
-
-
-completionDecoder : Decoder Completion
-completionDecoder =
-    D.string |> D.andThen completionValue
-
-
-completionValue : String -> Decoder Completion
-completionValue value =
-    case value of
-        "pending" ->
-            D.succeed Todo
-
-        "done" ->
-            D.succeed Done
-
-        _ ->
-            D.fail "Estado de tarea no reconocido."
-
-
 nextSequence : Set String -> Int
 nextSequence ids =
     ids
@@ -1535,14 +1536,14 @@ encode exportedAt board archive =
         ++ archive.checks
         ++ ",\"opportunities\":"
         ++ E.encode 0 (E.list encodeOpportunity (Dict.values board.opportunities))
-        ++ ",\"pending\":"
-        ++ E.encode 0 (E.list encodePending (Dict.values board.pending))
+        ++ ",\"activities\":"
+        ++ E.encode 0 (E.list encodeActivity (Dict.values board.activities))
         ++ ",\"processes\":"
         ++ E.encode 0 (E.list encodeProcess (Dict.values board.processes))
-        ++ ",\"work_plan\":"
-        ++ E.encode 0 (WorkCodec.model board.workPlan)
-        ++ ",\"pending_links\":"
-        ++ E.encode 0 (E.dict identity WorkCodec.link board.pendingLinks)
+        ++ ",\"process_templates\":"
+        ++ E.encode 0 (E.list encodeTemplate (Dict.values board.processTemplates))
+        ++ ",\"agenda\":"
+        ++ E.encode 0 (WorkCodec.agenda board.schedule)
         ++ ",\"activity\":"
         ++ E.encode 0 (ActivityCodec.encode board.activity)
         ++ ",\"revision\":"
@@ -1601,13 +1602,15 @@ oppStatusName status =
             "completed"
 
 
-encodePending : Pending -> E.Value
-encodePending item =
+encodeActivity : Actividad -> E.Value
+encodeActivity item =
     E.object
         ([ ( "id", E.string item.id )
          , ( "location", encodeLocation item.location )
-         , ( "content", encodePendingContent item.fields.content )
-         , ( "owner", E.string (ownerLabel item.fields.owner) )
+         , ( "title", E.string item.title )
+         , ( "modality", ActivityCodec.modality item.modalidad )
+         , ( "status", encodePendingStatus item.status )
+         , ( "owner", E.string (ownerLabel item.owner) )
          , ( "origin", encodeOrigin item.origin )
          , ( "position", E.int item.position )
          , ( "deleted", encodeBool item.deleted )
@@ -1630,18 +1633,6 @@ encodeOrigin origin =
                 ]
 
 
-encodePendingContent : PendingContent -> E.Value
-encodePendingContent content =
-    case content of
-        PendingTask title status ->
-            E.object
-                [ ( "type", E.string "task" )
-                , ( "title", E.string title )
-                , ( "status", encodePendingStatus status )
-                ]
-
-        Separator title ->
-            E.object [ ( "type", E.string "separator" ), ( "text", E.string title ) ]
 
 
 encodePendingStatus : PendingStatus -> E.Value
@@ -1678,38 +1669,38 @@ encodePendingStatus status =
 
 encodeProcess : Process -> E.Value
 encodeProcess item =
-    let
-        ( closed, reason ) =
-            case item.closure of
-                Open ->
-                    ( False, "" )
-
-                PersonallyClosed note ->
-                    ( True, note )
-    in
     E.object
         ([ ( "id", E.string item.id )
          , ( "client", E.string item.fields.client )
-         , ( "type"
-           , E.string
-                (if item.fields.kind == NewOti then
-                    "nueva_oti"
-
-                 else
-                    "entregas"
-                )
-           )
+         , ( "template_id", E.string item.fields.templateId )
+         , ( "template_name", E.string item.templateName )
          , ( "start_date", E.string item.fields.startDate )
          , ( "context", E.string item.fields.context )
          , ( "status", E.string (processStatusName item.status) )
-         , ( "template_version", E.int item.templateVersion )
-         , ( "states", E.string (E.encode 0 (E.dict identity encodeTask item.states)) )
-         , ( "closed_override", encodeBool closed )
-         , ( "closed_reason", E.string reason )
-         , ( "legacy_summary", E.string item.legacySummary )
          ]
             ++ encodeMeta item
         )
+
+
+encodeTemplate : ProcessTemplate -> E.Value
+encodeTemplate item =
+    E.object
+        ([ ( "id", E.string item.id )
+         , ( "name", E.string item.name )
+         , ( "tasks", E.list encodeTemplateTask item.tasks )
+         ]
+            ++ encodeMeta item
+        )
+
+
+encodeTemplateTask : TemplateTask -> E.Value
+encodeTemplateTask task =
+    E.object
+        [ ( "id", E.string task.id )
+        , ( "title", E.string task.title )
+        , ( "owner", E.string (ownerLabel task.owner) )
+        , ( "requires", E.list E.string task.requires )
+        ]
 
 
 processStatusName : ProcessStatus -> String
@@ -1720,52 +1711,6 @@ processStatusName status =
 
         CompletedProcess ->
             "completed"
-
-
-encodeTask : TaskState -> E.Value
-encodeTask state =
-    let
-        fields =
-            [ ( "applicability"
-              , E.string
-                    (case state.applicability of
-                        Applicable ->
-                            "applicable"
-
-                        NotApplicable ->
-                            "not_applicable"
-                    )
-              )
-            , ( "completions", E.list encodeOwnerState state.completions )
-            ]
-
-        evidence =
-            case state.evidence of
-                Just value ->
-                    [ ( "evidence", E.string value ) ]
-
-                Nothing ->
-                    []
-    in
-    E.object (fields ++ evidence ++ [ ( "notes", E.string state.notes ) ])
-
-
-encodeOwnerState : OwnerState -> E.Value
-encodeOwnerState state =
-    E.object
-        [ ( "owner", E.string (ownerLabel state.owner) )
-        , ( "completion", E.string (completionName state.completion) )
-        ]
-
-
-completionName : Completion -> String
-completionName completion =
-    case completion of
-        Todo ->
-            "pending"
-
-        Done ->
-            "done"
 
 
 encodeMeta : { a | version : Int, createdAt : String, updatedAt : String } -> List ( String, E.Value )
@@ -1787,24 +1732,18 @@ encodeBool value =
 validateWork : Board -> Result String ()
 validateWork board =
     let
-        validPending ( id, link ) =
-            case Dict.get id board.pending of
-                Nothing ->
-                    False
+        links =
+            workLinks board
 
-                Just pending ->
-                    pendingCompletion pending.fields.content
-                        /= Nothing
-                        && (case pending.origin of
-                                Standalone ->
-                                    True
+        validSimple item =
+            case item.modalidad of
+                Simple (Just link) ->
+                    activityDone item || List.any (\snapshot -> snapshot.link == link) links
 
-                                ProcessTask processId _ ->
-                                    link == WorkPlan.ProcessLink processId
-                           )
-                        && (pendingIsComplete pending.fields.content || List.any (\snapshot -> snapshot.link == link) (workLinks board))
+                _ ->
+                    True
     in
-    if not (List.all validPending (Dict.toList board.pendingLinks)) then
+    if not (List.all validSimple (Dict.values board.activities)) then
         Err "El respaldo contiene relaciones de pendientes no válidas."
 
     else
@@ -1813,4 +1752,4 @@ validateWork board =
                 Err "Fecha interna inválida."
 
             Just day ->
-                WorkPlan.validate { actor = WorkPlan.Rolo, links = workLinks board, day = day, minute = 0, revision = board.revision } board.workPlan
+                WorkPlan.validate { actor = WorkPlan.Rolo, links = links, day = day, minute = 0, revision = board.revision } (agenda board)

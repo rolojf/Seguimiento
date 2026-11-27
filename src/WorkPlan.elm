@@ -1,4 +1,4 @@
-module WorkPlan exposing (Actor(..), Block, BlockState(..), Color(..), Command(..), Context, Edit(..), Fields, Link(..), Model, Proposal, Ref, Slot, Snapshot, Status(..), Work, apply, blocked, canExtend, empty, hasUnfinished, isFree, linkId, lunch, maxTitleLength, preview, proposalSlots, realized, remaining, scheduleNext, slotKey, slotLabel, started, validate)
+module WorkPlan exposing (Actor(..), Agenda, AppointmentFields, Block, BlockState(..), Color(..), Command(..), Context, Edit(..), Fields, History, Link(..), Relation(..), Model, Proposal, Ref, Slot, Snapshot, Status(..), Work, apply, blocked, canExtend, empty, emptyAgenda, history, initBlocks, isAppointment, isFree, linkId, lunch, maxTitleLength, preview, proposalSlots, realized, remaining, scheduleNext, slotKey, slotLabel, started, stateSlot, toAgenda, validate, withWorks, workLink)
 
 import Dict exposing (Dict)
 import Set
@@ -10,8 +10,15 @@ type Link
     | ProcessLink String
 
 
+-- Only an appointment may exist without a parent.
+type Relation
+    = WorkRelation Link
+    | AppointmentRelation (Maybe Link)
+
+
 type Color
-    = VentexOpportunity
+    = AppointmentColor
+    | VentexOpportunity
     | VentexResponsibility
     | ContractorOpportunity
     | ContractorResponsibility
@@ -22,6 +29,10 @@ type alias Snapshot =
     { link : Link, title : String, color : Color }
 
 
+type alias History =
+    { link : Maybe Link, title : String, color : Color }
+
+
 type alias Slot =
     { day : WorkDate.Day, index : Int }
 
@@ -29,8 +40,8 @@ type alias Slot =
 type BlockState
     = Unscheduled
     | Scheduled Slot
-    | Started Slot Snapshot
-    | Realized Slot Snapshot
+    | Started Slot History
+    | Realized Slot History
 
 
 type alias Block =
@@ -44,11 +55,15 @@ type Status
 
 
 type alias Work =
-    { id : String, title : String, link : Link, status : Status, blocks : List Block, version : Int }
+    { id : String, title : String, relation : Relation, status : Status, blocks : List Block, version : Int }
 
 
 type alias Fields =
     { title : String, link : Link, count : Int }
+
+
+type alias AppointmentFields =
+    { title : String, link : Maybe Link, count : Int }
 
 
 type alias Ref =
@@ -68,6 +83,14 @@ type Edit
 
 type alias Proposal =
     { id : String, revision : Int, edits : List Edit, nextId : Int }
+
+
+type alias Agenda =
+    { unavailable : Dict String (List Int)
+    , lunch : Dict String (List Int)
+    , proposals : Dict String Proposal
+    , nextId : Int
+    }
 
 
 type alias Model =
@@ -90,6 +113,8 @@ type alias Context =
 
 type Command
     = Apply Edit
+    | CreateAppointment AppointmentFields (Maybe Slot)
+    | UpdateAppointment Ref String (Maybe Link)
     | Realize Ref String
     | Finish Ref
     | DeleteBlock Ref String
@@ -113,7 +138,31 @@ maxTitleLength =
 
 empty : Model
 empty =
-    { works = Dict.empty, unavailable = Dict.empty, lunch = Dict.empty, proposals = Dict.empty, nextId = 1 }
+    withWorks Dict.empty emptyAgenda
+
+
+emptyAgenda : Agenda
+emptyAgenda =
+    { unavailable = Dict.empty, lunch = Dict.empty, proposals = Dict.empty, nextId = 1 }
+
+
+withWorks : Dict String Work -> Agenda -> Model
+withWorks works agenda =
+    Model works agenda.unavailable agenda.lunch agenda.proposals agenda.nextId
+
+
+toAgenda : Model -> Agenda
+toAgenda model =
+    Agenda model.unavailable model.lunch model.proposals model.nextId
+
+
+initBlocks : String -> Int -> Result String (List Block)
+initBlocks id count =
+    if count < 1 || count > 1000 then
+        Err "La actividad requiere entre 1 y 1000 bloques."
+
+    else
+        Ok (List.range 1 count |> List.map (\index -> Block (id ++ "-block-" ++ String.fromInt index) Unscheduled))
 
 
 linkId : Link -> String
@@ -147,7 +196,7 @@ remaining work =
     List.filter (\block -> block.state == Unscheduled) work.blocks |> List.length
 
 
-realized : Work -> List ( Slot, Snapshot )
+realized : Work -> List ( Slot, History )
 realized work =
     List.filterMap
         (\block ->
@@ -165,7 +214,7 @@ realized work =
 -- Finishing records that a slot started, never that Rolo marked it realized.
 
 
-started : Work -> List ( Slot, Snapshot )
+started : Work -> List ( Slot, History )
 started work =
     List.filterMap
         (\block ->
@@ -179,9 +228,37 @@ started work =
         work.blocks
 
 
-hasUnfinished : Link -> Model -> Bool
-hasUnfinished link model =
-    Dict.values model.works |> List.any (\work -> work.link == link && work.status == Open)
+workLink : Work -> Maybe Link
+workLink work =
+    case work.relation of
+        WorkRelation link ->
+            Just link
+
+        AppointmentRelation link ->
+            link
+
+
+isAppointment : Work -> Bool
+isAppointment work =
+    case work.relation of
+        AppointmentRelation _ ->
+            True
+
+        WorkRelation _ ->
+            False
+
+
+history : List Snapshot -> Work -> Maybe History
+history links work =
+    case workLink work of
+        Just link ->
+            links
+                |> List.filter (\snapshot -> snapshot.link == link)
+                |> List.head
+                |> Maybe.map (\snapshot -> History (Just link) snapshot.title snapshot.color)
+
+        Nothing ->
+            Just (History Nothing work.title AppointmentColor)
 
 
 blocked : Model -> WorkDate.Day -> List Int
@@ -301,10 +378,26 @@ applyRolo context command model =
         Apply edit ->
             applyEdits context [ edit ] model |> Result.andThen (validateFinal context)
 
+        CreateAppointment fields start ->
+            createWork context fields.title (AppointmentRelation fields.link) fields.count start model
+                |> Result.andThen (validateFinal context)
+
+        UpdateAppointment reference title link ->
+            changeWork reference
+                (\work ->
+                    if isAppointment work then
+                        rename title (AppointmentRelation link) work
+
+                    else
+                        Err "La actividad no es una cita."
+                )
+                model
+                |> Result.andThen (validateFinal context)
+
         Realize reference blockId ->
             changeWork reference
                 (\work ->
-                    case List.filter (\snapshot -> snapshot.link == work.link) context.links |> List.head of
+                    case history context.links work of
                         Nothing ->
                             Err "La relación del trabajo ya no existe."
 
@@ -329,7 +422,7 @@ applyRolo context command model =
         Finish reference ->
             changeWork reference
                 (\work ->
-                    case List.filter (\snapshot -> snapshot.link == work.link) context.links |> List.head of
+                    case history context.links work of
                         Nothing ->
                             Err "La relación del trabajo ya no existe."
 
@@ -695,11 +788,14 @@ applyEdits context edits model =
                 Just reference ->
                     case Dict.get reference.id model.works of
                         Just work ->
-                            if work.version == reference.version then
-                                Ok ()
+                            if context.actor == Dot && isAppointment work then
+                                Err "Las propuestas de Dot solo pueden modificar trabajos."
+
+                            else if work.version /= reference.version then
+                                Err "La propuesta quedó obsoleta: el trabajo cambió."
 
                             else
-                                Err "La propuesta quedó obsoleta: el trabajo cambió."
+                                Ok ()
 
                         Nothing ->
                             if reference.version == 1 && List.member reference.id createdIds then
@@ -792,17 +888,21 @@ applyEdit : Context -> Edit -> Model -> Result String Model
 applyEdit context edit model =
     case edit of
         Create fields ->
-            createWork context fields Nothing model
+            createWork context fields.title (WorkRelation fields.link) fields.count Nothing model
 
         CreateAt fields start ->
-            createWork context fields (Just start) model
+            createWork context fields.title (WorkRelation fields.link) fields.count (Just start) model
 
         Update reference title link ->
-            if String.isEmpty (String.trim title) || String.length title > maxTitleLength then
-                Err "El título requiere entre 1 y 30 caracteres."
+            changeWork reference
+                (\work ->
+                    if isAppointment work then
+                        Err "Edita la cita desde su formulario."
 
-            else
-                changeWork reference (\work -> Ok { work | title = String.trim title, link = link }) model
+                    else
+                        rename title (WorkRelation link) work
+                )
+                model
 
         Schedule reference start ->
             changeWork reference (scheduleWork context model start) model
@@ -881,8 +981,17 @@ applyEdit context edit model =
                             }
 
 
-createWork : Context -> Fields -> Maybe Slot -> Model -> Result String Model
-createWork context fields start model =
+rename : String -> Relation -> Work -> Result String Work
+rename title relation work =
+    if String.isEmpty (String.trim title) || (title /= work.title && String.length title > maxTitleLength) then
+        Err "El título requiere entre 1 y 30 caracteres."
+
+    else
+        Ok { work | title = String.trim title, relation = relation }
+
+
+createWork : Context -> String -> Relation -> Int -> Maybe Slot -> Model -> Result String Model
+createWork context title relation count start model =
     let
         id =
             "work-" ++ String.fromInt model.nextId
@@ -890,24 +999,26 @@ createWork context fields start model =
     if Dict.member id model.works then
         Err "El identificador del nuevo trabajo ya existe."
 
-    else if String.isEmpty (String.trim fields.title) || String.length fields.title > maxTitleLength || fields.count < 1 || fields.count > 1000 then
-        Err "El trabajo requiere título (hasta 30 caracteres) y entre 1 y 1000 bloques."
+    else if String.isEmpty (String.trim title) || String.length title > maxTitleLength then
+        Err "El título requiere entre 1 y 30 caracteres."
 
     else
-        let
-            work =
-                { id = id, title = String.trim fields.title, link = fields.link, status = Open, blocks = List.range 1 fields.count |> List.map (\index -> { id = id ++ "-block-" ++ String.fromInt index, state = Unscheduled }), version = 1 }
+        initBlocks id count
+            |> Result.andThen
+                (\blocks ->
+                    let
+                        work =
+                            Work id (String.trim title) relation Open blocks 1
+                    in
+                    case start of
+                        Nothing ->
+                            Ok work
 
-            planned =
-                case start of
-                    Nothing ->
-                        Ok work
-
-                    Just slot ->
-                        scheduleWork context model slot work
-        in
-        -- Insert only after scheduling succeeds: an unavailable start creates nothing.
-        planned |> Result.map (\updated -> { model | works = Dict.insert id updated model.works, nextId = model.nextId + 1 })
+                        Just slot ->
+                            scheduleWork context model slot work
+                )
+            -- Insert only after scheduling succeeds: an unavailable start creates nothing.
+            |> Result.map (\updated -> { model | works = Dict.insert id updated model.works, nextId = model.nextId + 1 })
 
 
 scheduleWork : Context -> Model -> Slot -> Work -> Result String Work
@@ -966,7 +1077,7 @@ moveState slot state =
 
 validateLinks : Context -> Model -> Result String Model
 validateLinks context model =
-    if Dict.values model.works |> List.any (\work -> work.status == Open && not (List.any (\snapshot -> snapshot.link == work.link) context.links)) then
+    if Dict.values model.works |> List.any (\work -> work.status == Open && history context.links work == Nothing) then
         Err "Cada trabajo abierto necesita una oportunidad o proceso existente."
 
     else
@@ -1197,8 +1308,12 @@ validate context model =
         unique values =
             Set.size (Set.fromList values) == List.length values
 
-        sequence id =
-            String.split "-" id |> List.reverse |> List.head |> Maybe.andThen String.toInt |> Maybe.withDefault 0
+        sequence prefix id =
+            if String.startsWith prefix id then
+                String.dropLeft (String.length prefix) id |> String.toInt |> Maybe.withDefault 0
+
+            else
+                0
 
         reserved proposal =
             proposal.nextId
@@ -1217,7 +1332,7 @@ validate context model =
                 && List.all (\proposal -> proposal.nextId > 0 && proposal.revision >= 0 && not (List.isEmpty proposal.edits) && List.length proposal.edits <= 100) (Dict.values model.proposals)
 
         maxSequence =
-            List.maximum (List.map sequence (workIds ++ proposalIds) ++ List.map reserved (Dict.values model.proposals)) |> Maybe.withDefault 0
+            List.maximum (List.map (sequence "work-") workIds ++ List.map (sequence "proposal-") proposalIds ++ List.map reserved (Dict.values model.proposals)) |> Maybe.withDefault 0
 
         nextFree =
             model.nextId > maxSequence

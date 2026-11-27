@@ -22,14 +22,15 @@ Seguimiento permite a Rolo organizar sus compromisos, planear su tiempo y colabo
 
 - **Oportunidades y responsabilidades:** Iniciativas de proyectos o áreas de responsabilidad que requieren tareas o trabajos.
 - **Procesos:** organizan actividades mediante plantillas
-- **Pendientes:** Tareas asignados a Rolo, Dot u otros; pueden vincularse a una oportunidad, responsabilidad o proceso, o permanecer sin relación.
-- **Trabajo Profundo:** Tareas que requieren concentración (trabajo profundo) las cuales se agendan. Se lleva seguimiento exclusiva para Rolo. Cada trabajo debe estar ligada a una sola oportunidad, responsabilidad o proceso y se programa en bloques de 20 minutos de trabajo con 10 de descanso.
+- **Pendientes:** Actividades en modalidad simple asignadas a Rolo, Dot u otros; pueden vincularse a una oportunidad, responsabilidad o proceso, o permanecer sin relación.
+- **Trabajo Profundo:** Actividades en modalidad de trabajo exclusivo para Rolo que requieren concentración y se agendan en bloques de 30 minutos (20 de trabajo y 10 de descanso). Cada trabajo exige vínculo obligatorio con una oportunidad, responsabilidad o proceso.
+- **Citas:** Actividades independientes en la agenda de Rolo con vínculo opcional (pueden crearse con relación a oportunidad, responsabilidad o proceso, o sin vínculo). Agendar un trabajo modifica sus bloques, no crea una cita aparte.
 
-Pendientes y trabajos son registros distintos que pueden convertirse uno en otro sin perder su contexto, requisitos ni origen exacto de proceso.
+Pendientes, trabajos, citas y separadores viven en una sola colección (`Board.activities`) bajo el registro `Actividad` con ID estable. Convertir un pendiente en trabajo o volverlo a simple conserva el mismo ID, su vínculo, su origen de plantilla y sus requisitos; pasar a trabajo exige vínculo si falta y volver a simple retira sus bloques.
 
-Los pendientes y las tareas pueden tener como requisito la realización previa de otras tareas o pendientes.
+Los pendientes y trabajos pueden tener como requisito la realización previa de otras actividades (referenciadas por ID estable). El avance de un proceso cuenta una vez cada actividad vinculada —no por bloque ni por vista— y cualquier pendiente, trabajo o cita vinculada que siga abierta impide cerrar el proceso.
 
-Al terminar trabajos, y mientras no sean eliminados, permanecen en el calendario en los bloques anteriores y libera bloques agendados para el futuro.
+Al terminar trabajos, y mientras no sean eliminados, conservan los bloques ya empezados como historial sin declararlos realizados y liberan los bloques futuros o pendientes de agendar. Realizar un bloque no termina el trabajo.
 
 Box permite apartar pendientes y oportunidades/responsabilidades conservando sus datos y recuperarlos después.
 
@@ -56,8 +57,8 @@ Diferentes secciones para facilitar visualización y administración.
 
 1. Sección de oportunidades y responsabilidades en Mapa 5×5 con escala X = Facilidad y Y = Impacto. Y con filtros según enfoque (Ventex/Contratista), Estado (Vigente, Completados, Descartados, Box) y Tipo (Oportunidad o Responsabilidad).
 2. Ciertos procesos (actualmente solo Nueva OTI y Entregas) para seguimiento a tareas.
-3. Pendientes y tareas en paneles por responsable (Rolo, Trabajos, Dot y Otros)
-3. Calendario de trabajos -
+3. Pendientes, trabajos y citas en tres columnas alineadas (`Rolo`, `Trabajos y citas`, `Dot/Otros`) con filtro de estado compartido (`Activos`, `Completados`, `Descartados`, `Box`).
+4. Calendario de Trabajo Profundo y citas (vistas Semana de 6 días por defecto y Mes).
 
 Acceso rápido con desde el tablero con Ctrl+T o Ctrl+A añade un pendiente, Ctrl+O una oportunidad y
 Ctrl+R un proceso.
@@ -162,11 +163,11 @@ se conserva en `../Seguimiento/`.
 
 ## Trabajo Profundo y API para agentes LLM
 
-El tablero incorpora cuatro secciones colapsables y Box dentro de pendientes y oportunidades/responsabilidades. Trabajo Profundo reserva bloques de Rolo (20 minutos de trabajo y 10 de descanso), con relación obligatoria, calendario de día/seis días/mes/año e historial realizado. Los pendientes admiten relación opcional. [Acuerdos](docs/plan_context/trabajo-profundo.md) y [diseño implementado](docs/plan_context/trabajo-profundo-diseno.md).
+El tablero incorpora cuatro secciones colapsables y Box dentro de pendientes y oportunidades/responsabilidades. Trabajo Profundo reserva bloques de Rolo (20 minutos de trabajo y 10 de descanso), con relación obligatoria para trabajos y opcional para citas, calendario en vista de seis días por defecto y mensual, e historial realizado. Los pendientes admiten relación opcional. [Acuerdos](docs/plan_context/trabajo-profundo.md) y [diseño implementado](docs/plan_context/trabajo-profundo-diseno.md).
 
-El calendario ocupa el ancho completo con los trabajos por agendar arriba. La ventana se adapta a uno, tres o seis días; cada bloque tiene un menú ▾ en su renglón. Un clic en una celda libre abre el alta en ese horario; el botón «X» activa el bloqueo de horarios hasta desactivarlo. El formulario de relación nueva aparece al elegir «Crear nueva…». En pendientes, enviar a Box está junto a la casilla de completar.
+El calendario ocupa el ancho completo; cada bloque tiene un menú ▾ en su renglón. Un clic en una celda libre abre el alta en ese horario para crear un trabajo o una cita; el botón «X» activa el bloqueo de horarios hasta desactivarlo. El formulario de relación nueva aparece al elegir «Crear nueva…». En pendientes, enviar a Box está junto a la casilla de completar.
 
-La [guía de la API](docs/API_LLM.md) documenta POST RPC experimental como Dot: consultar el tablero, crear pendientes, procesos y oportunidades/responsabilidades, completar pendientes y sugerir completado. Añade consulta `trabajo-profundo` y escritura `proponer-trabajo`: Dot propone un conjunto; solo Rolo acepta/rechaza y confirma la agenda. Las claves API son independientes del navegador; escritura también permite lectura.
+La [guía de la API](docs/API_LLM.md) documenta POST RPC experimental como Dot: consultar el tablero, crear pendientes, procesos y oportunidades/responsabilidades, completar pendientes y sugerir completado. Añade consulta `trabajo-profundo` (con campo `modalidad`: `trabajo` o `cita`, y `relacion: null` en citas sin vínculo) y escritura `proponer-trabajo`: Dot propone cambios únicamente sobre trabajos; solo Rolo acepta/rechaza y confirma la agenda, y administra citas. Las claves API son independientes del navegador; escritura también permite lectura.
 
 HTTP `202` solo reconoce recepción, no guardado ni aprobación. Tras pérdida de respuesta o conflicto, consultar; reintentar con la revisión/versión original, sin renovarlas automáticamente. Si persiste la incertidumbre, avisar. El acuse de altas y propuestas lleva `id:null`; una propuesta almacenada tiene su propio ID de dominio y reserva IDs para su proyección, sin constituir un historial de solicitudes HTTP.
 
@@ -370,38 +371,34 @@ respaldo compatible. El archivo local disponible es una instantánea del 14 de
 octubre de 2026, no una lectura del sitio actual.
 
 El backend acepta `seguimiento-d1-backup`, versión 1, y
-`seguimiento-lamdera-backup`, versiones 2, 3, 4, 5 y 6, hasta 5 MB. Comprueba todas las tablas
-y filas antes de modificar el estado.
-Solo permite importar sobre un tablero vacío y sin historial previo; no reemplaza
-datos existentes. Se conservan identificadores, versiones, fechas, posiciones,
-filas eliminadas, evidencia, cierre personal y resumen anterior de los procesos.
+`seguimiento-lamdera-backup`, versiones 2 a 9, hasta 5 MB. Comprueba todas las tablas
+y filas antes de modificar el estado y pide confirmación explícita antes de reemplazar
+el tablero completo (incluidos tableros ya poblados), manteniendo monótonos `revision`,
+`pendingOrderRevision` y `nextId`. Se conservan identificadores, versiones, fechas,
+posiciones, filas eliminadas, evidencia, cierre personal y resumen anterior de los procesos.
 Las tablas antiguas `checks` y `process_snapshots` se guardan como archivo histórico
 en el backend, no se convierten en tareas activas duplicadas.
 
-«Descargar respaldo» exporta las tablas, incluido ese archivo histórico,
-en el formato Lamdera versión 6. Añade `work_plan` y `pending_links`, conservando propuestas, bloqueos por fecha e historial realizado. Mantiene la ubicación de Box y el tipo, posición, aprobación y
-confirmación de cumplimiento de cada pendiente, su vínculo con una actividad,
-el cumplimiento por responsable de cada tarea, las notas y estado de cada proceso,
-el estado y sugerencias de completado del mapa, y el siguiente identificador,
-incluso después de borrar filas. La importación valida que los vínculos existan,
-no estén duplicados y concuerden con los responsables y cumplimientos. Los formatos
-anteriores se importan sin vínculos y su cumplimiento único se aplica a los
-responsables de la plantilla actual. No es
-un archivo para restaurar directamente en la aplicación JavaScript anterior.
+«Descargar» exporta el tablero completo en el formato Lamdera **versión 9** (`activities`,
+`agenda`, `activity`, `opportunities`, `processes`, `process_templates` y archivo histórico).
+La importación normal de respaldos v1–v8 incorpora sus pendientes y trabajos al modelo nuevo
+sin eliminarlos; el borrado selectivo puntual de actividades heredadas solo ocurre de forma
+explícita mediante `scripts/MigrateActivities.elm` (`Backup.migrateLegacy`), nunca al iniciar
+la aplicación ni al importar o restaurar un respaldo v9. No es un archivo para restaurar
+directamente en la aplicación JavaScript anterior.
 No incluye claves, sesiones ni avisos de revisión de oportunidades o casillas de
 procesos; esos avisos se consideran ya revisados al importar. Sí conserva el flujo
 de aprobación de pendientes. Los pendientes completados de respaldos v1/v2 pasan
 a «Completados» sin atribuirles un autor desconocido; los procesos antiguos se
-consideran activos. Los motivos N/A antiguos se
-descartan al importar y no se exportan. No se importaron los datos
-del respaldo anterior; se conserva únicamente como referencia y recuperación
-opcional si el usuario decide utilizarlo más adelante.
+consideran activos. Los motivos N/A antiguos se descartan al importar y no se exportan.
 
-El respaldo JSON que descarga el tablero es distinto del snapshot completo del
-backend local. Sirve para importar los registros compatibles mediante la interfaz;
-no debe copiarse a `.lamdera-bem-dev`. Los scripts de respaldo y restauración
-descritos arriba conservan el snapshot completo. Para otro entorno o ante cambios
-de tipos, conserva también una exportación JSON desde «Descargar respaldo».
+El respaldo JSON que descarga el tablero es distinto del snapshot binario completo del
+backend local (`elm-stuff/lamdera/.lamdera-bem-dev`). El archivo JSON v9 sirve para
+exportar e importar los registros compatibles entre entornos o esquemas mediante «Importar»;
+no debe copiarse a `.lamdera-bem-dev`. Los scripts `npm run backup` y `npm run restore`
+conservan y restauran el snapshot binario del mismo esquema de tipos, pero **no migran tipos**
+entre versiones del modelo persistido. Antes de cambiar de esquema local, exporta siempre un
+respaldo JSON y conserva una copia privada recuperable junto con el código anterior compatible.
 
 
 No se añadieron paquetes para el tablero: `elm/file` y `elm/time` ya estaban
@@ -631,6 +628,48 @@ El nuevo `lamdera check` se detuvo en HTTP525 al consultar producción, antes de
 comprobar autenticación; el anterior había registrado `No CLI auth`.
 No es una validación completa de entrega. La última versión comprobada fue V5. No se publicó, no se activaron datos reales y no se
 verificó todavía un respaldo recuperable de la nube.
+
+## Candidata V7: respaldo con reemplazo, rediseño compacto, atajos Emacs y procesos con plantillas editables (sin publicar)
+
+La ronda de noviembre de 2026 incorpora sobre V6:
+
+- **Importación desde respaldo sobre tableros con datos:** valida archivo (≤ 5 MB y decodificación completa), muestra diálogo de confirmación con resumen de registros y notificación final con botón OK; reemplaza el tablero atómicamente conservando `revision`, `pendingOrderRevision` y `nextId` monótonos.
+- **Validación por defecto en Oportunidades y Responsabilidades:** las creadas por Rolo nacen validadas (`proposed = False`, `Reviewed`) y las de Dot nacen por validar (`proposed = True`, `NeedsReview UserOne`). Solo Rolo puede validar/confirmar, incluido clic directo en `!` sobre la etiqueta del mapa.
+- **Rediseño compacto con Iosevka y mapa XY dinámico:** tipografía monoespaciada (`Iosevka` / variantes locales) en la interfaz y proporcional para notas/cuadros de texto; mapa 5×5 con cuadrícula CSS real cuya altura parte del mínimo de un elemento y crece solo al apilarse etiquetas.
+- **Navegación estilo Emacs:** `n`/`p` cambian la sección enfocada cuando las secciones están cerradas; `Tab` abre la sección enfocada; `Shift+Tab` colapsa y vuelve a la lista de secciones; `Alt+n`/`Alt+p` recorren ítems; `Alt+f`/`Alt+b` cambian columnas; `Ctrl+o` crea pendiente; `Enter` edita o selecciona; `Ctrl+c Ctrl+c` completa el elemento enfocado; `Ctrl+a`/`Ctrl+e`/`Ctrl+k` en campos de texto (`public/keyboard.js`).
+- **Procesos simplificados, plantillas editables y filtrado unificado:** los procesos se listan por fecha de inicio/creación con avance dinámico `(completadas/total)`, selección que filtra Pendientes y Trabajo Profundo (preseleccionando el proceso al crear nuevos elementos), y acciones Completar / Borrar para Rolo (borrar un proceso completado depura también sus pendientes y trabajos vinculados). Las plantillas (`Nueva OTI` y `Entregas` como base inicial editable) permiten a Rolo definir pendientes, responsables y secuencia (`requires`), que se materializan automáticamente como pendientes vinculados y requisitos previos en `board.activity.requirements` al crear un proceso.
+- **Respaldo v8 y migración Evergreen V6→V7:** el respaldo exporta plantillas y procesos simplificados y admite archivos D1 v1 y Lamdera v2–v7. La importación de esos archivos y la migración conservan los registros de procesos y sus pendientes y trabajos vinculados cuando existen, pero omiten el detalle que se guardaba dentro de cada proceso antiguo: notas, evidencia, aplicabilidad, cumplimiento por responsable, avisos de revisión, cierre personal y resumen anterior. No crean pendientes para esos pasos. Conserva el respaldo original si necesitas consultar ese detalle.
+
+### Checklist de promoción (tras aprobar Revisión 3)
+
+La promoción está en pausa; la revisión actual es solo en desarrollo local.
+
+1. Desde el tablero de producción local actual, descargar un respaldo JSON («Descargar respaldo»).
+2. Detener producción local y ejecutar `npm run backup`.
+3. Verificar `lamdera check` autenticado (`lamdera login` si falta).
+4. Integrar `dev` en `main` en el repositorio principal y comprobar producción local (importando el respaldo JSON en V7 si el snapshot local anterior tenía tipos V6).
+5. Solo tras validar en producción local, publicar a Lamdera nube (`lamdera deploy`) con respaldo previo de la nube.
+
+## Candidata Etapa 7 (en copia aislada, sin publicar): actividades con ID estable, citas, vistas compactas y migración selectiva
+
+Esta candidata evoluciona el tablero local en una copia aislada (sin commits, sin Evergreen, sin promoción a `main` ni despliegue):
+
+- **Modelo unificado (`src/Domain.elm`, `src/WorkPlan.elm`, `src/BoardStore.elm`, `src/Activity.elm`):** sustituye las colecciones separadas de pendientes y trabajos por `Board.activities : Dict String Actividad`, manteniendo `schedule` para disponibilidad, comida, propuestas y contador de agenda. Cada `Actividad` conserva ID estable, título, responsable, versión, origen, orden, ubicación y estado, con modalidad `Simple (Maybe Link) | Trabajo Link (List Block) | Cita (Maybe Link) (List Block) | Separador`. Convertir simple ↔ trabajo conserva el mismo ID, vínculo, origen de plantilla y requisitos; pasar a trabajo exige vínculo si falta y volver a simple retira sus bloques. El avance de un proceso cuenta una vez por actividad vinculada (incluidas citas con vínculo) y cualquier actividad vinculada abierta bloquea el cierre del proceso.
+- **Vistas compactas, tres columnas alineadas y citas (`src/Pending.elm`, `src/DeepWork.elm`, `src/ActivityUi.elm`, `src/Dashboard.elm`, `src/Calendar.elm`, `src/styles.css`):**
+  - Barra superior unificada: filtro de estado enmarcado a la izquierda (`Activos`, `Completados`, `Descartados`, `Box`) aplicado a las tres columnas a la vez, y altas a la derecha (`Nuevo trabajo`, `Añadir pendiente`, `Añadir separador`). Las tres columnas (`Rolo`, `Trabajos y citas`, `Dot/Otros`) usan contenedores `<div>` homologados (`role="region"` e `inert` al guardar en la columna central) con encabezados alineados.
+  - Foco diferido al siguiente `animationFrame` sobre `#pending-content` al abrir «Añadir pendiente» por botón o atajo `Ctrl+O` (incluso con el acordeón cerrado). Se retiraron el pie de atajos/Lamdera y las leyendas redundantes «Pendientes · N por resolver» y «N abiertos».
+  - Filas en una sola línea con botón `R/C` («Requisitos / convertir») al final, estado de bloqueo únicamente en tooltip al pasar el cursor (`Bloqueado por: …`, sin repetir el título ni agregar líneas extra), indicadores de agendado (`●` total, `◐` parcial, `○` sin agendar), botones cortos (`↗`, `▦`, `Ed`, `✓`, `R/C`) y «Mover posiciones» trasladado al editor de trabajo. El editor de pendientes incluye `R` y estado de aprobación, permitiendo aprobar únicamente al usuario designado.
+  - Calendario simplificado a **Semana · 6 días** por defecto y **Mes** (sin vistas Día ni Año). Alta, edición y filtrado («Sin vínculo» y por oportunidad/proceso) de citas con o sin vínculo, diferenciadas visualmente con etiqueta `Cita` y acento propio en claro y oscuro.
+- **Respaldo JSON v9 y API (`src/Backup.elm`, `src/ActivityCodec.elm`, `src/WorkCodec.elm`, `src/BoardApi.elm`, `src/WorkApi.elm`, `docs/API_LLM.md`):** exporta JSON v9 con `activities`, `agenda`, `activity` (requisitos por ID estable y orden manual), oportunidades, procesos y plantillas; mantiene lectura retrocompatible de D1 v1 y Lamdera v2–v8. La API expone `modalidad`, `relacion: null` en citas sin vínculo y `actividadesVinculadas` en procesos sin ampliar permisos de Dot.
+- **Alcance exacto de la migración selectiva (`scripts/MigrateActivities.elm` / `Backup.migrateLegacy`):**
+  - Es una herramienta Elm independiente de una sola ejecución que lee un JSON anterior (v1–v8) sin modificar el archivo original ni conectarse al tablero y genera `seguimiento-migrado-v9.json`.
+  - **Conserva íntegros:** todas las oportunidades y responsabilidades (IDs, campos, estados, revisiones, ubicación y coordenadas), procesos existentes, plantillas editables, disponibilidad/comida, revisiones del tablero y contadores (`nextId`).
+  - **Inicia vacíos:** todos los pendientes y trabajos anteriores (sin importar estado o ubicación), junto con sus bloques, propuestas, requisitos, vínculos y orden manual, **sin regenerar** pendientes de procesos existentes ni reiniciar el tablero completo.
+  - **Idempotencia y seguridad:** rechaza cualquier respaldo v9 o posterior para evitar que el borrado se repita al restaurar o reiniciar. La importación normal en la aplicación nunca ejecuta este borrado.
+- **Recuperación y precaución con el snapshot local:**
+  - El formato persistido (`BackendModel`) cambió. **No arranques esta candidata encima de un snapshot local `.lamdera-bem-dev` de una versión anterior ni uses `npm run restore` como migración de tipos.**
+  - Antes de aplicar cualquier cambio al tablero real (solo con autorización explícita de Rolo): 1) descarga un respaldo JSON desde el tablero en uso y guárdalo en un lugar privado; 2) detén el tablero en uso y ejecuta `npm run backup` verificando que la copia privada y el código anterior compatible sean recuperables; 3) al aplicar en un entorno nuevo/limpio, importa el JSON migrado y coteja por ID y contenido que todas las oportunidades y responsabilidades coincidan y que pendientes y trabajos inicien vacíos. Para revertir, cierra el servidor nuevo y arranca en otra carpeta privada el código anterior compatible con su snapshot original (`respaldos/`) o su respaldo JSON original.
+- **Estado de comprobación local y límites:** compilaron `src/Frontend.elm`, `src/Backend.elm`, `src/RPC.elm` y `scripts/MigrateActivities.elm`, y se regeneró `public/styles.css`. Se verificaron con Playwright (Chromium, claro y oscuro, datos ficticios en copia aislada): foco de alta por atajo y botón, tres columnas y encabezados alineados, cuatro estados simultáneos y selector `Dot`/`Otros`, editor de pendientes con `R` y aprobación restringida a quien corresponda (probado como Rolo y como Dot), recorrido completo simple → trabajo (3 bloques, 2 agendados) → proceso bloqueado → vuelta a simple conservando ID/vínculo/origen/requisito, trabajo sin agendar, movimiento numérico desde editor, citas con y sin vínculo (alta desde formulario y celda, edición, filtros y bloqueo de cierre de proceso) y exportación/restauración íntegra de respaldo v9. Quedan abiertos la revisión y aprobación de Rolo, la decisión de aplicación real y cualquier paso de Evergreen (`/_i`, `lamdera check`, commits, push o despliegue).
 
 ## Auditoría de dependencias
 

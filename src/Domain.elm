@@ -1,7 +1,7 @@
 module Domain exposing (..)
 
 import Dict exposing (Dict)
-import WorkPlan
+import WorkPlan as W
 
 
 type User
@@ -12,11 +12,6 @@ type User
 type Review
     = Reviewed
     | NeedsReview User
-
-
-type Checkbox
-    = ApplicabilityBox
-    | CompletionBox Owner
 
 
 type Category
@@ -46,21 +41,6 @@ type Rating
     | Three
     | Four
     | Five
-
-
-type ProcessKind
-    = NewOti
-    | Deliveries
-
-
-type Applicability
-    = Applicable
-    | NotApplicable
-
-
-type Closure
-    = Open
-    | PersonallyClosed String
 
 
 type ProcessStatus
@@ -181,64 +161,86 @@ type alias Pending =
     }
 
 
-type alias ProcessFields =
-    { client : String, kind : ProcessKind, startDate : String, context : String }
-
-
-type alias OwnerState =
-    { owner : Owner
-    , completion : Completion
-    , review : Review
-    }
-
-
-type alias TaskState =
-    { applicability : Applicability
-    , completions : List OwnerState
-    , evidence : Maybe String
-    , notes : String
-    , applicabilityReview : Review
-    }
-
-
-type alias Process =
+-- Pending and work views project from the same persisted record.
+type alias Actividad =
     { id : String
-    , fields : ProcessFields
-    , status : ProcessStatus
-    , states : Dict String TaskState
-    , closure : Closure
-    , legacySummary : String
-    , templateVersion : Int
+    , title : String
+    , owner : Owner
+    , modalidad : Modalidad
+    , status : PendingStatus
+    , deleted : Bool
+    , version : Int
+    , createdAt : String
+    , updatedAt : String
+    , position : Int
+    , origin : PendingOrigin
+    , location : Location
+    }
+
+
+type Modalidad
+    = Simple (Maybe W.Link)
+    | Trabajo W.Link (List W.Block)
+    | Cita (Maybe W.Link) (List W.Block)
+    | Separador
+
+
+type alias TemplateTask =
+    { id : String
+    , title : String
+    , owner : Owner
+    , requires : List String
+    }
+
+
+type alias ProcessTemplateFields =
+    { name : String
+    , tasks : List TemplateTask
+    }
+
+
+type alias ProcessTemplate =
+    { id : String
+    , name : String
+    , tasks : List TemplateTask
     , version : Int
     , createdAt : String
     , updatedAt : String
     }
 
 
-type alias Task =
+type alias ProcessFields =
+    { client : String
+    , templateId : String
+    , startDate : String
+    , context : String
+    }
+
+
+type alias Process =
     { id : String
-    , label : String
-    , detail : String
-    , owner : List Owner
-    , allowNotApplicable : Bool
-    , condition : String
+    , fields : ProcessFields
+    , templateName : String
+    , status : ProcessStatus
+    , version : Int
+    , createdAt : String
+    , updatedAt : String
     }
 
 
 
--- A dependency names the record, never its mutable title. Conversion redirects
--- both ends of these edges in the same board transaction.
+-- A dependency names the same record in either modality.
 
 
 type ActivityFilter
     = AllActivities
     | OpportunityFilter String
+    | ProcessFilter String
     | UnlinkedPending
 
 
 type ActivityRef
-    = PendingRef String
-    | WorkRef String
+    = ActivityRef String
 
 
 type alias Requirement =
@@ -246,7 +248,7 @@ type alias Requirement =
 
 
 type alias Reservation =
-    { workId : String, blockId : String, slot : WorkPlan.Slot }
+    { workId : String, blockId : String, slot : W.Slot }
 
 
 type alias Impact =
@@ -260,20 +262,19 @@ type ActivityTarget
 
 type alias ActivityState =
     { requirements : List Requirement
-    , workOrigins : Dict String PendingOrigin
     , workOrder : List String
     }
 
 
 type alias Board =
     { opportunities : Dict String Opportunity
-    , pending : Dict String Pending
+    , activities : Dict String Actividad
     , processes : Dict String Process
+    , processTemplates : Dict String ProcessTemplate
     , nextId : Int
     , revision : Int
     , pendingOrderRevision : Int
-    , workPlan : WorkPlan.Model
-    , pendingLinks : Dict String WorkPlan.Link
+    , schedule : W.Agenda
     , activity : ActivityState
     }
 
@@ -284,13 +285,6 @@ type alias Board =
 
 type alias Archive =
     { checks : String, snapshots : String }
-
-
-type TaskChange
-    = SetCompletion Owner Completion
-    | ExcludeTask
-    | RestoreTask
-    | Acknowledge Checkbox
 
 
 type Change
@@ -314,12 +308,10 @@ type Change
     | PurgeCompleted Owner Ref
     | PurgeSeparator Ref
     | CreateProcess ProcessFields
-    | SendToPending Ref String
-    | WithdrawPending Ref String
-    | ChangeTask Ref String TaskChange
     | CompleteProcess Ref
     | PurgeProcess Ref
-    | SaveTaskNotes Ref String String
+    | SaveProcessTemplate Target ProcessTemplateFields
+    | DeleteProcessTemplate Ref
     | BoxOpportunity Ref
     | BoxPending Ref
     | ReactivateOpportunity Ref
@@ -327,12 +319,12 @@ type Change
     | ReactivateAll Int
     | ReactivatePendingBox Int
     | ReactivateOpportunityBox Int
-    | WorkChange WorkPlan.Command
-    | SetPendingLink Ref (Maybe WorkPlan.Link)
-    | SaveLinkedPending Target PendingFields PendingMove CompletionEdit (Maybe WorkPlan.Link)
+    | WorkChange W.Command
+    | SetPendingLink Ref (Maybe W.Link)
+    | SaveLinkedPending Target PendingFields PendingMove CompletionEdit (Maybe W.Link)
     | SaveRelatedPending Target PendingFields PendingMove CompletionEdit OpportunityFields
     | SetRequirements Int ActivityTarget (List ActivityRef)
-    | ConvertToWork Int Ref WorkPlan.Fields
+    | ConvertToWork Int Ref W.Link Int
     | ConvertToPending Int Ref
     | MoveWork Int Ref Int
     | ConfirmImpact Int Impact Change
@@ -341,14 +333,14 @@ type Change
 empty : Board
 empty =
     { opportunities = Dict.empty
-    , pending = Dict.empty
+    , activities = Dict.empty
     , processes = Dict.empty
+    , processTemplates = defaultTemplates
     , nextId = 1
     , revision = 0
     , pendingOrderRevision = 0
-    , workPlan = WorkPlan.empty
-    , pendingLinks = Dict.empty
-    , activity = { requirements = [], workOrigins = Dict.empty, workOrder = [] }
+    , schedule = W.emptyAgenda
+    , activity = { requirements = [], workOrder = [] }
     }
 
 
@@ -457,14 +449,14 @@ pendingIsComplete content =
 
 orderedPending : Owner -> Board -> List Pending
 orderedPending owner board =
-    Dict.values board.pending
+    Dict.values (pendings board)
         |> List.filter (\item -> not item.deleted && (item.location == InBox || not (pendingIsComplete item.fields.content)) && item.fields.owner == owner)
         |> List.sortBy (\item -> ( item.position, item.createdAt, item.id ))
 
 
 completedPending : Owner -> Board -> List Pending
 completedPending owner board =
-    Dict.values board.pending
+    Dict.values (pendings board)
         |> List.filter (\item -> item.location == OnBoard && not item.deleted && pendingIsComplete item.fields.content && item.fields.owner == owner)
         |> List.sortBy (\item -> ( item.updatedAt, item.id ))
         |> List.reverse
@@ -564,184 +556,311 @@ ownerLabel value =
             "Otros"
 
 
-processLabel : ProcessKind -> String
-processLabel value =
-    case value of
-        NewOti ->
-            "Nueva OTI"
-
-        Deliveries ->
-            "Entregas"
+newOtiTemplateId : String
+newOtiTemplateId =
+    "tpl-nueva-oti"
 
 
-
--- Keep template order, but never create two controls for the same responsible party.
-
-
-taskOwners : Task -> List Owner
-taskOwners task =
-    List.filter (\owner -> List.member owner task.owner) [ Rolando, Dot, Others ]
+deliveriesTemplateId : String
+deliveriesTemplateId =
+    "tpl-entregas"
 
 
-initialTaskState : Task -> TaskState
-initialTaskState task =
-    { applicability = Applicable
-    , completions = List.map (\owner -> OwnerState owner Todo Reviewed) (taskOwners task)
-    , evidence = Nothing
-    , notes = ""
-    , applicabilityReview = Reviewed
+defaultTemplateTime : String
+defaultTemplateTime =
+    "2026-01-01T00:00:00.000Z"
+
+
+-- Initial editable templates seeded on empty boards, migrations and v1-v7 imports.
+
+
+defaultTemplates : Dict String ProcessTemplate
+defaultTemplates =
+    Dict.fromList
+        [ ( newOtiTemplateId
+          , { id = newOtiTemplateId
+            , name = "Nueva OTI"
+            , tasks =
+                [ { id = "oti-01", title = "Comparar OC y cotización", owner = Dot, requires = [] }
+                , { id = "oti-02", title = "Resolver diferencias", owner = Rolando, requires = [ "oti-01" ] }
+                , { id = "oti-03", title = "Crear OTI en Ventex", owner = Rolando, requires = [ "oti-02" ] }
+                , { id = "oti-04", title = "Cotejar OTI", owner = Dot, requires = [ "oti-03" ] }
+                , { id = "oti-05", title = "Preparar acuse de OC", owner = Dot, requires = [ "oti-04" ] }
+                , { id = "oti-06", title = "Enviar acuse", owner = Rolando, requires = [ "oti-05" ] }
+                , { id = "oti-07", title = "Confirmar equipo de Asana", owner = Rolando, requires = [ "oti-04" ] }
+                , { id = "oti-08", title = "Crear proyecto de Asana", owner = Dot, requires = [ "oti-07" ] }
+                , { id = "oti-09", title = "Aportar documentos faltantes", owner = Rolando, requires = [ "oti-08" ] }
+                , { id = "oti-10", title = "Organizar expediente", owner = Dot, requires = [ "oti-09" ] }
+                , { id = "oti-11", title = "Confirmar datos de venta", owner = Rolando, requires = [ "oti-10" ] }
+                , { id = "oti-12", title = "Preparar JSON de ventas", owner = Dot, requires = [ "oti-11" ] }
+                , { id = "oti-13", title = "Solicitar factura de anticipo", owner = Dot, requires = [ "oti-04" ] }
+                , { id = "oti-14", title = "Preparar solicitud REPSE", owner = Dot, requires = [ "oti-04" ] }
+                , { id = "oti-15", title = "Enviar solicitud REPSE", owner = Rolando, requires = [ "oti-14" ] }
+                , { id = "oti-16", title = "Proporcionar REPSE", owner = Others, requires = [ "oti-15" ] }
+                , { id = "oti-17", title = "Verificar y guardar REPSE", owner = Dot, requires = [ "oti-16" ] }
+                ]
+            , version = 1
+            , createdAt = defaultTemplateTime
+            , updatedAt = defaultTemplateTime
+            }
+          )
+        , ( deliveriesTemplateId
+          , { id = deliveriesTemplateId
+            , name = "Entregas"
+            , tasks =
+                [ { id = "entrega-01-otros", title = "Materiales Disponibles (Otros)", owner = Others, requires = [] }
+                , { id = "entrega-01-dot", title = "Materiales Disponibles (Dot)", owner = Dot, requires = [ "entrega-01-otros" ] }
+                , { id = "entrega-01-rolo", title = "Materiales Disponibles (Rolo)", owner = Rolando, requires = [ "entrega-01-dot" ] }
+                , { id = "entrega-02-dot", title = "Integrar expediente (Dot)", owner = Dot, requires = [ "entrega-01-rolo" ] }
+                , { id = "entrega-02-rolo", title = "Integrar expediente (Rolo)", owner = Rolando, requires = [ "entrega-02-dot" ] }
+                , { id = "entrega-03-rolo", title = "Definir forma de envío", owner = Rolando, requires = [ "entrega-02-rolo" ] }
+                , { id = "entrega-04-dot", title = "Amarrar cuentas (Dot)", owner = Dot, requires = [ "entrega-03-rolo" ] }
+                , { id = "entrega-04-rolo", title = "Amarrar cuentas (Rolo)", owner = Rolando, requires = [ "entrega-04-dot" ] }
+                , { id = "entrega-04-otros", title = "Amarrar cuentas (Otros)", owner = Others, requires = [ "entrega-04-rolo" ] }
+                , { id = "entrega-05-dot", title = "Aviso de envío (Dot)", owner = Dot, requires = [ "entrega-04-otros" ] }
+                , { id = "entrega-05-rolo", title = "Aviso de envío (Rolo)", owner = Rolando, requires = [ "entrega-05-dot" ] }
+                , { id = "entrega-05-otros", title = "Aviso de envío (Otros)", owner = Others, requires = [ "entrega-05-rolo" ] }
+                , { id = "entrega-06-dot", title = "Documentos de envío (Dot)", owner = Dot, requires = [ "entrega-05-rolo" ] }
+                , { id = "entrega-06-rolo", title = "Documentos de envío (Rolo)", owner = Rolando, requires = [ "entrega-06-dot" ] }
+                , { id = "entrega-07-dot", title = "Instrucciones de embarque (Dot)", owner = Dot, requires = [ "entrega-06-rolo" ] }
+                , { id = "entrega-07-rolo", title = "Instrucciones de embarque (Rolo)", owner = Rolando, requires = [ "entrega-07-dot" ] }
+                , { id = "entrega-07-otros", title = "Instrucciones de embarque (Otros)", owner = Others, requires = [ "entrega-07-rolo" ] }
+                , { id = "entrega-08-dot", title = "Confirmación de embarque (Dot)", owner = Dot, requires = [ "entrega-07-otros" ] }
+                , { id = "entrega-08-rolo", title = "Confirmación de embarque (Rolo)", owner = Rolando, requires = [ "entrega-08-dot" ] }
+                , { id = "entrega-10-dot", title = "JSON de cobranza para Comisiones (Dot)", owner = Dot, requires = [ "entrega-08-rolo" ] }
+                , { id = "entrega-10-rolo", title = "JSON de cobranza para Comisiones (Rolo)", owner = Rolando, requires = [ "entrega-10-dot" ] }
+                ]
+            , version = 1
+            , createdAt = defaultTemplateTime
+            , updatedAt = defaultTemplateTime
+            }
+          )
+        ]
+
+
+activityId : ActivityRef -> String
+activityId (ActivityRef id) =
+    id
+
+
+activityLink : Actividad -> Maybe W.Link
+activityLink item =
+    case item.modalidad of
+        Simple link ->
+            link
+
+        Trabajo link _ ->
+            Just link
+
+        Cita link _ ->
+            link
+
+        Separador ->
+            Nothing
+
+
+activityDone : Actividad -> Bool
+activityDone item =
+    pendingIsComplete (PendingTask item.title item.status)
+
+
+asPending : Actividad -> Maybe Pending
+asPending item =
+    let
+        row content =
+            Pending item.id (PendingFields content item.owner) item.deleted item.version item.createdAt item.updatedAt item.position item.origin item.location
+    in
+    case item.modalidad of
+        Simple _ ->
+            Just (row (PendingTask item.title item.status))
+
+        Separador ->
+            Just (row (Separator item.title))
+
+        _ ->
+            Nothing
+
+
+pendings : Board -> Dict String Pending
+pendings board =
+    Dict.foldl (\id item rows -> asPending item |> Maybe.map (\row -> Dict.insert id row rows) |> Maybe.withDefault rows) Dict.empty board.activities
+
+
+putPending : Pending -> Board -> Board
+putPending item board =
+    let
+        ( modalidad, status ) =
+            case item.fields.content of
+                PendingTask _ value ->
+                    ( Simple (pendingLink board item), value )
+
+                Separator _ ->
+                    ( Separador, Approved )
+
+        activity =
+            Actividad item.id (pendingTitle item.fields.content) item.fields.owner modalidad status item.deleted item.version item.createdAt item.updatedAt item.position item.origin item.location
+    in
+    { board | activities = Dict.insert item.id activity board.activities }
+
+
+asWork : Actividad -> Maybe W.Work
+asWork item =
+    let
+        row relation blocks =
+            { id = item.id
+            , title = item.title
+            , relation = relation
+            , blocks = blocks
+            , version = item.version
+            , status =
+                if item.deleted then
+                    W.Deleted
+
+                else if activityDone item then
+                    W.Finished
+
+                else
+                    W.Open
+            }
+    in
+    case item.modalidad of
+        Trabajo link blocks ->
+            Just (row (W.WorkRelation link) blocks)
+
+        Cita link blocks ->
+            Just (row (W.AppointmentRelation link) blocks)
+
+        _ ->
+            Nothing
+
+
+works : Board -> Dict String W.Work
+works board =
+    Dict.foldl (\id item rows -> asWork item |> Maybe.map (\row -> Dict.insert id row rows) |> Maybe.withDefault rows) Dict.empty board.activities
+
+
+agenda : Board -> W.Model
+agenda board =
+    W.withWorks (works board) board.schedule
+
+
+putWork : String -> W.Work -> Board -> Board
+putWork now work board =
+    let
+        modalidad =
+            case work.relation of
+                W.WorkRelation link ->
+                    Trabajo link work.blocks
+
+                W.AppointmentRelation link ->
+                    Cita link work.blocks
+
+        entry =
+            Dict.get work.id board.activities
+                |> Maybe.withDefault (Actividad work.id work.title Rolando modalidad Approved False work.version now now 0 Standalone OnBoard)
+
+        status =
+            case work.status of
+                W.Open ->
+                    Approved
+
+                W.Finished ->
+                    CompletedBy UserOne Reviewed
+
+                W.Deleted ->
+                    entry.status
+    in
+    { board
+        | activities =
+            Dict.insert work.id
+                { entry
+                    | title = work.title
+                    , modalidad = modalidad
+                    , status = status
+                    , deleted = work.status == W.Deleted
+                    , version = work.version
+                    , updatedAt = now
+                }
+                board.activities
     }
 
 
-taskState : String -> Process -> TaskState
-taskState id process =
-    Dict.get id process.states
-        |> Maybe.withDefault
-            { applicability = Applicable
-            , completions = []
-            , evidence = Nothing
-            , notes = ""
-            , applicabilityReview = Reviewed
-            }
+-- The scheduling engine works on a projection; commit only changed work rows.
+setAgenda : String -> W.Model -> Board -> Board
+setAgenda now model board =
+    let
+        retain id item =
+            case asWork item of
+                Just _ ->
+                    Dict.member id model.works
+
+                Nothing ->
+                    True
+
+        save id work acc =
+            case Dict.get id board.activities |> Maybe.andThen asWork of
+                Just previous ->
+                    if previous == work then
+                        acc
+
+                    else
+                        putWork now work acc
+
+                Nothing ->
+                    putWork now work acc
+    in
+    Dict.foldl save
+        { board | schedule = W.toAgenda model, activities = Dict.filter retain board.activities }
+        model.works
 
 
-ownerState : Owner -> TaskState -> OwnerState
-ownerState owner state =
-    state.completions
-        |> List.filter (\part -> part.owner == owner)
-        |> List.head
-        |> Maybe.withDefault (OwnerState owner Todo Reviewed)
+linkedActivities : W.Link -> Board -> List Actividad
+linkedActivities link board =
+    Dict.values board.activities
+        |> List.filter (\item -> not item.deleted && activityLink item == Just link)
 
 
-taskComplete : Task -> TaskState -> Bool
-taskComplete task state =
-    not (List.isEmpty (taskOwners task))
-        && List.all (\owner -> (ownerState owner state).completion == Done) (taskOwners task)
+processProgress : Board -> String -> { done : Int, total : Int }
+processProgress board processId =
+    let
+        linked =
+            linkedActivities (W.ProcessLink processId) board
+    in
+    { done = List.length (List.filter activityDone linked), total = List.length linked }
 
 
-linkedWork : String -> String -> Owner -> Board -> Bool
-linkedWork processId taskId owner board =
-    owner
-        == Rolando
-        && List.member (ProcessTask processId taskId) (activeWorkOrigins board)
-
-
-activeWorkOrigins : Board -> List PendingOrigin
-activeWorkOrigins board =
-    Dict.toList board.activity.workOrigins
-        |> List.filter (\( id, _ ) -> Dict.get id board.workPlan.works |> Maybe.map (\work -> work.status /= WorkPlan.Deleted) |> Maybe.withDefault False)
-        |> List.map Tuple.second
-
-
-linkedPending : String -> String -> Owner -> Board -> Maybe Pending
-linkedPending processId taskId owner board =
-    Dict.values board.pending
-        |> List.filter (\item -> item.origin == ProcessTask processId taskId && item.fields.owner == owner)
-        |> List.head
-
-
-progress : Process -> { done : Int, applicable : Int, excluded : Int }
-progress process =
-    tasks process.fields.kind
-        |> List.foldl
-            (\task total ->
-                let
-                    state =
-                        taskState task.id process
-                in
-                case state.applicability of
-                    Applicable ->
-                        { total
-                            | done =
-                                total.done
-                                    + (if taskComplete task state then
-                                        1
-
-                                       else
-                                        0
-                                      )
-                            , applicable = total.applicable + 1
-                        }
-
-                    NotApplicable ->
-                        { total | excluded = total.excluded + 1 }
-            )
-            { done = 0, applicable = 0, excluded = 0 }
-
-
-tasks : ProcessKind -> List Task
-tasks kind =
-    case kind of
-        NewOti ->
-            [ { id = "oti-01", label = "Comparar OC y cotización", detail = "Comparar OC y cotización: partidas, cantidades, precios, impuestos, pago y entrega.", owner = [ Dot ], allowNotApplicable = True, condition = "" }
-            , { id = "oti-02", label = "Resolver diferencias", detail = "Resolver diferencias y corregir la cotización cuando corresponda.", owner = [ Rolando ], allowNotApplicable = True, condition = "Si hay diferencias entre la OC, cotización y condiciones acordadas." }
-            , { id = "oti-03", label = "Crear OTI en Ventex", detail = "Crear la OTI en Ventex y proporcionar su PDF.", owner = [ Rolando ], allowNotApplicable = True, condition = "" }
-            , { id = "oti-04", label = "Cotejar OTI", detail = "Cotejar la OTI contra los documentos aprobados.", owner = [ Dot ], allowNotApplicable = True, condition = "" }
-            , { id = "oti-05", label = "Preparar acuse de OC", detail = "Preparar el acuse de OC.", owner = [ Dot ], allowNotApplicable = True, condition = "" }
-            , { id = "oti-06", label = "Enviar acuse", detail = "Revisar y enviar el acuse.", owner = [ Rolando ], allowNotApplicable = True, condition = "" }
-            , { id = "oti-07", label = "Confirmar equipo de Asana", detail = "Confirmar equipo y responsables de Asana.", owner = [ Rolando ], allowNotApplicable = True, condition = "" }
-            , { id = "oti-08", label = "Crear proyecto de Asana", detail = "Crear el proyecto y sus tareas, adjuntar y verificar el PDF de OTI y marcarlo favorito.", owner = [ Dot ], allowNotApplicable = True, condition = "" }
-            , { id = "oti-09", label = "Aportar documentos faltantes", detail = "Proporcionar los documentos que falten para el expediente.", owner = [ Rolando ], allowNotApplicable = True, condition = "Si faltan documentos para integrar el expediente." }
-            , { id = "oti-10", label = "Organizar expediente", detail = "Organizar el expediente con OTI, cotización, OC y documentos relacionados; vincularlo a Asana.", owner = [ Dot ], allowNotApplicable = True, condition = "" }
-            , { id = "oti-11", label = "Confirmar datos de venta", detail = "Confirmar los datos de venta que no aparezcan en los documentos, como descuentos ocultos.", owner = [ Rolando ], allowNotApplicable = True, condition = "Si existen datos de venta faltantes o ambiguos." }
-            , { id = "oti-12", label = "Preparar JSON de ventas", detail = "Crear, validar y guardar el JSON de ventas.", owner = [ Dot ], allowNotApplicable = True, condition = "" }
-            , { id = "oti-13", label = "Solicitar factura de anticipo", detail = "Iniciar la solicitud de factura de anticipo, si aplica.", owner = [ Dot ], allowNotApplicable = True, condition = "Si la venta requiere anticipo." }
-            , { id = "oti-14", label = "Preparar solicitud REPSE", detail = "Preparar la solicitud REPSE a Lidia, si hay instalación.", owner = [ Dot ], allowNotApplicable = True, condition = "Si el alcance incluye instalación." }
-            , { id = "oti-15", label = "Enviar solicitud REPSE", detail = "Revisar y enviar la solicitud REPSE.", owner = [ Rolando ], allowNotApplicable = True, condition = "Si el alcance incluye instalación." }
-            , { id = "oti-16", label = "Proporcionar REPSE", detail = "Proporcionar los documentos REPSE. Responsable externo: Administración.", owner = [ Others ], allowNotApplicable = True, condition = "Si el alcance incluye instalación." }
-            , { id = "oti-17", label = "Verificar y guardar REPSE", detail = "Verificar y guardar los documentos REPSE recibidos.", owner = [ Dot ], allowNotApplicable = True, condition = "Si el alcance incluye instalación." }
-            ]
-
-        Deliveries ->
-            -- Keep persisted task IDs; the removed collection handoff used entrega-09.
-            [ { id = "entrega-01", label = "Materiales Disponibles", detail = "Compras: entregar los materiales. Dot: precisar y documentar los materiales esperados. Rolando: verificar físicamente lo recibido.", owner = [ Dot, Rolando, Others ], allowNotApplicable = True, condition = "" }
-            , { id = "entrega-02", label = "Integrar expediente", detail = "Dot: precisar y documentar la situación económica. Rolando: confirmar la información y solicitar la factura. Contabilidad: emitir y entregar la factura cuando sea necesaria.", owner = [ Rolando, Dot ], allowNotApplicable = True, condition = "" }
-            , { id = "entrega-03", label = "Definir forma de envío", detail = "Dot: revisar y documentar las condiciones de envío. Rolando: acordar y confirmar la forma de envío.", owner = [ Rolando ], allowNotApplicable = True, condition = "" }
-            , { id = "entrega-04", label = "Amarrar cuentas", detail = "Dot: verificar condiciones económicas para embarcar. Rolando: confirmar el pago o crédito para embarcar. Cliente: cubrir el pago acordado cuando corresponda.", owner = [ Dot, Rolando, Others ], allowNotApplicable = True, condition = "" }
-            , { id = "entrega-05", label = "Aviso de envío", detail = "Dot: preparar el aviso de próximo envío. Rolando: revisar y enviar el aviso de próximo envío. Cliente: respuesta al correo.", owner = [ Dot, Rolando, Others ], allowNotApplicable = True, condition = "" }
-            , { id = "entrega-06", label = "Documentos de envío", detail = "Dot: preparar la documentación del embarque. Rolando: revisar, imprimir y adjuntar documentación al embarque.", owner = [ Dot, Rolando ], allowNotApplicable = True, condition = "" }
-            , { id = "entrega-07", label = "Instrucciones de embarque", detail = "Dot: preparar las instrucciones para el mensajero. Rolando: confirmar y comunicar instrucciones de envío. Chofer: envía y entrega comprobante.", owner = [ Dot, Rolando, Others ], allowNotApplicable = True, condition = "" }
-            , { id = "entrega-08", label = "Confirmación de embarque", detail = "Dot: preparar la confirmación del embarque. Rolando: confirmar y enviar comunicado del embarque realizado.", owner = [ Rolando, Dot ], allowNotApplicable = True, condition = "" }
-            , { id = "entrega-10", label = "JSON de cobranza para Comisiones", detail = "Dot: crear, validar y guardar el JSON de cobranza. Rolando: incorporar JSON al sistema de comisiones.", owner = [ Dot, Rolando ], allowNotApplicable = True, condition = "Si se recibió o confirmó un pago por motivo de la entrega." }
-            ]
-
-
-
--- Process task origins remain authoritative; free-standing pending may opt in.
-
-
-pendingLink : Board -> Pending -> Maybe WorkPlan.Link
+pendingLink : Board -> Pending -> Maybe W.Link
 pendingLink board pending =
     case pending.origin of
         ProcessTask processId _ ->
-            Just (WorkPlan.ProcessLink processId)
+            Just (W.ProcessLink processId)
 
         Standalone ->
-            Dict.get pending.id board.pendingLinks
+            Dict.get pending.id board.activities |> Maybe.andThen activityLink
 
 
-workLinks : Board -> List WorkPlan.Snapshot
+workLinks : Board -> List W.Snapshot
 workLinks board =
     let
         opportunity item =
-            { link = WorkPlan.OpportunityLink item.id
+            { link = W.OpportunityLink item.id
             , title = item.fields.title
             , color =
                 case ( item.fields.category, item.fields.kind ) of
                     ( Ventex, OpportunityKind ) ->
-                        WorkPlan.VentexOpportunity
+                        W.VentexOpportunity
 
                     ( Ventex, Responsibility ) ->
-                        WorkPlan.VentexResponsibility
+                        W.VentexResponsibility
 
                     ( Contractor, OpportunityKind ) ->
-                        WorkPlan.ContractorOpportunity
+                        W.ContractorOpportunity
 
                     ( Contractor, Responsibility ) ->
-                        WorkPlan.ContractorResponsibility
+                        W.ContractorResponsibility
             }
 
         process item =
-            { link = WorkPlan.ProcessLink item.id, title = item.fields.client, color = WorkPlan.ProcessColor }
+            { link = W.ProcessLink item.id, title = item.fields.client, color = W.ProcessColor }
     in
     List.map opportunity (Dict.values board.opportunities) ++ List.map process (Dict.values board.processes)

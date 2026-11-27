@@ -3,18 +3,21 @@ module Dashboard exposing (Model, Msg, Section(..), init, initCmd, isLocal, isMo
 import ActivityUi
 import BoardStore
 import Browser.Dom
+import Browser.Events
 import DeepWork
 import Dict
-import Domain exposing (ActivityFilter(..), Board, Change, SaveState(..), User)
+import Domain exposing (ActivityFilter(..), Board, Change, Owner(..), SaveState(..), User)
 import Html exposing (Html)
 import Html.Attributes as A
 import Html.Events as E
+import Json.Decode as Decode
 import Json.Encode as Encode
 import Opportunities
 import Pending
 import Processes
 import Task
 import Time
+import WorkPlan
 
 
 type Section
@@ -22,6 +25,29 @@ type Section
     | ProcessSection
     | PendingSection
     | WorkSection
+
+
+type PendingColumn
+    = LeftCol
+    | MiddleCol
+    | RightCol
+
+
+type KeyPrefix
+    = NoPrefix
+    | CtrlCPrefix
+
+
+type alias KeyEvent =
+    { key : String
+    , ctrl : Bool
+    , alt : Bool
+    , meta : Bool
+    , shift : Bool
+    , repeat : Bool
+    , inField : Bool
+    , inInteractive : Bool
+    }
 
 
 type alias Model =
@@ -34,6 +60,10 @@ type alias Model =
     , deepWork : DeepWork.Model
     , opportunityFilter : ActivityFilter
     , activity : ActivityUi.Model
+    , focusedSection : Section
+    , pendingColumn : PendingColumn
+    , focusedItem : Maybe String
+    , keyPrefix : KeyPrefix
     }
 
 
@@ -47,6 +77,8 @@ type Msg
     | ClearFilters
     | UnlinkedFilter
     | ActivityMsg ActivityUi.Msg
+    | KeyDown KeyEvent
+    | FocusedDom
 
 
 open : Section -> Msg
@@ -65,6 +97,10 @@ init =
     , deepWork = DeepWork.init
     , opportunityFilter = AllActivities
     , activity = ActivityUi.init
+    , focusedSection = WorkSection
+    , pendingColumn = LeftCol
+    , focusedItem = Nothing
+    , keyPrefix = NoPrefix
     }
 
 
@@ -126,6 +162,12 @@ isLocal msg =
         ActivityMsg (ActivityUi.Focus _) ->
             True
 
+        KeyDown _ ->
+            True
+
+        FocusedDom ->
+            True
+
         _ ->
             False
 
@@ -136,7 +178,46 @@ subscriptions model =
         [ Sub.map ProcessMsg (Processes.subscriptions model.processes)
         , Sub.map PendingMsg (Pending.subscriptions model.pending)
         , Sub.map WorkMsg (DeepWork.subscriptions model.deepWork)
+        , Browser.Events.onKeyDown keyEventDecoder
         ]
+
+
+keyEventDecoder : Decode.Decoder Msg
+keyEventDecoder =
+    Decode.map8 KeyEvent
+        (Decode.field "key" Decode.string)
+        (Decode.field "ctrlKey" Decode.bool)
+        (Decode.field "altKey" Decode.bool)
+        (Decode.field "metaKey" Decode.bool)
+        (Decode.field "shiftKey" Decode.bool)
+        (Decode.field "repeat" Decode.bool)
+        inFieldDecoder
+        inInteractiveDecoder
+        |> Decode.map KeyDown
+
+
+inFieldDecoder : Decode.Decoder Bool
+inFieldDecoder =
+    Decode.field "target"
+        (Decode.map2
+            (\tag editable ->
+                editable || List.member (String.toUpper tag) [ "INPUT", "TEXTAREA", "SELECT" ]
+            )
+            (Decode.oneOf [ Decode.field "tagName" Decode.string, Decode.succeed "" ])
+            (Decode.oneOf [ Decode.field "isContentEditable" Decode.bool, Decode.succeed False ])
+        )
+
+
+inInteractiveDecoder : Decode.Decoder Bool
+inInteractiveDecoder =
+    Decode.field "target"
+        (Decode.map2
+            (\tag editable ->
+                editable || List.member (String.toUpper tag) [ "INPUT", "TEXTAREA", "SELECT", "BUTTON", "A", "SUMMARY" ]
+            )
+            (Decode.oneOf [ Decode.field "tagName" Decode.string, Decode.succeed "" ])
+            (Decode.oneOf [ Decode.field "isContentEditable" Decode.bool, Decode.succeed False ])
+        )
 
 
 update : User -> Msg -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
@@ -213,25 +294,42 @@ updateRaw user msg board model =
             updateRaw user (ActivityMsg action) board model
 
         OpenSection section ->
-            ( { model | openSection = Just section }, Cmd.none, Nothing )
+            ( { model | openSection = Just section, focusedSection = section, keyPrefix = NoPrefix }, Cmd.none, Nothing )
 
         ToggleSection section ->
-            ( { model
-                | openSection =
+            let
+                nextOpen =
                     if model.openSection == Just section then
                         Nothing
 
                     else
                         Just section
+            in
+            ( { model
+                | openSection = nextOpen
+                , focusedSection = section
+                , focusedItem =
+                    if nextOpen == Nothing then
+                        Nothing
+
+                    else
+                        model.focusedItem
+                , keyPrefix = NoPrefix
               }
             , Cmd.none
             , Nothing
             )
 
+        FocusedDom ->
+            ( model, Cmd.none, Nothing )
+
+        KeyDown event ->
+            handleKey user event board model
+
         WorkMsg action ->
             let
                 ( section, cmd, change ) =
-                    DeepWork.update user (selectedOpportunity model.opportunityFilter) action board model.deepWork
+                    DeepWork.update user (selectedLink model.opportunityFilter) action board model.deepWork
             in
             ( markActive WorkSection
                 change
@@ -251,7 +349,7 @@ updateRaw user msg board model =
         OpportunityMsg action ->
             let
                 ( section, cmd, change ) =
-                    Opportunities.update action board model.opportunities
+                    Opportunities.update user action board model.opportunities
 
                 selected =
                     Opportunities.selection action model.opportunities
@@ -273,9 +371,27 @@ updateRaw user msg board model =
         ProcessMsg action ->
             let
                 ( section, cmd, change ) =
-                    Processes.update action board model.processes
+                    Processes.update user action board model.processes
+
+                opportunityFilter =
+                    case Processes.selection action model.processes of
+                        Just id ->
+                            if model.opportunityFilter == ProcessFilter id then
+                                AllActivities
+
+                            else if Dict.member id board.processes then
+                                ProcessFilter id
+
+                            else
+                                model.opportunityFilter
+
+                        Nothing ->
+                            model.opportunityFilter
             in
-            ( markActive ProcessSection change (openFor ProcessSection (Processes.isAdd action) { model | processes = section }), Cmd.map ProcessMsg cmd, change )
+            ( markActive ProcessSection change (openFor ProcessSection (Processes.isAdd action) { model | processes = section, opportunityFilter = opportunityFilter })
+            , Cmd.map ProcessMsg cmd
+            , change
+            )
 
         PendingMsg action ->
             let
@@ -289,11 +405,337 @@ updateRaw user msg board model =
 -- Shared snapshots may delete the selected item without a local interaction.
 
 
+sectionOrder : List Section
+sectionOrder =
+    [ WorkSection, ProcessSection, PendingSection, MapSection ]
+
+
+sectionHeadingId : Section -> String
+sectionHeadingId section =
+    case section of
+        WorkSection ->
+            "section-work-heading"
+
+        ProcessSection ->
+            "section-process-heading"
+
+        PendingSection ->
+            "section-pending-heading"
+
+        MapSection ->
+            "section-map-heading"
+
+
+focusDom : String -> Cmd Msg
+focusDom targetId =
+    Browser.Dom.focus targetId |> Task.attempt (\_ -> FocusedDom)
+
+
+isEditingAny : Model -> Bool
+isEditingAny model =
+    Pending.isEditing model.pending
+        || Opportunities.isEditing model.opportunities
+        || Processes.isEditing model.processes
+        || DeepWork.isEditingOpen model.deepWork
+
+
+handleKey : User -> KeyEvent -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
+handleKey user event board model =
+    let
+        lower =
+            String.toLower event.key
+    in
+    if event.key == "Escape" then
+        ( { model | keyPrefix = NoPrefix }, Cmd.none, Nothing )
+
+    else if event.inField || event.meta || isModal model || isEditingAny model || isWaiting model then
+        ( model, Cmd.none, Nothing )
+
+    else if event.ctrl && not event.alt && not event.shift && lower == "c" then
+        if event.repeat then
+            ( model, Cmd.none, Nothing )
+
+        else if model.keyPrefix == CtrlCPrefix then
+            completeFocused user board { model | keyPrefix = NoPrefix }
+
+        else if model.openSection /= Nothing && model.focusedItem /= Nothing then
+            ( { model | keyPrefix = CtrlCPrefix }, Cmd.none, Nothing )
+
+        else
+            ( { model | keyPrefix = NoPrefix }, Cmd.none, Nothing )
+
+    else
+        let
+            cleared =
+                { model | keyPrefix = NoPrefix }
+        in
+        if event.ctrl && not event.alt && not event.shift && lower == "o" then
+            if event.repeat then
+                ( cleared, Cmd.none, Nothing )
+
+            else
+                updateRaw user (PendingMsg Pending.add) board { cleared | openSection = Just PendingSection, focusedSection = PendingSection }
+
+        else if event.key == "Tab" && not event.ctrl && not event.alt then
+            if event.shift then
+                let
+                    target =
+                        Maybe.withDefault cleared.focusedSection cleared.openSection
+                in
+                ( { cleared | openSection = Nothing, focusedSection = target, focusedItem = Nothing }
+                , focusDom (sectionHeadingId target)
+                , Nothing
+                )
+
+            else if cleared.openSection == Nothing then
+                let
+                    opened =
+                        { cleared | openSection = Just cleared.focusedSection }
+
+                    firstId =
+                        List.head (itemsInSection board opened)
+                in
+                ( { opened | focusedItem = firstId }
+                , case firstId of
+                    Just itemId ->
+                        focusDom ("kbd-item-" ++ itemId)
+
+                    Nothing ->
+                        focusDom (sectionHeadingId cleared.focusedSection)
+                , Nothing
+                )
+
+            else
+                ( cleared, Cmd.none, Nothing )
+
+        else if cleared.openSection == Nothing && not event.ctrl && not event.alt && not event.shift && event.key == "n" then
+            let
+                nextSec =
+                    stepList 1 cleared.focusedSection sectionOrder
+            in
+            ( { cleared | focusedSection = nextSec }, focusDom (sectionHeadingId nextSec), Nothing )
+
+        else if cleared.openSection == Nothing && not event.ctrl && not event.alt && not event.shift && event.key == "p" then
+            let
+                prevSec =
+                    stepList -1 cleared.focusedSection sectionOrder
+            in
+            ( { cleared | focusedSection = prevSec }, focusDom (sectionHeadingId prevSec), Nothing )
+
+        else if event.alt && not event.ctrl && not event.shift && lower == "n" then
+            moveItem 1 board cleared
+
+        else if event.alt && not event.ctrl && not event.shift && lower == "p" then
+            moveItem -1 board cleared
+
+        else if event.alt && not event.ctrl && not event.shift && lower == "f" then
+            moveColumn 1 board cleared
+
+        else if event.alt && not event.ctrl && not event.shift && lower == "b" then
+            moveColumn -1 board cleared
+
+        else if not event.ctrl && not event.alt && not event.shift && event.key == "Enter" && not event.inInteractive then
+            editFocused user board cleared
+
+        else
+            ( cleared, Cmd.none, Nothing )
+
+
+stepList : Int -> a -> List a -> a
+stepList delta current items =
+    case items of
+        [] ->
+            current
+
+        first :: _ ->
+            let
+                total =
+                    List.length items
+
+                idx =
+                    items
+                        |> List.indexedMap Tuple.pair
+                        |> List.filter (\( _, value ) -> value == current)
+                        |> List.head
+                        |> Maybe.map Tuple.first
+                        |> Maybe.withDefault 0
+
+                nextIdx =
+                    modBy total (idx + delta)
+            in
+            items |> List.drop nextIdx |> List.head |> Maybe.withDefault first
+
+
+itemsInSection : Board -> Model -> List String
+itemsInSection board model =
+    case model.openSection of
+        Just PendingSection ->
+            case model.pendingColumn of
+                LeftCol ->
+                    Pending.columnIds board model.opportunityFilter model.pending Rolando
+
+                MiddleCol ->
+                    DeepWork.workIds board model.opportunityFilter model.pending.filter
+
+                RightCol ->
+                    Pending.columnIds board model.opportunityFilter model.pending model.pending.rightOwner
+
+        Just WorkSection ->
+            DeepWork.openWorkIds board model.opportunityFilter
+
+        Just ProcessSection ->
+            Processes.visibleIds board model.processes
+
+        Just MapSection ->
+            Opportunities.visibleIds board model.opportunities
+
+        Nothing ->
+            []
+
+
+moveItem : Int -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
+moveItem delta board model =
+    case itemsInSection board model of
+        [] ->
+            ( { model | focusedItem = Nothing }, Cmd.none, Nothing )
+
+        first :: _ as ids ->
+            let
+                nextId =
+                    case model.focusedItem of
+                        Just current ->
+                            if List.member current ids then
+                                stepList delta current ids
+
+                            else
+                                first
+
+                        Nothing ->
+                            if delta < 0 then
+                                List.reverse ids |> List.head |> Maybe.withDefault first
+
+                            else
+                                first
+            in
+            ( { model | focusedItem = Just nextId }, focusDom ("kbd-item-" ++ nextId), Nothing )
+
+
+moveColumn : Int -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
+moveColumn delta board model =
+    case model.openSection of
+        Just PendingSection ->
+            let
+                nextCol =
+                    stepList delta model.pendingColumn [ LeftCol, MiddleCol, RightCol ]
+
+                updated =
+                    { model | pendingColumn = nextCol }
+
+                firstId =
+                    List.head (itemsInSection board updated)
+            in
+            ( { updated | focusedItem = firstId }
+            , case firstId of
+                Just itemId ->
+                    focusDom ("kbd-item-" ++ itemId)
+
+                Nothing ->
+                    Cmd.none
+            , Nothing
+            )
+
+        Just MapSection ->
+            moveItem delta board model
+
+        _ ->
+            ( model, Cmd.none, Nothing )
+
+
+editFocused : User -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
+editFocused user board model =
+    case ( model.openSection, model.focusedItem ) of
+        ( Just PendingSection, Just itemId ) ->
+            case model.pendingColumn of
+                MiddleCol ->
+                    updateRaw user (WorkMsg (DeepWork.Edit itemId)) board model
+
+                _ ->
+                    updateRaw user (PendingMsg (Pending.edit itemId)) board model
+
+        ( Just WorkSection, Just itemId ) ->
+            updateRaw user (WorkMsg (DeepWork.Edit itemId)) board model
+
+        ( Just ProcessSection, Just itemId ) ->
+            updateRaw user (ProcessMsg (Processes.select itemId)) board model
+
+        ( Just MapSection, Just itemId ) ->
+            updateRaw user (OpportunityMsg (Opportunities.edit itemId)) board model
+
+        _ ->
+            ( model, Cmd.none, Nothing )
+
+
+completeFocused : User -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
+completeFocused user board model =
+    case ( model.openSection, model.focusedItem ) of
+        ( Just PendingSection, Just itemId ) ->
+            case model.pendingColumn of
+                MiddleCol ->
+                    case DeepWork.finishWork user board itemId of
+                        Just workMsg ->
+                            updateRaw user (WorkMsg workMsg) board model
+
+                        Nothing ->
+                            ( model, Cmd.none, Nothing )
+
+                _ ->
+                    case Pending.completeById user board itemId of
+                        Just pendingMsg ->
+                            updateRaw user (PendingMsg pendingMsg) board model
+
+                        Nothing ->
+                            ( model, Cmd.none, Nothing )
+
+        ( Just WorkSection, Just itemId ) ->
+            case DeepWork.finishWork user board itemId of
+                Just workMsg ->
+                    updateRaw user (WorkMsg workMsg) board model
+
+                Nothing ->
+                    ( model, Cmd.none, Nothing )
+
+        ( Just ProcessSection, Just itemId ) ->
+            case Processes.askComplete user board itemId of
+                Just processMsg ->
+                    updateRaw user (ProcessMsg processMsg) board model
+
+                Nothing ->
+                    ( model, Cmd.none, Nothing )
+
+        ( Just MapSection, Just itemId ) ->
+            case Opportunities.askComplete user board itemId of
+                Just oppMsg ->
+                    updateRaw user (OpportunityMsg oppMsg) board model
+
+                Nothing ->
+                    ( model, Cmd.none, Nothing )
+
+        _ ->
+            ( model, Cmd.none, Nothing )
+
+
 reconcile : Board -> Model -> Model
 reconcile board model =
     case model.opportunityFilter of
         OpportunityFilter id ->
             if Dict.member id board.opportunities then
+                model
+
+            else
+                { model | opportunityFilter = AllActivities }
+
+        ProcessFilter id ->
+            if Dict.member id board.processes then
                 model
 
             else
@@ -324,6 +766,29 @@ selectedOpportunity filter =
     case filter of
         OpportunityFilter id ->
             Just id
+
+        _ ->
+            Nothing
+
+
+selectedProcess : ActivityFilter -> Maybe String
+selectedProcess filter =
+    case filter of
+        ProcessFilter id ->
+            Just id
+
+        _ ->
+            Nothing
+
+
+selectedLink : ActivityFilter -> Maybe WorkPlan.Link
+selectedLink filter =
+    case filter of
+        OpportunityFilter id ->
+            Just (WorkPlan.OpportunityLink id)
+
+        ProcessFilter id ->
+            Just (WorkPlan.ProcessLink id)
 
         _ ->
             Nothing
@@ -379,8 +844,14 @@ notice message model =
 view : SaveState -> User -> Board -> Model -> Html Msg
 view state user board model =
     let
+        activeFilter =
+            (reconcile board model).opportunityFilter
+
         opportunityFilter =
-            selectedOpportunity (reconcile board model).opportunityFilter
+            selectedOpportunity activeFilter
+
+        processFilter =
+            selectedProcess activeFilter
 
         sectionState =
             if isWaiting model then
@@ -390,21 +861,27 @@ view state user board model =
                 state
     in
     Html.main_
-        [ A.class "mx-auto space-y-7 py-7"
+        [ A.class "mx-auto space-y-2 py-2"
         , A.classList
-            [ ( "max-w-7xl px-4 sm:px-6", model.openSection /= Just WorkSection )
-            , ( "px-2 sm:px-4", model.openSection == Just WorkSection )
+            [ ( "max-w-[90rem] px-2 sm:px-3", model.openSection /= Just WorkSection )
+            , ( "px-1.5 sm:px-2.5", model.openSection == Just WorkSection )
             ]
         ]
         [ case model.message of
             Just (Err error) ->
-                Html.p [ A.attribute "role" "alert", A.class "rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-base text-red-800" ] [ Html.text error ]
+                Html.p [ A.attribute "role" "alert", A.class "rounded-sm border border-red-200 bg-red-50 px-2.5 py-1.5 text-sm text-red-800" ] [ Html.text error ]
 
             Just (Ok message) ->
-                Html.p [ A.attribute "role" "status", A.class "text-base text-slate-600" ] [ Html.text message ]
+                Html.p [ A.attribute "role" "status", A.class "text-xs text-slate-600" ] [ Html.text message ]
 
             Nothing ->
                 Html.text ""
+        , if model.keyPrefix == CtrlCPrefix then
+            Html.p [ A.attribute "role" "status", A.class "kbd-minibuffer" ]
+                [ Html.text "C-c — pulsa Ctrl+c otra vez para completar el elemento enfocado, o Esc para cancelar." ]
+
+          else
+            Html.text ""
         , Html.div [ A.hidden True ]
             [ shortcut
                 (if isModal model then
@@ -437,37 +914,105 @@ view state user board model =
         , Html.map ActivityMsg (ActivityUi.view user board model.activity)
         , Html.map WorkMsg (DeepWork.scheduleView board model.deepWork)
         , Html.div [ A.property "inert" (Encode.bool (isModal model)) ] [ viewFilter board model.opportunityFilter ]
-        , Html.div [ A.property "inert" (Encode.bool (isModal model)) ] [ Html.map ActivityMsg (ActivityUi.zones user) ]
+        -- Zonas de conversión por arrastre inhabilitadas temporalmente para evaluar el uso solo con botones.
+        -- , Html.div [ A.property "inert" (Encode.bool (isModal model)) ] [ Html.map ActivityMsg (ActivityUi.zones user) ]
         , accordion model
             WorkSection
             "work"
             "Trabajo Profundo"
             "text-violet-700"
             (Processes.isModal model.processes)
-            (Html.map WorkMsg (DeepWork.view sectionState user board opportunityFilter model.deepWork))
+            (Html.map WorkMsg (DeepWork.view sectionState user board activeFilter model.deepWork))
         , accordion model
             ProcessSection
             "process"
             "Procesos"
             "text-indigo-700"
             (DeepWork.isModal model.deepWork)
-            (Html.map ProcessMsg (Processes.view sectionState user board model.processes))
+            (Html.map ProcessMsg
+                (Processes.view sectionState
+                    user
+                    board
+                    processFilter
+                    (if model.openSection == Just ProcessSection then
+                        model.focusedItem
+
+                     else
+                        Nothing
+                    )
+                    model.processes
+                )
+            )
         , accordion model
             PendingSection
             "pending"
             "Pendientes"
             "text-blue-700"
             (isModal model)
-            (Pending.view state user board model.opportunityFilter model.pending (Html.map WorkMsg (DeepWork.openView sectionState user board model.opportunityFilter model.deepWork)) PendingMsg)
+            (let
+                pendingFocusedOwner =
+                    if model.openSection == Just PendingSection then
+                        case model.pendingColumn of
+                            LeftCol ->
+                                Just Rolando
+
+                            RightCol ->
+                                Just model.pending.rightOwner
+
+                            MiddleCol ->
+                                Nothing
+
+                    else
+                        Nothing
+
+                pendingFocusedItem =
+                    if model.openSection == Just PendingSection && model.pendingColumn /= MiddleCol then
+                        model.focusedItem
+
+                    else
+                        Nothing
+
+                middleFocused =
+                    model.openSection == Just PendingSection && model.pendingColumn == MiddleCol
+
+                workFocusedItem =
+                    if middleFocused then
+                        model.focusedItem
+
+                    else
+                        Nothing
+             in
+             Pending.view state
+                user
+                board
+                model.opportunityFilter
+                pendingFocusedOwner
+                pendingFocusedItem
+                model.pending
+                (Html.map WorkMsg (DeepWork.newWork (if Pending.isEditing model.pending then Saving else sectionState)))
+                (Html.map WorkMsg (DeepWork.listView sectionState user board activeFilter model.pending.filter middleFocused workFocusedItem))
+                PendingMsg
+            )
         , accordion model
             MapSection
             "map"
             "Oportunidades y responsabilidades"
             "text-emerald-700"
             (isModal model)
-            (Html.map OpportunityMsg (Opportunities.view sectionState user board opportunityFilter model.opportunities))
-        , Html.footer [ A.class "pb-6 text-center text-base text-slate-500" ]
-            [ Html.text "Los cambios se guardan en Lamdera y se comparten entre los dos usuarios." ]
+            (Html.map OpportunityMsg
+                (Opportunities.view sectionState
+                    user
+                    board
+                    opportunityFilter
+                    (if model.openSection == Just MapSection then
+                        model.focusedItem
+
+                     else
+                        Nothing
+                    )
+                    model.opportunities
+                )
+            )
         ]
 
 
@@ -477,42 +1022,72 @@ view state user board model =
 
 viewFilter : Board -> ActivityFilter -> Html Msg
 viewFilter board filter =
-    case selectedOpportunity filter |> Maybe.andThen (\id -> Dict.get id board.opportunities) of
-        Just item ->
-            Html.div [ A.class "flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3" ]
-                [ Html.p [ A.class "min-w-0 break-words text-base text-emerald-900", A.attribute "role" "status" ]
-                    [ Html.text "Filtro: "
-                    , Html.strong [] [ Html.text item.fields.title ]
-                    ]
-                , Html.button
-                    [ A.type_ "button"
-                    , A.class "rounded-lg border border-emerald-300 bg-white px-3 py-2 text-base font-medium text-emerald-800 hover:bg-emerald-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-700"
-                    , E.onClick ClearFilters
-                    ]
-                    [ Html.text "Quitar filtros" ]
-                ]
+    case filter of
+        OpportunityFilter id ->
+            case Dict.get id board.opportunities of
+                Just item ->
+                    Html.div [ A.class "flex flex-wrap items-center justify-between gap-2 rounded-sm border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs" ]
+                        [ Html.p [ A.class "min-w-0 break-words text-emerald-900", A.attribute "role" "status" ]
+                            [ Html.text "Filtro: "
+                            , Html.strong [] [ Html.text item.fields.title ]
+                            ]
+                        , Html.button
+                            [ A.type_ "button"
+                            , A.class "rounded-sm border border-emerald-300 bg-white px-2 py-0.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-700"
+                            , E.onClick ClearFilters
+                            ]
+                            [ Html.text "Quitar filtros" ]
+                        ]
 
-        Nothing ->
-            Html.div [ A.class "flex items-center justify-between gap-3" ]
-                [ Html.button
-                    [ A.type_ "button"
-                    , E.onClick UnlinkedFilter
-                    , A.class "rounded border px-3 py-2"
-                    , A.attribute "aria-pressed"
-                        (if filter == UnlinkedPending then
-                            "true"
+                Nothing ->
+                    defaultFilterBar filter
 
-                         else
-                            "false"
-                        )
-                    ]
-                    [ Html.text "Sin vínculo" ]
-                , if filter == UnlinkedPending then
-                    Html.button [ A.type_ "button", E.onClick ClearFilters, A.class "rounded border px-3 py-2" ] [ Html.text "Quitar filtros" ]
+        ProcessFilter id ->
+            case Dict.get id board.processes of
+                Just process ->
+                    Html.div [ A.class "flex flex-wrap items-center justify-between gap-2 rounded-sm border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs" ]
+                        [ Html.p [ A.class "min-w-0 break-words text-indigo-900", A.attribute "role" "status" ]
+                            [ Html.text "Filtro: Proceso · "
+                            , Html.strong [] [ Html.text process.fields.client ]
+                            , Html.text (" (" ++ process.templateName ++ ")")
+                            ]
+                        , Html.button
+                            [ A.type_ "button"
+                            , A.class "rounded-sm border border-indigo-300 bg-white px-2 py-0.5 text-xs font-medium text-indigo-800 hover:bg-indigo-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-700"
+                            , E.onClick ClearFilters
+                            ]
+                            [ Html.text "Quitar filtros" ]
+                        ]
 
-                  else
-                    Html.text ""
-                ]
+                Nothing ->
+                    defaultFilterBar filter
+
+        _ ->
+            defaultFilterBar filter
+
+
+defaultFilterBar : ActivityFilter -> Html Msg
+defaultFilterBar filter =
+    Html.div [ A.class "flex items-center justify-between gap-2 text-xs" ]
+        [ Html.button
+            [ A.type_ "button"
+            , E.onClick UnlinkedFilter
+            , A.class "rounded-sm border border-slate-300 bg-white px-2 py-0.5 text-xs hover:bg-slate-50"
+            , A.attribute "aria-pressed"
+                (if filter == UnlinkedPending then
+                    "true"
+
+                 else
+                    "false"
+                )
+            ]
+            [ Html.text "Sin vínculo" ]
+        , if filter == UnlinkedPending then
+            Html.button [ A.type_ "button", E.onClick ClearFilters, A.class "rounded-sm border border-slate-300 bg-white px-2 py-0.5 text-xs hover:bg-slate-50" ] [ Html.text "Quitar filtros" ]
+
+          else
+            Html.text ""
+        ]
 
 
 accordion : Model -> Section -> String -> String -> String -> Bool -> Html Msg -> Html Msg
@@ -527,13 +1102,16 @@ accordion model section key title color inert content =
         headingId =
             "section-" ++ key ++ "-heading"
     in
-    Html.section [ A.class "rounded-xl border border-slate-200 bg-white", A.property "inert" (Encode.bool (inert || ActivityUi.isModal model.activity || model.deepWork.scheduling /= Nothing)) ]
+    Html.section
+        [ A.classList [ ( "rounded-sm border border-slate-200 bg-white", True ), ( "kbd-section-focused", model.focusedSection == section ) ]
+        , A.property "inert" (Encode.bool (inert || ActivityUi.isModal model.activity || model.deepWork.scheduling /= Nothing))
+        ]
         [ Html.h2 []
             [ Html.button
                 [ A.id headingId
                 , A.type_ "button"
                 , A.disabled (isModal model)
-                , A.class ("flex w-full items-center justify-between gap-3 p-5 text-left text-xl font-semibold " ++ color)
+                , A.class ("flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-sm font-semibold " ++ color)
                 , A.attribute "aria-expanded"
                     (if expanded then
                         "true"
@@ -544,14 +1122,25 @@ accordion model section key title color inert content =
                 , A.attribute "aria-controls" contentId
                 , E.onClick (ToggleSection section)
                 ]
-                [ Html.text title
-                , Html.span [ A.attribute "aria-hidden" "true" ]
+                [ Html.span []
+                    [ Html.span [ A.attribute "aria-hidden" "true", A.class "mr-1.5 opacity-70" ]
+                        [ Html.text
+                            (if expanded then
+                                "▾"
+
+                             else
+                                "▸"
+                            )
+                        ]
+                    , Html.text title
+                    ]
+                , Html.span [ A.attribute "aria-hidden" "true", A.class "text-xs opacity-70" ]
                     [ Html.text
                         (if expanded then
-                            "−"
+                            "[-]"
 
                          else
-                            "+"
+                            "[+]"
                         )
                     ]
                 ]
@@ -562,10 +1151,10 @@ accordion model section key title color inert content =
             , A.attribute "aria-labelledby" headingId
             , A.class
                 (if section == WorkSection then
-                    "px-1 pb-1 sm:px-2 sm:pb-2"
+                    "px-1 pb-1 sm:px-1.5 sm:pb-1.5"
 
                  else
-                    "p-3 pt-0 sm:p-5 sm:pt-0"
+                    "px-2 pb-2 pt-0"
                 )
             ]
             [ content ]

@@ -11,7 +11,7 @@ import WorkPlan as W
 
 
 type alias Query =
-    { id : Maybe String, start : Maybe WorkDate.Day, end : Maybe WorkDate.Day, state : String, offset : Int, limit : Int, revision : Maybe Int }
+    { id : Maybe String, modality : Maybe String, start : Maybe WorkDate.Day, end : Maybe WorkDate.Day, state : String, offset : Int, limit : Int, revision : Maybe Int }
 
 
 decoder : D.Decoder Query
@@ -19,9 +19,10 @@ decoder =
     D.keyValuePairs D.value
         |> D.andThen
             (\fields ->
-                if List.all (\( key, _ ) -> List.member key [ "id", "desde", "hasta", "estado", "desplazamiento", "limite", "revision" ]) fields then
-                    D.map7 Query
+                if List.all (\( key, _ ) -> List.member key [ "id", "modalidad", "desde", "hasta", "estado", "desplazamiento", "limite", "revision" ]) fields then
+                    D.map8 Query
                         (optional "id" Nothing (D.map Just D.string))
+                        (optional "modalidad" Nothing (D.map Just D.string))
                         (optional "desde" Nothing (D.map Just WorkCodec.day))
                         (optional "hasta" Nothing (D.map Just WorkCodec.day))
                         (optional "estado" "abiertos" D.string)
@@ -49,7 +50,10 @@ optional key fallback decode =
 
 run : Query -> Domain.Board -> Result String E.Value
 run query board =
-    if query.offset < 0 || query.limit < 1 || query.limit > 200 || not (List.member query.state [ "abiertos", "terminados", "borrados", "todos" ]) then
+    if not (List.member query.modality [ Nothing, Just "trabajo", Just "cita" ]) then
+        Err "Modalidad inválida; usa trabajo o cita."
+
+    else if query.offset < 0 || query.limit < 1 || query.limit > 200 || not (List.member query.state [ "abiertos", "terminados", "borrados", "todos" ]) then
         Err "Filtros de trabajo inválidos."
 
     else if (query.offset > 0 && query.revision == Nothing) || (query.revision /= Nothing && query.revision /= Just board.revision) then
@@ -61,10 +65,20 @@ run query board =
                 (\dates ->
                     let
                         works =
-                            Dict.values board.workPlan.works
+                            Dict.values (Domain.works board)
                                 |> List.filter
                                     (\item ->
                                         (query.id == Nothing || query.id == Just item.id)
+                                            && (case query.modality of
+                                                    Just "trabajo" ->
+                                                        not (W.isAppointment item)
+
+                                                    Just "cita" ->
+                                                        W.isAppointment item
+
+                                                    _ ->
+                                                        True
+                                               )
                                             && (case query.state of
                                                     "abiertos" ->
                                                         item.status == W.Open
@@ -102,9 +116,9 @@ run query board =
                                 E.null
                           )
                         , ( "trabajos", E.list WorkCodec.work selected )
-                        , ( "propuestas", E.list WorkCodec.proposal (Dict.values board.workPlan.proposals) )
+                        , ( "propuestas", E.list WorkCodec.proposal (Dict.values (Domain.agenda board).proposals) )
                         , ( "relaciones", E.list WorkCodec.snapshot (Domain.workLinks board) )
-                        , ( "disponibilidad", E.list (availability board.workPlan) dates )
+                        , ( "disponibilidad", E.list (availability (Domain.agenda board)) dates )
                         ]
                 )
 

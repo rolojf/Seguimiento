@@ -19,9 +19,9 @@ La idea es programar todo con Elm y evitar hasta donde sea posible, programar en
 
 
 ## Organización
-- `src/Domain.elm`: datos tipados, mensajes del tablero y plantillas de tareas.
-- `src/BoardStore.elm`: validación y cambios de estado con control de versiones.
-- `src/Backup.elm`: importación de respaldos D1 v1 y Lamdera v2–v6; exportación v6.
+- `src/Domain.elm`: datos tipados, mensajes del tablero y plantillas editables iniciales (`Nueva OTI`, `Entregas`).
+- `src/BoardStore.elm`: validación y cambios de estado con control de versiones (incluye plantillas y generación automática de pendientes/requisitos por proceso).
+- `src/Backup.elm`: importación de respaldos D1 v1 y Lamdera v2–v8; exportación v8.
 - `src/WorkPlan.elm`, `src/WorkDate.elm`: modelo, transiciones y fechas de Trabajo Profundo.
 - `src/DeepWork.elm`, `src/Calendar.elm`: interfaz y calendario adaptado; atribución en `public/licenses`.
 - `src/WorkApi.elm`, `src/WorkCodec.elm`: consulta y formato de propuestas/respaldos.

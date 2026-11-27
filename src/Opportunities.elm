@@ -1,4 +1,4 @@
-module Opportunities exposing (Model, Msg, add, init, isAdd, selection, settle, update, view)
+module Opportunities exposing (Model, Msg, add, askComplete, edit, init, isAdd, isEditing, selection, settle, update, view, visibleIds)
 
 import Box
 import Browser.Dom as Dom
@@ -62,22 +62,7 @@ type Intent
 
 type DragState
     = Still
-    | Measuring Drag
-    | Moving Drag Dom.Element
-
-
-type alias Drag =
-    { token : Int
-    , ref : Ref
-    , pointerId : Int
-    , start : Point
-    , current : Point
-    , original : Placement
-    }
-
-
-type alias Point =
-    { x : Float, y : Float }
+    | Dragging Ref Placement (Maybe ( Rating, Rating ))
 
 
 type TextField
@@ -137,10 +122,9 @@ type Msg
     | CancelAction
     | Ignore
     | DismissUndo
-    | StartDrag String Int Point
-    | GotBounds Int (Result Dom.Error Dom.Element)
-    | MovePointer Int Point
-    | EndDrag Int Point
+    | StartDrag String
+    | DragOverCell Rating Rating
+    | DropOnCell Rating Rating
     | CancelDrag
     | MoveKey String Direction Step
 
@@ -150,9 +134,63 @@ add =
     Add
 
 
+edit : String -> Msg
+edit =
+    Edit
+
+
 isAdd : Msg -> Bool
 isAdd msg =
     msg == Add
+
+
+isEditing : Model -> Bool
+isEditing model =
+    case model.panel of
+        Editor _ _ ->
+            True
+
+        Confirmation _ _ ->
+            True
+
+        _ ->
+            False
+
+
+askComplete : User -> Board -> String -> Maybe Msg
+askComplete user board id =
+    if user /= UserOne then
+        Nothing
+
+    else
+        active id board |> Maybe.map (\item -> AskComplete (Domain.ref item))
+
+
+visibleIds : Board -> Model -> List String
+visibleIds board model =
+    Dict.values board.opportunities
+        |> List.filter (\item -> item.location == Domain.OnBoard)
+        |> List.filter
+            (case model.status of
+                ActiveOnly ->
+                    Domain.opportunityActive
+
+                CompletedOnly ->
+                    Domain.opportunityComplete
+
+                DiscardedOnly ->
+                    Domain.opportunityDiscarded
+
+                BoxOnly ->
+                    \_ -> False
+            )
+        |> List.filter
+            (\item ->
+                (model.category == Nothing || model.category == Just item.fields.category)
+                    && (model.kind == Nothing || model.kind == Just item.fields.kind)
+            )
+        |> List.sortBy (\item -> ( 5 - Domain.rating item.fields.z, Domain.rating item.fields.x, item.createdAt ))
+        |> List.map .id
 
 
 
@@ -188,11 +226,6 @@ init =
     }
 
 
-plotId : String
-plotId =
-    "opportunity-map"
-
-
 offsetLimit : Float
 offsetLimit =
     0.32
@@ -203,13 +236,8 @@ fineStep =
     0.06
 
 
-dragThreshold : Float
-dragThreshold =
-    5
-
-
-blank : OpportunityFields
-blank =
+blank : User -> OpportunityFields
+blank user =
     { title = ""
     , category = Ventex
     , kind = OpportunityKind
@@ -218,22 +246,22 @@ blank =
     , z = Three
     , notes = ""
     , source = ""
-    , proposed = True
+    , proposed = user /= UserOne
     }
 
 
-update : Msg -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
-update msg board model =
+update : User -> Msg -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
+update user msg board model =
     case model.request of
         Waiting _ ->
             unchanged model
 
         Idle ->
-            updateReady msg board model
+            updateReady user msg board model
 
 
-updateReady : Msg -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
-updateReady msg board model =
+updateReady : User -> Msg -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
+updateReady user msg board model =
     case msg of
         FilterCategory category ->
             unchanged { model | category = category, drag = Still }
@@ -253,10 +281,14 @@ updateReady msg board model =
 
         Add ->
             if canAdd model then
+                let
+                    initial =
+                        blank user
+                in
                 ( { model
                     | panel =
                         Editor New
-                            { blank
+                            { initial
                                 | category = Maybe.withDefault Ventex model.category
                                 , kind = Maybe.withDefault OpportunityKind model.kind
                             }
@@ -288,7 +320,7 @@ updateReady msg board model =
                     unchanged { model | panel = Closed, error = Nothing }
 
                 _ ->
-                    unchanged (cancelDrag model)
+                    unchanged { model | drag = Still }
 
         SetText textField value ->
             editFields (setText textField value) model
@@ -386,36 +418,37 @@ updateReady msg board model =
         DismissUndo ->
             unchanged { model | undo = Nothing }
 
-        StartDrag id pointerId point ->
-            startDrag id pointerId point board model
+        StartDrag id ->
+            startDrag id board model
 
-        GotBounds token result ->
-            case ( model.drag, result ) of
-                ( Measuring drag, Ok bounds ) ->
-                    if drag.token == token && bounds.element.width > 0 && bounds.element.height > 0 then
-                        unchanged { model | drag = Moving drag bounds }
-
-                    else
+        DragOverCell x z ->
+            case model.drag of
+                Dragging ref original current ->
+                    if current == Just ( x, z ) then
                         unchanged model
 
-                ( Measuring drag, Err _ ) ->
-                    if drag.token == token then
+                    else
+                        unchanged { model | drag = Dragging ref original (Just ( x, z )) }
+
+                Still ->
+                    unchanged model
+
+        DropOnCell x z ->
+            case model.drag of
+                Dragging ref original _ ->
+                    if original.x == x && original.y == z then
                         unchanged { model | drag = Still }
 
                     else
-                        unchanged model
+                        submit ChangeItem
+                            (MoveOpportunity ref { x = x, y = z, dx = 0, dy = 0 })
+                            { model | drag = Still }
 
-                _ ->
+                Still ->
                     unchanged model
 
-        MovePointer pointerId point ->
-            unchanged (movePointer pointerId point model)
-
-        EndDrag pointerId point ->
-            endDrag pointerId point model
-
         CancelDrag ->
-            unchanged (cancelDrag model)
+            unchanged { model | drag = Still }
 
         MoveKey id direction step ->
             case model.panel of
@@ -582,8 +615,8 @@ placement item =
     { x = item.fields.x, y = item.fields.z, dx = item.dx, dy = item.dy }
 
 
-startDrag : String -> Int -> Point -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
-startDrag id pointerId point board model =
+startDrag : String -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
+startDrag id board model =
     case model.panel of
         Editor _ _ ->
             unchanged model
@@ -594,117 +627,10 @@ startDrag id pointerId point board model =
         _ ->
             case active id board of
                 Just item ->
-                    let
-                        token =
-                            model.dragToken + 1
-
-                        drag =
-                            { token = token, ref = Domain.ref item, pointerId = pointerId, start = point, current = point, original = placement item }
-                    in
-                    ( { model | drag = Measuring drag, dragToken = token, skipClick = Nothing }
-                    , Dom.getElement plotId |> Task.attempt (GotBounds token)
-                    , Nothing
-                    )
+                    unchanged { model | drag = Dragging (Domain.ref item) (placement item) Nothing, skipClick = Nothing }
 
                 Nothing ->
                     unchanged model
-
-
-movePointer : Int -> Point -> Model -> Model
-movePointer pointerId point model =
-    case model.drag of
-        Measuring drag ->
-            if drag.pointerId == pointerId then
-                { model | drag = Measuring { drag | current = point } }
-
-            else
-                model
-
-        Moving drag bounds ->
-            if drag.pointerId == pointerId then
-                { model | drag = Moving { drag | current = point } bounds }
-
-            else
-                model
-
-        Still ->
-            model
-
-
-endDrag : Int -> Point -> Model -> ( Model, Cmd Msg, Maybe Change )
-endDrag pointerId point model =
-    case (movePointer pointerId point model).drag of
-        Moving drag bounds ->
-            if drag.pointerId == pointerId then
-                if moved drag then
-                    submit ChangeItem
-                        (MoveOpportunity drag.ref (dragPlacement drag bounds))
-                        { model | skipClick = Just drag.ref.id }
-
-                else
-                    unchanged { model | drag = Still }
-
-            else
-                unchanged model
-
-        Measuring drag ->
-            if drag.pointerId == pointerId then
-                unchanged (cancelDrag model)
-
-            else
-                unchanged model
-
-        Still ->
-            unchanged model
-
-
-cancelDrag : Model -> Model
-cancelDrag model =
-    let
-        skip drag =
-            if moved drag then
-                Just drag.ref.id
-
-            else
-                model.skipClick
-    in
-    case model.drag of
-        Measuring drag ->
-            { model | drag = Still, skipClick = skip drag }
-
-        Moving drag _ ->
-            { model | drag = Still, skipClick = skip drag }
-
-        Still ->
-            model
-
-
-moved : Drag -> Bool
-moved drag =
-    (drag.current.x - drag.start.x) ^ 2 + (drag.current.y - drag.start.y) ^ 2 >= dragThreshold ^ 2
-
-
-dragPlacement : Drag -> Dom.Element -> Placement
-dragPlacement drag bounds =
-    let
-        -- Both pointer coordinates and Browser.Dom coordinates use the document.
-        column =
-            toFloat (Domain.rating drag.original.x) - 0.5 + drag.original.dx + (drag.current.x - drag.start.x) / (bounds.element.width / 5)
-
-        row =
-            5.5 - toFloat (Domain.rating drag.original.y) + drag.original.dy + (drag.current.y - drag.start.y) / (bounds.element.height / 5)
-
-        x =
-            Domain.fromRating (floor column + 1)
-
-        y =
-            Domain.fromRating (5 - floor row)
-    in
-    { x = x
-    , y = y
-    , dx = clampOffset (column - (toFloat (Domain.rating x) - 0.5))
-    , dy = clampOffset (row - (5.5 - toFloat (Domain.rating y)))
-    }
 
 
 clampOffset : Float -> Float
@@ -743,8 +669,8 @@ keyboardPlacement direction step current =
             }
 
 
-view : SaveState -> User -> Board -> Maybe String -> Model -> Html Msg
-view saveState user board opportunityFilter model =
+view : SaveState -> User -> Board -> Maybe String -> Maybe String -> Model -> Html Msg
+view saveState user board opportunityFilter focusedItem model =
     let
         state =
             if saveState == Saving || model.request /= Idle then
@@ -781,25 +707,24 @@ view saveState user board opportunityFilter model =
     in
     Html.section
         [ Attr.id "oportunidades"
-        , Attr.class "rounded-2xl border border-stone-200 bg-white p-4 shadow-sm sm:p-6"
+        , Attr.class "rounded-sm border border-stone-200 bg-white p-2 sm:p-3"
         , Attr.attribute "aria-labelledby" "opportunities-heading"
         , Events.custom "keydown" (keyEvent escapeDecoder)
         ]
-        [ Html.div [ Attr.class "flex flex-wrap items-start justify-between gap-4" ]
-            [ Html.div []
-                [ Html.p [ Attr.class "text-sm font-semibold uppercase tracking-widest text-emerald-700" ] [ Html.text "Dónde enfocar tu esfuerzo" ]
-                , Html.h2 [ Attr.id "opportunities-heading", Attr.class "mt-1 text-xl font-semibold text-stone-900" ] [ Html.text "Oportunidades y responsabilidades" ]
-                , Html.p [ Attr.class "mt-1 text-sm text-stone-500" ]
+        [ Html.div [ Attr.class "flex flex-wrap items-center justify-between gap-2" ]
+            [ Html.div [ Attr.class "flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5" ]
+                [ Html.h2 [ Attr.id "opportunities-heading", Attr.class "text-base font-semibold text-stone-900" ] [ Html.text "Oportunidades y responsabilidades" ]
+                , Html.p [ Attr.class "text-xs text-stone-500" ]
                     [ Html.text
                         (case model.status of
                             ActiveOnly ->
-                                "Más fácil y con mayor potencial, hacia arriba a la derecha."
+                                "Más fácil y mayor potencial hacia arriba a la derecha."
 
                             CompletedOnly ->
-                                "Elementos completados, del más reciente al más antiguo."
+                                "Completados, del más reciente al más antiguo."
 
                             DiscardedOnly ->
-                                "Elementos descartados, del más reciente al más antiguo."
+                                "Descartados, del más reciente al más antiguo."
 
                             BoxOnly ->
                                 "Elementos en espera de esta sección."
@@ -810,19 +735,18 @@ view saveState user board opportunityFilter model =
                 [ Attr.id "opportunity-add"
                 , Attr.type_ "button"
                 , Attr.disabled (state == Saving || not (canAdd model))
-                , Attr.title "Añadir oportunidad (Ctrl+O)"
-                , Attr.attribute "aria-keyshortcuts" "Control+O"
+                , Attr.title "Añadir oportunidad"
                 , Attr.class (primary ++ " disabled:cursor-wait disabled:opacity-50")
                 , Events.onClick Add
                 ]
-                [ Html.text "Añadir ", Html.u [] [ Html.text "o" ], Html.text "portunidad" ]
+                [ Html.text "+ Añadir oportunidad" ]
             ]
-        , Html.div [ Attr.class "my-4 flex flex-wrap gap-3" ]
+        , Html.div [ Attr.class "my-2 flex flex-wrap gap-2" ]
             [ filterButtons "Estado" model.status FilterStatus [ ( ActiveOnly, "Vigentes" ), ( CompletedOnly, "Completados" ), ( DiscardedOnly, "Descartados" ), ( BoxOnly, "Box" ) ]
             , filterButtons "Categoría" model.category FilterCategory [ ( Nothing, "Ambas" ), ( Just Ventex, "Ventex" ), ( Just Contractor, "Contratista" ) ]
             , filterButtons "Tipo" model.kind FilterKind [ ( Nothing, "Ambas" ), ( Just OpportunityKind, "Oportunidades" ), ( Just Responsibility, "Responsabilidades" ) ]
             ]
-        , Html.p [ Attr.hidden (model.status == BoxOnly), Attr.class "mb-4 text-sm text-stone-600" ]
+        , Html.p [ Attr.hidden (model.status == BoxOnly), Attr.class "mb-2 text-xs text-stone-600" ]
             [ Html.text
                 (String.fromInt (List.length visible)
                     ++ (case model.status of
@@ -850,18 +774,18 @@ view saveState user board opportunityFilter model =
                 Html.div
                     [ Attr.class
                         (if model.panel == Closed then
-                            "grid min-w-0 gap-6"
+                            "grid min-w-0 gap-3"
 
                          else
-                            "grid min-w-0 gap-6 xl:grid-cols-[minmax(0,1fr)_20rem]"
+                            "grid min-w-0 gap-3 xl:grid-cols-[minmax(0,1fr)_19rem]"
                         )
                     ]
-                    [ viewMap state user (List.sortBy (\item -> ( item.createdAt, item.id )) visible) opportunityFilter model
+                    [ viewMap state user (List.sortBy (\item -> ( item.createdAt, item.id )) visible) opportunityFilter focusedItem model
                     , viewPanel state user board model.panel
                     ]
 
             DiscardedOnly ->
-                Html.div [ Attr.class "grid min-w-0 gap-6" ]
+                Html.div [ Attr.class "grid min-w-0 gap-3" ]
                     [ viewDiscarded state user visible
                     , viewPanel state user board model.panel
                     ]
@@ -870,10 +794,10 @@ view saveState user board opportunityFilter model =
                 Html.div
                     [ Attr.class
                         (if model.panel == Closed then
-                            "grid min-w-0 gap-6"
+                            "grid min-w-0 gap-3"
 
                          else
-                            "grid min-w-0 gap-6 xl:grid-cols-[minmax(0,1fr)_20rem]"
+                            "grid min-w-0 gap-3 xl:grid-cols-[minmax(0,1fr)_19rem]"
                         )
                     ]
                     [ viewCompleted state user visible
@@ -950,110 +874,104 @@ viewDiscarded state user items =
             )
 
 
-viewMap : SaveState -> User -> List Opportunity -> Maybe String -> Model -> Html Msg
-viewMap state user items opportunityFilter model =
+viewMap : SaveState -> User -> List Opportunity -> Maybe String -> Maybe String -> Model -> Html Msg
+viewMap state user items opportunityFilter focusedItem model =
+    let
+        potentials =
+            [ Five, Four, Three, Two, One ]
+
+        eases =
+            [ One, Two, Three, Four, Five ]
+
+        matrixRows =
+            List.concatMap
+                (\z ->
+                    Html.div [ Attr.class "opp-axis-y", Attr.attribute "aria-hidden" "true" ]
+                        [ Html.text (String.fromInt (Domain.rating z)) ]
+                        :: List.map (viewCell state user items opportunityFilter focusedItem model z) eases
+                )
+                potentials
+
+        xAxisRow =
+            Html.div [ Attr.class "opp-axis-x-spacer", Attr.attribute "aria-hidden" "true" ] []
+                :: List.map
+                    (\x ->
+                        Html.div [ Attr.class "opp-axis-x", Attr.attribute "aria-hidden" "true" ]
+                            [ Html.text (String.fromInt (Domain.rating x)) ]
+                    )
+                    eases
+    in
     Html.div [ Attr.class "min-w-0" ]
-        [ Html.p [ Attr.class "mb-2 text-sm text-stone-600" ] [ Html.text "Beneficio potencial ↑ · 5: mayor potencial" ]
-        , Html.div [ Attr.class "overflow-x-auto pb-4" ]
-            [ Html.div [ Attr.class "grid min-w-[840px] grid-cols-[1.5rem_minmax(0,1fr)]" ]
-                [ Html.div [ Attr.class "grid grid-rows-5 items-center text-sm text-stone-500", Attr.style "height" (mapHeight items) ]
-                    (List.map (\number -> Html.span [] [ Html.text (String.fromInt number) ]) [ 5, 4, 3, 2, 1 ])
-                , Html.div
-                    ([ Attr.id plotId
-                     , Attr.class "relative rounded-lg bg-stone-50"
-                     , Attr.style "height" (mapHeight items)
-                     , Attr.attribute "role" "group"
-                     , Attr.attribute "aria-label" "Mapa. Facilidad horizontal del 1 al 5; potencial vertical del 1 al 5."
-                     ]
-                        ++ mapEvents state
-                    )
-                    (Html.div [ Attr.class "pointer-events-none absolute inset-0 grid grid-cols-5 grid-rows-5 overflow-hidden rounded-lg border-l border-t border-stone-200", Attr.attribute "aria-hidden" "true" ]
-                        (List.range 0 24
-                            |> List.map
-                                (\index ->
-                                    Html.div
-                                        [ Attr.class
-                                            (if index < 5 && modBy 5 index >= 3 then
-                                                "border-b border-r border-stone-200 bg-emerald-50"
-
-                                             else
-                                                "border-b border-r border-stone-200"
-                                            )
-                                        ]
-                                        []
-                                )
-                        )
-                        :: (if List.isEmpty items then
-                                [ Html.p [ Attr.class "pointer-events-none absolute inset-x-6 top-44 text-center text-base text-stone-500" ] [ Html.text "No hay elementos en este filtro. Añade uno o cambia los filtros." ] ]
-
-                            else
-                                List.map (viewLabel state user items opportunityFilter model) items
-                           )
-                    )
-                , Html.div [] []
-                , Html.div [ Attr.class "mt-2 grid grid-cols-5 text-center text-sm text-stone-500", Attr.attribute "aria-hidden" "true" ]
-                    (List.range 1 5 |> List.map (\number -> Html.span [] [ Html.text (String.fromInt number) ]))
+        [ Html.p [ Attr.class "mb-1 text-xs text-stone-600" ] [ Html.text "Beneficio potencial ↑ · 5: mayor potencial" ]
+        , Html.div [ Attr.class "overflow-x-auto pb-1" ]
+            [ Html.div
+                [ Attr.id "opportunity-map"
+                , Attr.class "opp-matrix"
+                , Attr.attribute "role" "group"
+                , Attr.attribute "aria-label" "Mapa. Facilidad horizontal del 1 al 5; potencial vertical del 1 al 5."
                 ]
+                (matrixRows ++ xAxisRow)
             ]
-        , Html.div [ Attr.class "flex justify-between gap-3 text-sm text-stone-600" ]
+        , if List.isEmpty items then
+            Html.p [ Attr.class "my-2 text-center text-xs text-stone-500" ]
+                [ Html.text "No hay elementos en este filtro. Añade uno o cambia los filtros." ]
+
+          else
+            Html.text ""
+        , Html.div [ Attr.class "mt-1 flex justify-between gap-2 text-xs text-stone-600" ]
             [ Html.span [] [ Html.text "1: difícil / indirecta" ]
             , Html.strong [] [ Html.text "Facilidad →" ]
             , Html.span [] [ Html.text "5: fácil / simple" ]
             ]
-        , Html.p [ Attr.id "opportunity-map-help", Attr.class "mt-4 border-t border-stone-100 pt-3 text-sm leading-relaxed text-stone-500" ]
-            [ Html.text "Selecciona un elemento para filtrar pendientes y resaltar sus trabajos. Posición = facilidad y potencial; color = cercanía. Las etiquetas se separan dentro de cada fila sin cambiar calificaciones. Arrastra para cambiar facilidad y potencial; salir cancela. Flechas: una celda. Mayús + flechas: ajuste fino. Cambia la cercanía en Editar. En pantallas pequeñas, desplaza el mapa horizontalmente." ]
+        , Html.p [ Attr.id "opportunity-map-help", Attr.class "font-prose mt-2 border-t border-stone-100 pt-1.5 text-xs text-stone-500" ]
+            [ Html.text "Selecciona un elemento para filtrar pendientes y resaltar sus trabajos. Posición = facilidad y potencial; color = cercanía. Arrastra a otro cuadrante o usa las flechas para cambiar facilidad y potencial; cambia la cercanía en Editar." ]
         ]
 
 
-
--- One lane per label in a potential row prevents overlaps, even at identical scores.
-
-
-rowSize : List Opportunity -> Float
-rowSize items =
-    List.range 1 5
-        |> List.map (\level -> List.filter (\item -> Domain.rating item.fields.z == level) items |> List.length)
-        |> List.maximum
-        |> Maybe.withDefault 0
-        |> (\count -> max 96 (toFloat count * 48 + 24))
-
-
-mapHeight : List Opportunity -> String
-mapHeight items =
-    String.fromFloat (rowSize items * 5) ++ "px"
-
-
-labelTop : List Opportunity -> Opportunity -> Placement -> Float
-labelTop items item point =
+viewCell : SaveState -> User -> List Opportunity -> Maybe String -> Maybe String -> Model -> Rating -> Rating -> Html Msg
+viewCell state user items opportunityFilter focusedItem model z x =
     let
-        peers =
-            List.filter (\other -> other.fields.z == item.fields.z) items
-                |> List.sortBy (\other -> ( other.dy, Domain.rating other.fields.x, other.id ))
+        cellItems =
+            items
+                |> List.filter (\item -> item.fields.x == x && item.fields.z == z)
+                |> List.sortBy (\item -> ( item.dy, item.createdAt, item.id ))
 
-        index =
-            peers |> List.indexedMap Tuple.pair |> List.filter (\( _, other ) -> other.id == item.id) |> List.head |> Maybe.map Tuple.first |> Maybe.withDefault 0
-
-        lane =
-            (toFloat index + 0.5) / toFloat (max 1 (List.length peers))
-    in
-    (5 - toFloat (Domain.rating point.y) + lane + point.dy * 12 / rowSize items) * 20
-
-
-viewLabel : SaveState -> User -> List Opportunity -> Maybe String -> Model -> Opportunity -> Html Msg
-viewLabel state user items opportunityFilter model item =
-    let
-        point =
+        isOver =
             case model.drag of
-                Moving drag bounds ->
-                    if drag.ref.id == item.id && moved drag then
-                        dragPlacement drag bounds
-
-                    else
-                        placement item
+                Dragging _ _ (Just ( ox, oz )) ->
+                    ox == x && oz == z
 
                 _ ->
-                    placement item
+                    False
 
+        isTarget =
+            z == Five && (x == Four || x == Five)
+
+        dropAttrs =
+            if state == Ready then
+                [ Events.preventDefaultOn "dragover" (Decode.succeed ( DragOverCell x z, True ))
+                , Events.preventDefaultOn "drop" (Decode.succeed ( DropOnCell x z, True ))
+                ]
+
+            else
+                []
+    in
+    Html.div
+        ([ Attr.classList
+            [ ( "opp-cell", True )
+            , ( "opp-cell-target", isTarget && not isOver )
+            , ( "opp-cell-over", isOver )
+            ]
+         , Attr.attribute "data-cell" (String.fromInt (Domain.rating x) ++ "-" ++ String.fromInt (Domain.rating z))
+         ]
+            ++ dropAttrs
+        )
+        (List.map (viewLabel state user opportunityFilter focusedItem model) cellItems)
+
+
+viewLabel : SaveState -> User -> Maybe String -> Maybe String -> Model -> Opportunity -> Html Msg
+viewLabel state user opportunityFilter focusedItem model item =
+    let
         description =
             item.fields.title ++ ". " ++ Domain.kindLabel item.fields.kind ++ ". " ++ Domain.categoryLabel item.fields.category ++ ". Facilidad " ++ String.fromInt (Domain.rating item.fields.x) ++ ", cercanía " ++ String.fromInt (Domain.rating item.fields.y) ++ ", potencial " ++ String.fromInt (Domain.rating item.fields.z) ++ " de 5."
 
@@ -1069,22 +987,35 @@ viewLabel state user items opportunityFilter model item =
 
         selected =
             opportunityFilter == Just item.id
+
+        isDragging =
+            case model.drag of
+                Dragging ref _ _ ->
+                    ref.id == item.id
+
+                Still ->
+                    False
     in
     Html.div
-        [ Attr.class "absolute z-10 -translate-x-1/2 -translate-y-1/2 hover:z-20 focus-within:z-20"
-        , Attr.style "left" ("clamp(110px, " ++ percent ((toFloat (Domain.rating point.x) - 0.5 + point.dx) * 20) ++ ", calc(100% - 134px))")
-        , Attr.style "top" (percent (labelTop items item point))
-        , Attr.style "width" "200px"
-        , Attr.style "height" "32px"
+        [ Attr.id ("kbd-item-" ++ item.id)
+        , Attr.tabindex -1
+        , Attr.classList [ ( "opp-tag-row", True ), ( "opacity-50", isDragging ), ( "kbd-item-focused", focusedItem == Just item.id ) ]
         ]
         [ Html.button
             ([ Attr.type_ "button"
              , Attr.disabled (state == Saving)
+             , Attr.draggable
+                (if state == Ready then
+                    "true"
+
+                 else
+                    "false"
+                )
              , Attr.class
-                ("relative h-full w-full cursor-grab rounded-md border-2 px-2 text-sm focus:outline-none focus:ring-4 focus:ring-emerald-200 disabled:cursor-wait "
+                ("opp-tag-btn focus:outline-none focus:ring-2 focus:ring-emerald-300 disabled:cursor-wait "
                     ++ color
                     ++ (if selected then
-                            " ring-2 ring-stone-800 ring-offset-2"
+                            " ring-2 ring-stone-800 ring-offset-1"
 
                         else
                             ""
@@ -1097,8 +1028,6 @@ viewLabel state user items opportunityFilter model item =
                  else
                     "false"
                 )
-             , Attr.style "touch-action" "none"
-             , Attr.style "user-select" "none"
              , Attr.style "border-style"
                 (if item.fields.proposed then
                     "dashed"
@@ -1115,7 +1044,7 @@ viewLabel state user items opportunityFilter model item =
                         else
                             ""
                        )
-                    ++ (if item.review == NeedsReview user then
+                    ++ (if user == UserOne && item.review /= Reviewed then
                             " Pendiente de tu revisión."
 
                         else
@@ -1126,7 +1055,8 @@ viewLabel state user items opportunityFilter model item =
              , Events.onClick (Select item.id)
              ]
                 ++ (if state == Ready then
-                        [ Events.on "pointerdown" (startDecoder item.id)
+                        [ Events.on "dragstart" (Decode.succeed (StartDrag item.id))
+                        , Events.on "dragend" (Decode.succeed CancelDrag)
                         , Events.custom "keydown" (keyEvent (moveDecoder item.id))
                         ]
 
@@ -1135,11 +1065,27 @@ viewLabel state user items opportunityFilter model item =
                    )
             )
             [ Html.span [ Attr.class "block truncate" ] [ Html.text item.fields.title ]
-            , Html.span [ Attr.class "pointer-events-none absolute -right-1 -top-1" ]
-                [ reviewBadge user item.review ]
             ]
+        , confirmControl state user item
         , completionControl state user item
         ]
+
+
+confirmControl : SaveState -> User -> Opportunity -> Html Msg
+confirmControl state user item =
+    if user == UserOne && item.review /= Reviewed then
+        Html.button
+            [ Attr.type_ "button"
+            , Attr.disabled (state == Saving)
+            , Attr.class "inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-amber-600 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-50"
+            , Attr.title ("Confirmar «" ++ item.fields.title ++ "»")
+            , Attr.attribute "aria-label" ("Confirmar «" ++ item.fields.title ++ "»")
+            , Events.stopPropagationOn "click" (Decode.succeed ( Confirm (Domain.ref item), True ))
+            ]
+            [ Html.text "!" ]
+
+    else
+        Html.text ""
 
 
 completionControl : SaveState -> User -> Opportunity -> Html Msg
@@ -1158,13 +1104,11 @@ completionControl state user item =
         controlId =
             "opportunity-completion-" ++ item.id
     in
-    -- Keep the checkbox beside the button; its events never select or drag the bubble.
+    -- Keep the checkbox beside the button; its events never select or drag the tag.
     Html.label
         [ Attr.for controlId
         , Attr.title label
-        , Attr.class "absolute left-full top-1/2 ml-0.5 inline-flex -translate-y-1/2 items-center rounded bg-white/90 p-1"
-        , Events.stopPropagationOn "pointerdown" (Decode.succeed ( Ignore, True ))
-        , Events.stopPropagationOn "pointerup" (Decode.succeed ( Ignore, True ))
+        , Attr.class "inline-flex shrink-0 items-center rounded-sm bg-white/90 p-0.5"
         , Events.stopPropagationOn "click" (Decode.succeed ( Ignore, True ))
         ]
         [ Html.input
@@ -1194,11 +1138,6 @@ completionControl state user item =
         ]
 
 
-percent : Float -> String
-percent value =
-    String.fromFloat value ++ "%"
-
-
 viewPanel : SaveState -> User -> Board -> Panel -> Html Msg
 viewPanel state user board panel =
     case panel of
@@ -1214,7 +1153,7 @@ viewPanel state user board panel =
                     Existing _ ->
                         "Editar elemento"
                 )
-                [ viewEditor state fields ]
+                [ viewEditor state user fields ]
 
         Detail id ->
             panelFrame state "Detalle" [ viewDetail state user board id ]
@@ -1274,10 +1213,10 @@ viewConfirmation state user board action reference =
 
 panelFrame : SaveState -> String -> List (Html Msg) -> Html Msg
 panelFrame state title content =
-    Html.aside [ Attr.class "min-w-0 rounded-xl border border-stone-200 bg-stone-50 p-4", Attr.attribute "aria-label" title ]
-        (Html.div [ Attr.class "mb-4 flex items-center justify-between gap-3" ]
-            [ Html.h3 [ Attr.class "font-semibold text-stone-900" ] [ Html.text title ]
-            , button state Close "Cerrar" "text-sm text-stone-600 underline"
+    Html.aside [ Attr.class "min-w-0 rounded-sm border border-stone-200 bg-stone-50 p-2.5", Attr.attribute "aria-label" title ]
+        (Html.div [ Attr.class "mb-2 flex items-center justify-between gap-2 border-b border-stone-200 pb-1.5" ]
+            [ Html.h3 [ Attr.class "text-sm font-semibold text-stone-900" ] [ Html.text title ]
+            , button state Close "Cerrar" "text-xs text-stone-600 underline"
             ]
             :: content
         )
@@ -1296,9 +1235,9 @@ canAdd model =
             model.drag == Still
 
 
-viewEditor : SaveState -> OpportunityFields -> Html Msg
-viewEditor state fields =
-    Html.form [ Events.onSubmit Save, Attr.class "space-y-4" ]
+viewEditor : SaveState -> User -> OpportunityFields -> Html Msg
+viewEditor state user fields =
+    Html.form [ Events.onSubmit Save, Attr.class "space-y-2.5" ]
         [ field "Nombre corto"
             (Html.input [ Attr.id "opportunity-title", Attr.required True, Attr.maxlength 80, Attr.value fields.title, Attr.disabled (state == Saving), Attr.class inputClass, Events.onInput (SetText Title) ] [])
         , field "Tipo"
@@ -1334,11 +1273,11 @@ viewEditor state fields =
             , ratingInput state Nearness "Cercanía" fields.y
             , ratingInput state Potential "Potencial" fields.z
             ]
-        , Html.label [ Attr.class "flex items-start gap-2 text-base text-stone-700" ]
+        , Html.label [ Attr.class "flex items-center gap-2 text-sm text-stone-700" ]
             [ Html.input
                 [ Attr.type_ "checkbox"
                 , Attr.checked fields.proposed
-                , Attr.disabled (state == Saving)
+                , Attr.disabled (state == Saving || user /= UserOne)
                 , Events.onCheck
                     (\checked ->
                         SetValidation
@@ -1351,10 +1290,10 @@ viewEditor state fields =
                     )
                 ]
                 []
-            , Html.span [] [ Html.text "Por validar", Html.small [ Attr.class "block text-sm text-stone-500" ] [ Html.text "Valor sugerido; no es una comisión confirmada." ] ]
+            , Html.span [] [ Html.text "Por validar" ]
             ]
         , field "Notas (opcional)"
-            (Html.textarea [ Attr.rows 4, Attr.maxlength 2000, Attr.value fields.notes, Attr.disabled (state == Saving), Attr.class inputClass, Events.onInput (SetText Notes) ] [])
+            (Html.textarea [ Attr.rows 4, Attr.maxlength 2000, Attr.value fields.notes, Attr.disabled (state == Saving), Attr.class (inputClass ++ " font-prose"), Events.onInput (SetText Notes) ] [])
         , field "Fuente o enlace (opcional)"
             (Html.input [ Attr.type_ "url", Attr.maxlength 2000, Attr.value fields.source, Attr.disabled (state == Saving), Attr.placeholder "https://…", Attr.class inputClass, Events.onInput (SetText Source) ] [])
         , Html.div [ Attr.class "flex gap-2" ]
@@ -1379,9 +1318,9 @@ viewDetail state user board id =
             Html.p [ Attr.class "text-base text-stone-500" ] [ Html.text "Este elemento ya no está disponible." ]
 
         Just item ->
-            Html.div [ Attr.class "space-y-4" ]
-                [ Html.p [ Attr.class "text-sm text-stone-500" ] [ Html.text (Domain.kindLabel item.fields.kind ++ " · " ++ Domain.categoryLabel item.fields.category) ]
-                , Html.h4 [ Attr.class "break-words text-lg font-semibold text-stone-900" ]
+            Html.div [ Attr.class "space-y-2.5" ]
+                [ Html.p [ Attr.class "text-xs text-stone-500" ] [ Html.text (Domain.kindLabel item.fields.kind ++ " · " ++ Domain.categoryLabel item.fields.category) ]
+                , Html.h4 [ Attr.class "break-words text-base font-semibold text-stone-900" ]
                     [ Html.text item.fields.title
                     , Html.text " "
                     , if Domain.opportunityActive item then
@@ -1390,9 +1329,9 @@ viewDetail state user board id =
                       else
                         Html.text ""
                     ]
-                , Html.dl [ Attr.class "grid grid-cols-3 gap-2 rounded-lg bg-white p-3 text-center" ]
+                , Html.dl [ Attr.class "grid grid-cols-3 gap-1.5 rounded-sm border border-stone-200 bg-white p-2 text-center" ]
                     [ score "Facilidad" item.fields.x, score "Cercanía" item.fields.y, score "Potencial" item.fields.z ]
-                , Html.p [ Attr.class "whitespace-pre-wrap break-words text-base leading-relaxed text-stone-600" ] [ Html.text item.fields.notes ]
+                , Html.p [ Attr.class "font-prose whitespace-pre-wrap break-words text-sm leading-relaxed text-stone-600" ] [ Html.text item.fields.notes ]
                 , sourceLink item.fields.source
                 , detailActions state user item
                 ]
@@ -1439,19 +1378,19 @@ detailActions state user item =
 
               else
                 Html.text ""
-            , if item.review == NeedsReview user then
+            , if user == UserOne && item.review /= Reviewed then
                 Html.text ""
 
               else
-                button state (Discard (Domain.ref item)) "Descartar" "text-base text-red-700 underline"
+                button state (Discard (Domain.ref item)) "Descartar" "text-sm text-red-700 underline"
             ]
 
 
 reviewBadge : User -> Review -> Html msg
 reviewBadge user review =
-    if review == NeedsReview user then
+    if user == UserOne && review /= Reviewed then
         Html.span
-            [ Attr.class "inline-flex h-5 w-5 items-center justify-center rounded-full bg-amber-600 text-sm font-bold text-white"
+            [ Attr.class "inline-flex h-4 w-4 items-center justify-center rounded-full bg-amber-600 text-xs font-bold text-white"
             , Attr.title "Pendiente de tu revisión"
             , Attr.attribute "role" "img"
             , Attr.attribute "aria-label" "Pendiente de tu revisión"
@@ -1464,23 +1403,26 @@ reviewBadge user review =
 
 viewReview : SaveState -> User -> Opportunity -> Html Msg
 viewReview state user item =
-    case item.review of
-        NeedsReview reviewer ->
-            if reviewer == user then
-                Html.div [ Attr.class "flex flex-wrap items-center gap-3" ]
+    if user == UserOne then
+        case item.review of
+            NeedsReview _ ->
+                Html.div [ Attr.class "flex flex-wrap items-center gap-2" ]
                     [ button state (Confirm (Domain.ref item)) "Confirmar elemento" primary
-                    , button state (Discard (Domain.ref item)) "Descartar" "text-base text-red-700 underline"
+                    , button state (Discard (Domain.ref item)) "Descartar" "text-sm text-red-700 underline"
                     ]
 
-            else
-                Html.p [ Attr.class "text-sm text-stone-600" ] [ Html.text "Pendiente de revisión del otro usuario." ]
+            Reviewed ->
+                if item.fields.proposed then
+                    button state (Validate (Domain.ref item)) "✓ Validar elemento" "w-full rounded-sm border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800"
 
-        Reviewed ->
-            if item.fields.proposed then
-                button state (Validate (Domain.ref item)) "✓ Validar elemento" "w-full rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-base text-emerald-800"
+                else
+                    Html.p [ Attr.class "text-xs text-emerald-700" ] [ Html.text "Validado" ]
 
-            else
-                Html.p [ Attr.class "text-sm text-emerald-700" ] [ Html.text "Validado" ]
+    else if item.review /= Reviewed || item.fields.proposed then
+        Html.p [ Attr.class "text-xs text-stone-600" ] [ Html.text "Pendiente de validación por Rolo." ]
+
+    else
+        Html.p [ Attr.class "text-xs text-emerald-700" ] [ Html.text "Validado" ]
 
 
 sourceLink : String -> Html msg
@@ -1500,8 +1442,8 @@ sourceLink source =
 score : String -> Rating -> Html msg
 score label rating =
     Html.div []
-        [ Html.dt [ Attr.class "text-sm text-stone-500" ] [ Html.text label ]
-        , Html.dd [ Attr.class "mt-1 text-xl text-stone-800" ] [ Html.text (String.fromInt (Domain.rating rating) ++ "/5") ]
+        [ Html.dt [ Attr.class "text-xs text-stone-500" ] [ Html.text label ]
+        , Html.dd [ Attr.class "mt-0.5 text-base font-semibold text-stone-800" ] [ Html.text (String.fromInt (Domain.rating rating) ++ "/5") ]
         ]
 
 
@@ -1535,7 +1477,7 @@ viewError error =
 
 filterButtons : String -> a -> (a -> Msg) -> List ( a, String ) -> Html Msg
 filterButtons label selected toMsg options =
-    Html.div [ Attr.class "flex flex-wrap gap-1 rounded-lg bg-stone-100 p-1", Attr.attribute "role" "group", Attr.attribute "aria-label" label ]
+    Html.div [ Attr.class "flex flex-wrap gap-0.5 rounded-sm bg-stone-100 p-0.5", Attr.attribute "role" "group", Attr.attribute "aria-label" label ]
         (List.map
             (\( value, title ) ->
                 Html.button
@@ -1550,10 +1492,10 @@ filterButtons label selected toMsg options =
                         )
                     , Attr.class
                         (if selected == value then
-                            "rounded-md bg-white px-3 py-2 text-sm font-semibold text-emerald-800 shadow-sm"
+                            "rounded-sm bg-white px-2 py-0.5 text-xs font-semibold text-emerald-800"
 
                          else
-                            "rounded-md px-3 py-2 text-sm text-stone-600 hover:bg-white"
+                            "rounded-sm px-2 py-0.5 text-xs text-stone-600 hover:bg-white"
                         )
                     ]
                     [ Html.text title ]
@@ -1569,7 +1511,7 @@ button state msg label classes =
 
 field : String -> Html msg -> Html msg
 field label input =
-    Html.label [ Attr.class "block text-base text-stone-700" ] [ Html.span [ Attr.class "mb-1 block font-medium" ] [ Html.text label ], input ]
+    Html.label [ Attr.class "block text-xs text-stone-700" ] [ Html.span [ Attr.class "mb-0.5 block font-medium" ] [ Html.text label ], input ]
 
 
 choice : SaveState -> String -> (String -> Msg) -> List ( String, String ) -> Html Msg
@@ -1600,49 +1542,17 @@ kindValue kind =
 
 inputClass : String
 inputClass =
-    "w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-base text-stone-900 focus:border-emerald-600 focus:outline-none focus:ring-1 focus:ring-emerald-600 disabled:opacity-60"
+    "w-full rounded-sm border border-stone-300 bg-white px-2 py-1 text-sm text-stone-900 focus:border-emerald-600 focus:outline-none focus:ring-1 focus:ring-emerald-600 disabled:opacity-60"
 
 
 primary : String
 primary =
-    "rounded-lg bg-emerald-800 px-4 py-2 text-base font-medium text-white hover:bg-emerald-900 disabled:opacity-50"
+    "rounded-sm bg-emerald-800 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-900 disabled:opacity-50"
 
 
 secondary : String
 secondary =
-    "rounded-lg border border-stone-300 bg-white px-3 py-2 text-base text-stone-700 hover:bg-stone-100"
-
-
-pointDecoder : Decode.Decoder Point
-pointDecoder =
-    Decode.map2 Point (Decode.field "pageX" Decode.float) (Decode.field "pageY" Decode.float)
-
-
-startDecoder : String -> Decode.Decoder Msg
-startDecoder id =
-    Decode.field "button" Decode.int
-        |> Decode.andThen
-            (\buttonNumber ->
-                if buttonNumber == 0 then
-                    Decode.map2 (StartDrag id) (Decode.field "pointerId" Decode.int) pointDecoder
-
-                else
-                    Decode.fail "Only the primary pointer starts a drag."
-            )
-
-
-mapEvents : SaveState -> List (Html.Attribute Msg)
-mapEvents state =
-    case state of
-        Saving ->
-            []
-
-        Ready ->
-            [ Events.on "pointermove" (Decode.map2 MovePointer (Decode.field "pointerId" Decode.int) pointDecoder)
-            , Events.on "pointerup" (Decode.map2 EndDrag (Decode.field "pointerId" Decode.int) pointDecoder)
-            , Events.on "pointercancel" (Decode.succeed CancelDrag)
-            , Events.on "pointerleave" (Decode.succeed CancelDrag)
-            ]
+    "rounded-sm border border-stone-300 bg-white px-2.5 py-1 text-xs text-stone-700 hover:bg-stone-100"
 
 
 keyEvent : Decode.Decoder Msg -> Decode.Decoder { message : Msg, stopPropagation : Bool, preventDefault : Bool }

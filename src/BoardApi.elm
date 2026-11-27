@@ -41,7 +41,7 @@ type PendingView
 
 type alias ProcessOptions =
     { identificador : Maybe String
-    , tipo : Maybe Domain.ProcessKind
+    , plantillaId : Maybe String
     , estado : Maybe Domain.ProcessStatus
     , pagina : PageRequest
     }
@@ -182,18 +182,14 @@ pendingDecoder =
 
 processDecoder : Decode.Decoder ProcessOptions
 processDecoder =
-    strictObject [ "id", "tipo", "estado", "pagina" ]
-        (Decode.map4 ProcessOptions
-            (optionalField "id" Nothing (Decode.map Just identifierDecoder))
-            (optionalField "tipo"
-                Nothing
-                (choice
-                    [ ( "nueva-oti", Just Domain.NewOti )
-                    , ( "entregas", Just Domain.Deliveries )
-                    , ( "todos", Nothing )
-                    ]
-                )
+    strictObject [ "id", "tipo", "plantillaId", "estado", "pagina" ]
+        (Decode.map5
+            (\identificador tipo plantilla estado pagina ->
+                ProcessOptions identificador (Maybe.map Just plantilla |> Maybe.withDefault tipo) estado pagina
             )
+            (optionalField "id" Nothing (Decode.map Just identifierDecoder))
+            (optionalField "tipo" Nothing templateFilterDecoder)
+            (optionalField "plantillaId" Nothing (Decode.map Just identifierDecoder))
             (optionalField "estado"
                 (Just Domain.ActiveProcess)
                 (choice
@@ -205,6 +201,30 @@ processDecoder =
             )
             (optionalField "pagina" (FirstPage defaultPageSize) pageDecoder)
         )
+
+
+templateFilterDecoder : Decode.Decoder (Maybe String)
+templateFilterDecoder =
+    Decode.string
+        |> Decode.andThen
+            (\valor ->
+                case valor of
+                    "todos" ->
+                        Decode.succeed Nothing
+
+                    "nueva-oti" ->
+                        Decode.succeed (Just Domain.newOtiTemplateId)
+
+                    "entregas" ->
+                        Decode.succeed (Just Domain.deliveriesTemplateId)
+
+                    _ ->
+                        if String.isEmpty (String.trim valor) then
+                            Decode.fail "Valor no admitido."
+
+                        else
+                            Decode.succeed (Just valor)
+            )
 
 
 opportunityDecoder : Decode.Decoder OpportunityOptions
@@ -409,7 +429,7 @@ decodeWrite endpoint value =
                     ( [ "id", "version" ], Decode.map DonePending referenceDecoder )
 
                 NewProcessEndpoint ->
-                    ( [ "cliente", "tipo", "fechaInicio", "contexto" ], Decode.map NewProcess processFieldsDecoder )
+                    ( [ "cliente", "tipo", "plantillaId", "fechaInicio", "contexto" ], Decode.map NewProcess processFieldsDecoder )
 
                 NewOpportunityEndpoint ->
                     ( [ "titulo", "categoria", "tipo", "facilidad", "cercania", "potencial", "notas", "fuente", "propuesta" ]
@@ -454,7 +474,29 @@ processFieldsDecoder : Decode.Decoder Domain.ProcessFields
 processFieldsDecoder =
     Decode.map4 Domain.ProcessFields
         (Decode.field "cliente" Decode.string)
-        (Decode.field "tipo" (choice [ ( "nueva-oti", Domain.NewOti ), ( "entregas", Domain.Deliveries ) ]))
+        (Decode.oneOf
+            [ Decode.field "plantillaId" identifierDecoder
+            , Decode.field "tipo"
+                (Decode.string
+                    |> Decode.andThen
+                        (\valor ->
+                            case valor of
+                                "nueva-oti" ->
+                                    Decode.succeed Domain.newOtiTemplateId
+
+                                "entregas" ->
+                                    Decode.succeed Domain.deliveriesTemplateId
+
+                                _ ->
+                                    if String.isEmpty (String.trim valor) then
+                                        Decode.fail "Plantilla no válida."
+
+                                    else
+                                        Decode.succeed valor
+                        )
+                )
+            ]
+        )
         (Decode.field "fechaInicio" Decode.string)
         (optionalField "contexto" "" Decode.string)
 
@@ -484,7 +526,7 @@ opportunityInput =
         )
         (optionalField "notas" "" Decode.string)
         (optionalField "fuente" "" Decode.string)
-        (optionalField "propuesta" False Decode.bool)
+        (optionalField "propuesta" True Decode.bool)
 
 
 ratingDecoder : Decode.Decoder Domain.Rating
@@ -540,10 +582,19 @@ checkWrite (WriteRequest revision operacion) board =
                         )
 
             DonePending reference ->
-                writeRecord reference board.pending |> Result.map (\_ -> ())
+                writeRecord reference (Domain.pendings board) |> Result.map (\_ -> ())
 
             NewProcess fields ->
-                BoardStore.validateProcess fields |> Result.mapError RejectedWrite
+                BoardStore.validateProcess fields
+                    |> Result.mapError RejectedWrite
+                    |> Result.andThen
+                        (\_ ->
+                            if Dict.member fields.templateId board.processTemplates then
+                                Ok ()
+
+                            else
+                                Err (RejectedWrite "La plantilla seleccionada no existe.")
+                        )
 
             NewOpportunity fields ->
                 BoardStore.validateOpportunity fields |> Result.mapError RejectedWrite
@@ -586,7 +637,7 @@ applyWrite now ((WriteRequest _ operacion) as request) board =
 
                             DonePending reference ->
                                 -- Los campos vigentes no provienen del cliente ni del acuse de recepción.
-                                writeRecord reference board.pending
+                                writeRecord reference (Domain.pendings board)
                                     |> Result.map
                                         (\item ->
                                             Domain.SavePending (Domain.Existing reference) item.fields Domain.KeepPosition (Domain.ChangeCompletion Domain.Done)
@@ -695,7 +746,7 @@ selectPending opciones board =
                     List.concatMap (\responsable -> Domain.completedPending responsable board) responsables
 
                 PendingDiscarded ->
-                    Dict.values board.pending
+                    Dict.values (Domain.pendings board)
                         |> List.filter (\item -> item.deleted && item.location == Domain.OnBoard && List.member item.fields.owner responsables)
                         |> List.sortBy (\item -> ( item.updatedAt, item.id ))
                         |> List.reverse
@@ -720,10 +771,10 @@ selectProcesses opciones board =
         |> List.filter
             (\item ->
                 matches opciones.identificador item.id
-                    && matches opciones.tipo item.fields.kind
+                    && matches opciones.plantillaId item.fields.templateId
                     && matches opciones.estado item.status
             )
-        |> List.sortBy (\item -> ( item.fields.startDate, item.id ))
+        |> List.sortBy (\item -> ( item.fields.startDate, item.createdAt, item.id ))
         |> List.reverse
 
 
@@ -870,6 +921,7 @@ encodePending board item =
                     [ ( "id", Encode.string item.id )
                     , ( "version", Encode.int item.version )
                     , ( "titulo", Encode.string titulo )
+                    , ( "modalidad", Encode.string "simple" )
                     , ( "responsable", encodeOwner item.fields.owner )
                     , ( "posicion", Encode.int item.position )
                     , ( "ubicacion", encodeLocation item.location )
@@ -887,24 +939,31 @@ encodeProcess : Domain.Board -> Domain.Process -> Encode.Value
 encodeProcess board proceso =
     let
         avance =
-            Domain.progress proceso
+            Domain.processProgress board proceso.id
 
-        cierre =
-            case proceso.closure of
-                Domain.Open ->
-                    Encode.object [ ( "estado", Encode.string "abierto" ) ]
+        vinculados =
+            Dict.values (Domain.pendings board)
+                |> List.filter (\item -> Domain.pendingLink board item == Just (WorkPlan.ProcessLink proceso.id))
+                |> List.filterMap (encodePending board)
 
-                Domain.PersonallyClosed motivo ->
-                    Encode.object
-                        [ ( "estado", Encode.string "cerrado-personalmente" )
-                        , ( "motivo", Encode.string motivo )
-                        ]
+        actividades =
+            Domain.linkedActivities (WorkPlan.ProcessLink proceso.id) board
+                |> List.filterMap
+                    (\item ->
+                        case Domain.asPending item of
+                            Just pending ->
+                                encodePending board pending
+
+                            Nothing ->
+                                Domain.asWork item |> Maybe.map WorkCodec.work
+                    )
     in
     Encode.object
         [ ( "id", Encode.string proceso.id )
         , ( "version", Encode.int proceso.version )
         , ( "cliente", Encode.string proceso.fields.client )
-        , ( "tipo", encodeProcessKind proceso.fields.kind )
+        , ( "plantillaId", Encode.string proceso.fields.templateId )
+        , ( "plantillaNombre", Encode.string proceso.templateName )
         , ( "fechaInicio", Encode.string proceso.fields.startDate )
         , ( "contexto", Encode.string proceso.fields.context )
         , ( "estado"
@@ -917,57 +976,16 @@ encodeProcess board proceso =
                         "completado"
                 )
           )
-        , ( "cierre", cierre )
-        , ( "resumenHistorico", Encode.string proceso.legacySummary )
-        , ( "versionPlantilla", Encode.int proceso.templateVersion )
         , ( "avance"
           , Encode.object
                 [ ( "completadas", Encode.int avance.done )
-                , ( "aplicables", Encode.int avance.applicable )
-                , ( "excluidas", Encode.int avance.excluded )
+                , ( "total", Encode.int avance.total )
                 ]
           )
-        , ( "actividades", Encode.list (encodeTask board proceso) (Domain.tasks proceso.fields.kind) )
+        , ( "pendientesVinculados", Encode.list identity vinculados )
+        , ( "actividadesVinculadas", Encode.list identity actividades )
         , ( "creadoEn", Encode.string proceso.createdAt )
         , ( "actualizadoEn", Encode.string proceso.updatedAt )
-        ]
-
-
-encodeTask : Domain.Board -> Domain.Process -> Domain.Task -> Encode.Value
-encodeTask board proceso actividad =
-    let
-        estado =
-            Domain.taskState actividad.id proceso
-
-        responsables =
-            Domain.taskOwners actividad
-
-        vinculados =
-            responsables
-                |> List.filterMap (\responsable -> Domain.linkedPending proceso.id actividad.id responsable board)
-                |> List.filterMap (encodePending board)
-    in
-    Encode.object
-        [ ( "id", Encode.string actividad.id )
-        , ( "titulo", Encode.string actividad.label )
-        , ( "descripcion", Encode.string actividad.detail )
-        , ( "permiteNoAplicar", Encode.bool actividad.allowNotApplicable )
-        , ( "condicion", Encode.string actividad.condition )
-        , ( "aplicabilidad"
-          , Encode.string
-                (case estado.applicability of
-                    Domain.Applicable ->
-                        "aplica"
-
-                    Domain.NotApplicable ->
-                        "no-aplica"
-                )
-          )
-        , ( "revisionAplicabilidad", encodeReview estado.applicabilityReview )
-        , ( "responsables", Encode.list (\responsable -> encodeOwnerState (Domain.ownerState responsable estado)) responsables )
-        , ( "evidencia", encodeMaybe Encode.string estado.evidence )
-        , ( "notas", Encode.string estado.notes )
-        , ( "pendientesVinculados", Encode.list identity vinculados )
         ]
 
 
@@ -1091,24 +1109,6 @@ encodeOrigin origen =
                 ]
 
 
-encodeOwnerState : Domain.OwnerState -> Encode.Value
-encodeOwnerState estado =
-    Encode.object
-        [ ( "responsable", encodeOwner estado.owner )
-        , ( "cumplimiento"
-          , Encode.string
-                (case estado.completion of
-                    Domain.Todo ->
-                        "pendiente"
-
-                    Domain.Done ->
-                        "cumplido"
-                )
-          )
-        , ( "revision", encodeReview estado.review )
-        ]
-
-
 encodeOwner : Domain.Owner -> Encode.Value
 encodeOwner responsable =
     Encode.string
@@ -1145,18 +1145,6 @@ encodeLocation ubicacion =
 
             Domain.InBox ->
                 "box"
-        )
-
-
-encodeProcessKind : Domain.ProcessKind -> Encode.Value
-encodeProcessKind tipo =
-    Encode.string
-        (case tipo of
-            Domain.NewOti ->
-                "nueva-oti"
-
-            Domain.Deliveries ->
-                "entregas"
         )
 
 

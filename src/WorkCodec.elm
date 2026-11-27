@@ -1,4 +1,4 @@
-module WorkCodec exposing (block, day, edit, editDecoder, link, linkDecoder, model, modelDecoder, proposal, slot, slotDecoder, snapshot, work)
+module WorkCodec exposing (agenda, agendaDecoder, block, blockDecoder, day, edit, editDecoder, link, linkDecoder, modelDecoder, proposal, slot, slotDecoder, snapshot, strict, work)
 
 import Dict
 import Json.Decode as D exposing (Decoder)
@@ -71,9 +71,21 @@ snapshot value =
     E.object [ ( "relacion", link value.link ), ( "titulo", E.string value.title ), ( "color", E.string (colorName value.color) ) ]
 
 
+historyValue : W.History -> E.Value
+historyValue value =
+    E.object
+        [ ( "relacion", Maybe.map link value.link |> Maybe.withDefault E.null )
+        , ( "titulo", E.string value.title )
+        , ( "color", E.string (colorName value.color) )
+        ]
+
+
 colorName : W.Color -> String
 colorName value =
     case value of
+        W.AppointmentColor ->
+            "cita"
+
         W.VentexOpportunity ->
             "ventex-oportunidad"
 
@@ -90,15 +102,15 @@ colorName value =
             "proceso"
 
 
-snapshotDecoder : Decoder W.Snapshot
-snapshotDecoder =
-    D.map3 W.Snapshot
-        (D.field "relacion" linkDecoder)
+historyDecoder : Decoder W.History
+historyDecoder =
+    D.map3 W.History
+        (D.field "relacion" (D.nullable linkDecoder))
         (D.field "titulo" identifier)
         (D.field "color" D.string
             |> D.andThen
                 (\name ->
-                    [ W.VentexOpportunity, W.VentexResponsibility, W.ContractorOpportunity, W.ContractorResponsibility, W.ProcessColor ]
+                    [ W.AppointmentColor, W.VentexOpportunity, W.VentexResponsibility, W.ContractorOpportunity, W.ContractorResponsibility, W.ProcessColor ]
                         |> List.filter (\color -> colorName color == name)
                         |> List.head
                         |> Maybe.map D.succeed
@@ -119,10 +131,10 @@ block value =
                     [ ( "estado", E.string "agendado" ), ( "horario", slot time ) ]
 
                 W.Started time history ->
-                    [ ( "estado", E.string "iniciado" ), ( "horario", slot time ), ( "historial", snapshot history ) ]
+                    [ ( "estado", E.string "iniciado" ), ( "horario", slot time ), ( "historial", historyValue history ) ]
 
                 W.Realized time history ->
-                    [ ( "estado", E.string "realizado" ), ( "horario", slot time ), ( "historial", snapshot history ) ]
+                    [ ( "estado", E.string "realizado" ), ( "horario", slot time ), ( "historial", historyValue history ) ]
     in
     E.object (( "id", E.string value.id ) :: fields)
 
@@ -142,10 +154,10 @@ blockDecoder =
                             D.map W.Scheduled (D.field "horario" slotDecoder)
 
                         "iniciado" ->
-                            D.map2 W.Started (D.field "horario" slotDecoder) (D.field "historial" snapshotDecoder)
+                            D.map2 W.Started (D.field "horario" slotDecoder) (D.field "historial" historyDecoder)
 
                         "realizado" ->
-                            D.map2 W.Realized (D.field "horario" slotDecoder) (D.field "historial" snapshotDecoder)
+                            D.map2 W.Realized (D.field "horario" slotDecoder) (D.field "historial" historyDecoder)
 
                         _ ->
                             D.fail "Estado de bloque inválido."
@@ -158,7 +170,8 @@ work value =
     E.object
         [ ( "id", E.string value.id )
         , ( "titulo", E.string value.title )
-        , ( "relacion", link value.link )
+        , ( "modalidad", E.string (if W.isAppointment value then "cita" else "trabajo") )
+        , ( "relacion", W.workLink value |> Maybe.map link |> Maybe.withDefault E.null )
         , ( "version", E.int value.version )
         , ( "estado", E.string (statusName value.status) )
         , ( "bloques", E.list block value.blocks )
@@ -184,7 +197,7 @@ workDecoder =
     D.map6 W.Work
         (D.field "id" identifier)
         (D.field "titulo" identifier)
-        (D.field "relacion" linkDecoder)
+        (D.field "relacion" (D.map W.WorkRelation linkDecoder))
         (D.field "estado" D.string
             |> D.andThen
                 (\state ->
@@ -323,25 +336,35 @@ proposalDecoder =
         (D.field "cambios" (D.list editDecoder))
 
 
-model : W.Model -> E.Value
-model value =
+agenda : W.Agenda -> E.Value
+agenda value =
     E.object
-        [ ( "trabajos", E.list work (Dict.values value.works) )
-        , ( "noDisponibles", E.dict identity (E.list E.int) value.unavailable )
+        [ ( "noDisponibles", E.dict identity (E.list E.int) value.unavailable )
         , ( "comida", E.dict identity (E.list E.int) value.lunch )
         , ( "propuestas", E.list proposal (Dict.values value.proposals) )
         , ( "nextId", E.int value.nextId )
         ]
 
 
-modelDecoder : Decoder W.Model
-modelDecoder =
-    D.map5 (\works unavailable proposals nextId lunch -> { works = works, unavailable = unavailable, proposals = proposals, nextId = nextId, lunch = lunch })
-        (D.field "trabajos" (unique workDecoder))
+agendaDecoder : Decoder W.Agenda
+agendaDecoder =
+    strict [ "noDisponibles", "comida", "propuestas", "nextId" ] agendaFields
+
+
+agendaFields : Decoder W.Agenda
+agendaFields =
+    D.map4 W.Agenda
         (D.field "noDisponibles" (D.dict (D.list (integer 0))))
+        (D.field "comida" (D.dict (D.list (integer 0))))
         (D.field "propuestas" (unique proposalDecoder))
         (D.field "nextId" (integer 1))
-        (D.field "comida" (D.dict (D.list (integer 0))))
+
+
+modelDecoder : Decoder W.Model
+modelDecoder =
+    D.map2 W.withWorks
+        (D.field "trabajos" (unique workDecoder))
+        agendaFields
         |> D.andThen
             (\value ->
                 let

@@ -4,10 +4,10 @@ module Calendar exposing
     , view
     , withWeekStartsOn
     , with24HourTime
-    , withViewDayOfMonth, withViewDayOfMonthOfYear
+    , withViewDayOfMonth
     , withViewWeekdayHeader
     , withViewMonthHeader
-    , withViewDayHeader, withViewDayOfWeekHeader
+    , withViewDayOfWeekHeader
     , withViewMultiDayEvent
     , weekBounds, calendarMonthBounds
     , toRowAndColumn
@@ -33,10 +33,10 @@ module Calendar exposing
 
 # Custom viewing
 
-@docs withViewDayOfMonth, withViewDayOfMonthOfYear
+@docs withViewDayOfMonth
 @docs withViewWeekdayHeader
 @docs withViewMonthHeader
-@docs withViewDayHeader, withViewDayOfWeekHeader
+@docs withViewDayOfWeekHeader
 
 @docs withViewMultiDayEvent
 
@@ -50,7 +50,7 @@ module Calendar exposing
 
 -- Adapted from wolfadex/elm-calendar 1.0.1, commit 15735c5cdd0ebe0ca72c05e39b7a70faa9dd6d5a.
 -- Copyright (c) 2024 Wolfgang Schuster. BSD-3-Clause; see public/licenses/elm-calendar.txt.
--- Day/Week use half-hour cells and a six-day window; month/year rendering is retained.
+-- Week uses half-hour cells and a six-day window; Month summarizes activity.
 
 import Date exposing (Date)
 import Html exposing (Html)
@@ -62,10 +62,8 @@ import Time
 {-| Used to describe the "zoom" level of the date data being rendered.
 -}
 type Scope
-    = Day
-    | Week
+    = Week
     | Month
-    | Year
 
 
 {-| An opaque type that holds the configuration for rendering the calendar.
@@ -86,10 +84,8 @@ type alias InternalConfig msg =
 
     -- Custom rendering
     , viewDayOfMonth : Maybe ({ column : Int, row : Int } -> Date -> Html msg)
-    , viewDayOfMonthOfYear : Maybe (Time.Month -> Date -> Html msg)
     , viewWeekdayHeader : Maybe (Int -> Time.Weekday -> Html msg)
     , viewMonthHeader : Maybe (Time.Month -> Html msg)
-    , viewDayHeader : Maybe (Time.Weekday -> Html msg)
     , viewDayOfWeekHeader : Maybe (Date -> Html msg)
     , viewSlot : Maybe (Date -> Int -> Html msg)
     , viewMultiDayEvents : Maybe (List ( String, Html msg ))
@@ -116,10 +112,8 @@ new options =
         , use24HourTime = False
         , windowDays = 6
         , viewDayOfMonth = Nothing
-        , viewDayOfMonthOfYear = Nothing
         , viewWeekdayHeader = Nothing
         , viewMonthHeader = Nothing
-        , viewDayHeader = Nothing
         , viewDayOfWeekHeader = Nothing
         , viewSlot = Nothing
         , viewMultiDayEvents = Nothing
@@ -185,28 +179,6 @@ withViewDayOfMonth viewDayOfMonth (Config options) =
         }
 
 
-{-| Override the default rendering of the day of the month, for the `Year` scope.
-
-    Calendar.new
-        { period = Date.fromCalendarDate 2024 Time.Feb 22
-        , scope = Calendar.Month
-        }
-        |> Calendar.withViewDayOfMonthOfYear
-            (\month date ->
-                Html.text
-                    (String.fromInt (Date.day date))
-            )
-        |> Calendar.view
-
--}
-withViewDayOfMonthOfYear : (Time.Month -> Date -> Html msg) -> Config msg -> Config msg
-withViewDayOfMonthOfYear viewDayOfMonthOfYear (Config options) =
-    Config
-        { options
-            | viewDayOfMonthOfYear = Just viewDayOfMonthOfYear
-        }
-
-
 {-| Override the default rendering of the weekday header of the month.
 
     Calendar.new
@@ -249,7 +221,7 @@ withViewWeekdayHeader viewWeekdayHeader (Config options) =
         }
 
 
-{-| Override the default rendering of the month header, for the `Year` scope.
+{-| Override the default rendering of the month header, for the `Month` scope.
 
     Calendar.new
         { period = Date.fromCalendarDate  2024 Time.Feb 22
@@ -274,48 +246,6 @@ withViewMonthHeader viewMonthHeader (Config options) =
     Config
         { options
             | viewMonthHeader = Just viewMonthHeader
-        }
-
-
-{-| Override the default rendering of the day header, for the `Day` scope.
-
-    Calendar.new
-        { period = Date.fromCalendarDate 2024 Time.Feb 22
-        , scope = Calendar.Month
-        }
-        |> Calendar.withViewDayHeader
-            (\weekday ->
-                Html.text <|
-                    case weekday of
-                        Time.Mon ->
-                            "Monday"
-
-                        Time.Tue ->
-                            "Tuesday"
-
-                        Time.Wed ->
-                            "Wednesday"
-
-                        Time.Thu ->
-                            "Thursday"
-
-                        Time.Fri ->
-                            "Friday"
-
-                        Time.Sat ->
-                            "Saturday"
-
-                        Time.Sun ->
-                            "Sunday"
-            )
-        |> Calendar.view
-
--}
-withViewDayHeader : (Time.Weekday -> Html msg) -> Config msg -> Config msg
-withViewDayHeader viewDayHeader (Config options) =
-    Config
-        { options
-            | viewDayHeader = Just viewDayHeader
         }
 
 
@@ -377,9 +307,6 @@ If you want to customize the rendering,use one of the various `withView...` func
 view : Config msg -> Html msg
 view (Config options) =
     case options.scope of
-        Day ->
-            viewDay options
-
         Week ->
             viewWeek options
 
@@ -392,27 +319,25 @@ view (Config options) =
                         |> List.length
                         |> (\count -> ceiling (toFloat count / 7))
             in
-            Html.Keyed.node "div"
-                [ Html.Attributes.style "display" "grid"
-                , Html.Attributes.style "grid-template-columns" "repeat(7, 1fr)"
-                , Html.Attributes.style "grid-template-rows" ("min-content repeat(" ++ String.fromInt weeks ++ ", 1fr)")
-                , Html.Attributes.style "width" "100%"
+            Html.div []
+                [ case options.viewMonthHeader of
+                    Just render ->
+                        render (Date.month options.period)
+
+                    Nothing ->
+                        Html.h2 [] [ Html.text (monthToLabel (Date.month options.period)) ]
+                , Html.Keyed.node "div"
+                    [ Html.Attributes.style "display" "grid"
+                    , Html.Attributes.style "grid-template-columns" "repeat(7, minmax(0, 1fr))"
+                    , Html.Attributes.style "grid-template-rows" ("min-content repeat(" ++ String.fromInt weeks ++ ", 1fr)")
+                    , Html.Attributes.style "width" "100%"
+                    ]
+                    (viewDaysOfWeek options
+                        ++ viewMonthDays options
+                        ++ Maybe.withDefault [] options.viewMultiDayEvents
+                    )
                 ]
-                (viewDaysOfWeek options
-                    ++ viewMonthDays options
-                    ++ (case options.viewMultiDayEvents of
-                            Just viewMultiDayEvents ->
-                                viewMultiDayEvents
 
-                            Nothing ->
-                                []
-                       )
-                )
-
-        Year ->
-            allMonths
-                |> List.map (viewMonthOfYear options)
-                |> Html.div [ Html.Attributes.class "work-year-grid" ]
 
 
 {-| Render a civil-date half-hour slot (index 0 = 07:00, 31 = 22:30).
@@ -420,11 +345,6 @@ view (Config options) =
 withViewSlot : (Date -> Int -> Html msg) -> Config msg -> Config msg
 withViewSlot render (Config options) =
     Config { options | viewSlot = Just render }
-
-
-viewDay : InternalConfig msg -> Html msg
-viewDay options =
-    viewTimed options [ options.period ]
 
 
 viewWeek : InternalConfig msg -> Html msg
@@ -498,53 +418,6 @@ viewTimed options dates =
         ]
 
 
-allMonths : List Time.Month
-allMonths =
-    [ Time.Jan
-    , Time.Feb
-    , Time.Mar
-    , Time.Apr
-    , Time.May
-    , Time.Jun
-    , Time.Jul
-    , Time.Aug
-    , Time.Sep
-    , Time.Oct
-    , Time.Nov
-    , Time.Dec
-    ]
-
-
-viewMonthOfYear : InternalConfig msg -> Time.Month -> Html msg
-viewMonthOfYear options month =
-    let
-        weeks : Int
-        weeks =
-            options
-                |> monthDateRange
-                |> List.length
-                |> (\count -> ceiling (toFloat count / 7))
-    in
-    Html.div []
-        [ case options.viewMonthHeader of
-            Just viewMonthHeader ->
-                viewMonthHeader month
-
-            Nothing ->
-                Html.h2 [ Html.Attributes.style "text-align" "center" ]
-                    [ Html.text (monthToLabel month) ]
-        , Html.Keyed.node "div"
-            [ Html.Attributes.style "display" "grid"
-            , Html.Attributes.style "grid-template-columns" "repeat(7, 1fr)"
-            , Html.Attributes.style "grid-template-rows" ("min-content repeat(" ++ String.fromInt weeks ++ ", 1fr)")
-            , Html.Attributes.style "width" "100%"
-            ]
-            (viewDaysOfWeek options
-                ++ viewMonthDaysOfYear options month
-            )
-        ]
-
-
 monthToLabel : Time.Month -> String
 monthToLabel month =
     case month of
@@ -583,53 +456,6 @@ monthToLabel month =
 
         Time.Dec ->
             "December"
-
-
-viewMonthDaysOfYear : InternalConfig msg -> Time.Month -> List ( String, Html msg )
-viewMonthDaysOfYear options month =
-    let
-        period =
-            Date.fromCalendarDate (Date.year options.period) month 1
-
-        ( firstDate, lastDate ) =
-            calendarMonthBounds options.weekStartsOn period
-    in
-    Date.range Date.Day 1 firstDate (Date.add Date.Days 1 lastDate)
-        |> List.map (viewMonthDayOfYear options month)
-
-
-viewMonthDayOfYear : InternalConfig msg -> Time.Month -> Date -> ( String, Html msg )
-viewMonthDayOfYear options month date =
-    ( monthToLabel month ++ "-" ++ String.fromInt (Date.day date)
-    , case options.viewDayOfMonthOfYear of
-        Just viewDayOfMonthOfYear ->
-            viewDayOfMonthOfYear month date
-
-        Nothing ->
-            Html.div
-                [ Html.Attributes.style "min-width" "0"
-                ]
-                [ if Date.month date == month then
-                    Html.div
-                        [ Html.Attributes.style "border" "1px solid black"
-                        , Html.Attributes.style "width" "100%"
-                        , Html.Attributes.style "height" "100%"
-                        , Html.Attributes.style "display" "flex"
-                        , Html.Attributes.style "justify-content" "center"
-                        , Html.Attributes.style "align-items" "center"
-                        ]
-                        [ Html.text (String.fromInt (Date.day date)) ]
-
-                  else
-                    Html.div
-                        [ Html.Attributes.style "border" "1px solid black"
-                        , Html.Attributes.style "width" "100%"
-                        , Html.Attributes.style "height" "100%"
-                        , Html.Attributes.style "background" "lightgray"
-                        ]
-                        []
-                ]
-    )
 
 
 viewDaysOfWeek : InternalConfig msg -> List ( String, Html msg )

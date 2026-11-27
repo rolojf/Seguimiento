@@ -53,7 +53,7 @@ enrutamiento REST general.
 | Método y ruta | Recurso |
 | --- | --- |
 | `POST /_r/pendientes` | Tareas pendientes; excluye separadores. |
-| `POST /_r/procesos` | Procesos con actividades, responsables, revisiones, notas, avance y pendientes vinculados. |
+| `POST /_r/procesos` | Procesos basados en plantillas editables, con avance dinámico y pendientes vinculados. |
 | `POST /_r/oportunidades` | Oportunidades y responsabilidades, con valoraciones, notas, fuente y sugerencias. |
 | `POST /_r/trabajo-profundo` | Trabajos, propuestas, relaciones e intervalos disponibles. |
 | `POST /_r/proponer-trabajo` | Proponer un conjunto de cambios para que lo revise Rolo. |
@@ -185,12 +185,11 @@ registro completado. No hay una ruta de detalle que ignore estos filtros.
 
 | Campo | Valores (string) | Por defecto |
 | --- | --- | --- |
-| `tipo` | `nueva-oti`, `entregas`, `todos` | `todos` |
+| `plantillaId` | ID exacto de plantilla (p. ej. `tpl-nueva-oti`, `tpl-entregas` o una plantilla creada en el tablero). | Sin filtro. |
+| `tipo` | Alias retrocompatible: `nueva-oti`, `entregas`, `todos` o un ID de plantilla. Si se envían ambos, prevalece `plantillaId`. | `todos` |
 | `estado` | `activos`, `completados`, `todos` | `activos` |
 
-Orden por `(fechaInicio, id)` descendente. No admite `responsable`, `ubicacion` ni
-`categoria`. Un proceso no tiene responsable único ni Box: sus actividades
-contienen los responsables. El avance no determina el estado de cierre del proceso.
+Orden por `(fechaInicio, creadoEn, id)` descendente. No admite `responsable`, `ubicacion` ni `categoria`. Un proceso ya no contiene una tabla embebida de pasos: sus actividades vinculadas pueden ser pendientes, trabajos o citas. El avance cuenta cada actividad una sola vez, no sus bloques, pero solo Rolo decide el cierre del proceso.
 
 ### Oportunidades y responsabilidades
 
@@ -306,71 +305,30 @@ Los campos comunes son los del ejemplo anterior: `id`, `titulo`, `creadoEn` y
 `{"tipo":"actividad-proceso","procesoId":"proceso-demo-1","actividadId":"actividad-demo-1"}`.
 El vínculo se identifica por estos IDs, no por el título. `relacion` es `null` o una relación `{"tipo":"oportunidad","id":"oportunidad-demo-1"}` / `{"tipo":"proceso","id":"proceso-demo-1"}`. Oportunidades y responsabilidades comparten `tipo:"oportunidad"`. En copias de actividades se deriva del proceso de `origen`; una relación opcional no reemplaza ese origen ni su sincronización. El descarte y la ubicación son dimensiones separadas de `estado`.
 
-### Proceso y actividad
+### Proceso
 
 Cada proceso contiene:
 
 | Campo | Tipo / contenido |
 | --- | --- |
-| `id`, `cliente`, `fechaInicio`, `contexto`, `resumenHistorico`, `creadoEn`, `actualizadoEn` | String. |
-| `version`, `versionPlantilla` | Entero de registro y entero de plantilla, respectivamente. |
-| `tipo` | `nueva-oti` o `entregas`. |
+| `id`, `cliente`, `plantillaId`, `plantillaNombre`, `fechaInicio`, `contexto`, `creadoEn`, `actualizadoEn` | String. `plantillaNombre` conserva el nombre de la plantilla al crear el proceso. |
+| `version` | Entero de registro. |
 | `estado` | `activo` o `completado` (singular en respuesta, plural en filtros). |
-| `cierre` | `{"estado":"abierto"}` o `{"estado":"cerrado-personalmente","motivo":"…"}`. No sustituye a `estado`. |
-| `avance` | Objeto con enteros `completadas`, `aplicables`, `excluidas`; cuenta actividades, no casillas individuales. |
-| `actividades` | Lista completa de las actividades de la plantilla, en su orden actual según `Domain.tasks`: 17 Nueva OTI y 9 Entregas. No fijar el tamaño a partir de cifras históricas de documentación. |
-
-Ejemplo ficticio de **una actividad**, no de la lista completa del proceso:
-
-```json
-{
-  "id": "actividad-demo-1",
-  "titulo": "Preparar documentación ficticia",
-  "descripcion": "Reunir antecedentes para la propuesta",
-  "permiteNoAplicar": true,
-  "condicion": "Cuando corresponda",
-  "aplicabilidad": "aplica",
-  "revisionAplicabilidad": {"estado":"revisado"},
-  "responsables": [
-    {"responsable":"dot","cumplimiento":"pendiente","revision":{"estado":"revisado"}}
-  ],
-  "evidencia": null,
-  "notas": "Ejemplo sin datos reales",
-  "pendientesVinculados": []
-}
-```
-
-`id`, `titulo`, `descripcion`, `condicion` y `notas` son strings;
-`permiteNoAplicar`, booleano; `evidencia`, string o `null`.
-`aplicabilidad` es `aplica` o `no-aplica` (cancelación/exclusión reversible);
-`revisionAplicabilidad` es una `Revision`.
-`responsables` contiene objetos con `responsable: Responsable`,
-`cumplimiento: "pendiente" | "cumplido"` y `revision: Revision`.
-`pendientesVinculados` contiene registros completos del tipo Pendiente, no solo
-IDs: puede incluir Box, descartados o completados; no aplica los filtros de una
-consulta independiente de pendientes. No deducir que se puede cerrar el proceso
-solo por su avance: Rolo decide el cierre y el backend conserva sus restricciones.
+| `avance` | Objeto con enteros `completadas` y `total`, calculados sobre las actividades no descartadas vinculadas al proceso. Una cita con vínculo cuenta; una sin vínculo no. |
+| `pendientesVinculados` | Lista de pendientes vinculados (incluye activos, Box, completados o descartados). |
+| `actividadesVinculadas` | Registros no descartados que cuentan para el avance, con `modalidad` igual a `simple`, `trabajo` o `cita`. Los trabajos y citas usan la forma de `trabajo-profundo`. |
 
 #### Consultar impedimentos para completar un proceso
 
 La regla de `BoardStore.completeProcess` exige **Rolo, proceso activo y ningún
-pendiente vinculado no descartado que aún no esté finalizado**. El avance
-porcentual no decide el cierre. La API no permite completar procesos; este
-diagnóstico solo ayuda a Rolo a decidir desde el tablero.
+pendiente no descartado ni trabajo abierto vinculados sin finalizar**. El avance
+no decide el cierre. La API no permite completar procesos; este diagnóstico solo
+ayuda a Rolo a decidir desde el tablero.
 
-1. Consultar pendientes con `responsable:"todos"`, `estado:"activos"`, primero
-   `ubicacion:"tablero"` y también `ubicacion:"box"`. Recorrer todas las páginas
-   de ambas consultas: Box también puede contener impedimentos.
-2. Filtrar **localmente** por `origen.tipo == "actividad-proceso"` y
-   `origen.procesoId` igual al ID del proceso. No hay filtro HTTP `procesoId`;
-   enviarlo sería una consulta inválida. Los cumplimientos pendientes de revisión
-   siguen activos y cuentan como impedimentos; los descartados y finalizados no.
-3. Comparar la revisión global de ambos recorridos. Si difieren, o aparece
-   `409 pagina_obsoleta`, repetir ambas consultas antes de afirmar que no hay
-   impedimentos. Una consulta parcial o con otra revisión no basta.
-4. Comunicar los pendientes encontrados o la ausencia de impedimentos en la
-   revisión observada. Eso no reserva el estado ni sustituye la autorización y
-   comprobación final del backend al cerrar el proceso.
+1. Consultar `procesos` (o `pendientes` con `responsable:"todos"`, `estado:"activos"`, `ubicacion:"tablero"` y `ubicacion:"box"`) y `trabajo-profundo` con `estado:"abiertos"`.
+2. Filtrar localmente por `relacion.tipo == "proceso"` y `relacion.id` igual al ID del proceso. Los cumplimientos pendientes de revisión siguen activos y cuentan como impedimentos; los descartados y finalizados no.
+3. Verificar que la revisión global coincida entre consultas; repetir si cambió o devolvió `409 pagina_obsoleta`.
+4. Comunicar los pendientes o trabajos abiertos encontrados o la ausencia de impedimentos en la revisión observada.
 
 ### Oportunidad o responsabilidad
 
@@ -424,18 +382,19 @@ Cuerpo `{}` válido. Estos campos son opcionales y se rechazan los desconocidos;
 
 | Campo | Contenido | Por defecto |
 | --- | --- | --- |
-| `id` | String; coincidencia exacta con el ID del trabajo. | Sin filtro. |
+| `id` | String; coincidencia exacta con el ID estable de la actividad. | Sin filtro. |
+| `modalidad` | `trabajo` o `cita`. | Ambas. |
 | `estado` | `abiertos`, `terminados`, `borrados`, `todos`. | `abiertos`. |
 | `desde`, `hasta` | Fechas civiles ISO reales `AAAA-MM-DD`, ambas juntas; extremos incluidos, entre 1 y 366 días. | Sin disponibilidad por fechas. |
 | `desplazamiento` | Entero ≥ 0; si es mayor que 0 requiere `revision`. | `0`. |
 | `limite` | Entero de 1 a 200. | `50`. |
 | `revision` | Revisión global observada; debe coincidir con la actual, incluso en la primera página. | Sin precondición para la primera página. |
 
-`id` y `estado` filtran trabajos; `desde`/`hasta` solo seleccionan fechas de disponibilidad. **No recortan los bloques de los trabajos, las propuestas ni las relaciones devueltas.** Los trabajos se ordenan por la clave string de su ID; el límite solo afecta a `trabajos`. Las listas `propuestas` y `relaciones` siempre se devuelven completas.
+`id`, `modalidad` y `estado` filtran los registros de agenda; `desde`/`hasta` solo seleccionan fechas de disponibilidad. **No recortan los bloques de los trabajos, las propuestas ni las relaciones devueltas.** Los trabajos se ordenan por la clave string de su ID; el límite solo afecta a `trabajos`. Las listas `propuestas` y `relaciones` siempre se devuelven completas.
 
 La respuesta contiene `version:1`, `revision`, `responsable:"rolo"`, `minutosTrabajo:20`, `minutosDescanso:10`, `total`, `desplazamiento`, `siguiente`, `trabajos`, `propuestas`, `relaciones` y `disponibilidad`. `siguiente` es el siguiente desplazamiento entero o `null`, **no un objeto cursor**. Para continuar, conservar filtros y límite y enviar ese entero como `desplazamiento` junto a la `revision` observada. Reiniciar si cambia el tablero; este endpoint devuelve `400 consulta_invalida` para una revisión obsoleta, no `409 pagina_obsoleta`.
 
-Un trabajo contiene `id`, `titulo`, `relacion`, `version`, `estado` (`abierto`, `terminado`, `borrado`), `bloques` y `porAgendar` calculado. Cada bloque tiene `id` y una de estas formas:
+Cada registro contiene `id`, `modalidad` (`trabajo` o `cita`), `titulo`, `relacion`, `version`, `estado` (`abierto`, `terminado`, `borrado`), `bloques` y `porAgendar` calculado. Solo una cita puede devolver `relacion: null`. El ID de un pendiente (`modalidad: simple`) se conserva al convertirlo en trabajo o viceversa; cambia su versión y el endpoint donde aparece. No deduzcas la modalidad del prefijo del ID. Cada bloque tiene `id` y una de estas formas:
 
 ```json
 {"id":"work-demo-block-1","estado":"por-agendar"}
@@ -465,7 +424,7 @@ Cada fecha de `disponibilidad` contiene `fecha`, `bloqueados` (lista de horas), 
 
 Requiere la credencial de escritura existente. Cuerpo exacto: `revisionEsperada` (entero ≥ 0 de una consulta reciente) y `cambios` (entre 1 y 100 ediciones). Se rechazan campos desconocidos tanto en la raíz como en cada edición, relación y horario.
 
-Todas las operaciones salvo `crear` llevan `id` y `version` del **trabajo** consultado. `bloqueId` identifica un bloque de ese trabajo. Si varias ediciones afectan al mismo trabajo en un conjunto, todas usan su versión inicial observada; no adivinar versiones intermedias.
+Todas las operaciones salvo `crear` llevan `id` y `version` del **trabajo** consultado. Dot no puede proponer cambios sobre citas ni convertir actividades por API. `bloqueId` identifica un bloque de ese trabajo. Si varias ediciones afectan al mismo trabajo en un conjunto, todas usan su versión inicial observada; no adivinar versiones intermedias.
 
 | `tipo` | Campos obligatorios además de `tipo` |
 | --- | --- |
@@ -477,7 +436,7 @@ Todas las operaciones salvo `crear` llevan `id` y `version` del **trabajo** cons
 | `desagendar` | `id`, `version`, `bloqueId`. |
 | `borrar` | `id`, `version`. |
 
-IDs y títulos deben contener texto; al crear o editar trabajos los títulos admiten hasta 30 caracteres en el valor original. Los títulos históricos de hasta 90 caracteres siguen siendo válidos para consulta y respaldo; editarlos requiere acortarlos. `version` es un entero ≥ 0. Las fechas y horas usan el formato anterior. El backend comprueba las reglas de dominio al aplicar la escritura diferida: el handler puede reconocer con 202 un conjunto que después se rechaza, por ejemplo por versiones internas, vínculos o superposición de propuestas visibles.
+IDs y títulos deben contener texto; al crear o editar trabajos los títulos admiten hasta 30 caracteres en el valor original. Los títulos largos de hasta 90 caracteres (incluidas conversiones desde Pendientes) siguen siendo válidos si no se modifican; al cambiar el título se aplica el límite de 30. `version` es un entero ≥ 0. Las fechas y horas usan el formato anterior. El backend comprueba las reglas de dominio al aplicar la escritura diferida: el handler puede reconocer con 202 un conjunto que después se rechaza, por ejemplo por versiones internas, vínculos o superposición de propuestas visibles.
 
 Ejemplo ficticio de alta propuesta, sin reservar fechas:
 
@@ -514,8 +473,8 @@ ubicación, orden, separadores, origen ni IDs de actividad.
 | --- | --- | --- |
 | `crear-pendiente` | `titulo`: string; `responsable`: `rolo`, `dot` u `otros`. | `relacion`: objeto de relación de Trabajo Profundo o `null`; por defecto sin relación. |
 | `completar-pendiente` | `id`: string no vacío ni solo espacios (coincidencia exacta, sin recortar); `version`: entero ≥ 0 del registro consultado. | Ninguno. |
-| `crear-proceso` | `cliente`: string; `tipo`: `nueva-oti` o `entregas`; `fechaInicio`: string de fecha real `AAAA-MM-DD`. | `contexto`: string, `""`. |
-| `crear-oportunidad` | `titulo`: string; `categoria`: `ventex` o `contratista`; `tipo`: `oportunidad` o `responsabilidad`; `facilidad`, `cercania`, `potencial`: enteros de 1 a 5. | `notas`, `fuente`: strings, `""`; `propuesta`: booleano, `false`. |
+| `crear-proceso` | `cliente`: string; `plantillaId` (ID de plantilla existente) o `tipo` (`nueva-oti` / `entregas` / ID de plantilla); `fechaInicio`: string de fecha real `AAAA-MM-DD`. | `contexto`: string, `""`. Genera automáticamente los pendientes vinculados de la plantilla (con flujo normal de aprobación y requisitos previos). |
+| `crear-oportunidad` | `titulo`: string; `categoria`: `ventex` o `contratista`; `tipo`: `oportunidad` o `responsabilidad`; `facilidad`, `cercania`, `potencial`: enteros de 1 a 5. | `notas`, `fuente`: strings, `""`; `propuesta`: booleano, `true` (al crear como Dot se registra siempre por validar). |
 | `sugerir-completado` | `id` y `version`, con los mismos tipos que al completar pendientes. | Ninguno. |
 | `proponer-trabajo` | `cambios`: lista cerrada descrita en Trabajo Profundo. | Ninguno. |
 
@@ -531,8 +490,7 @@ valoraciones. `fechaInicio` es un dato del proceso, no el reloj de creación.
   asigna ID y fechas al aplicar. El pendiente nuevo conserva origen independiente aunque tenga relación opcional, al final
   del orden de su responsable, y requiere aprobación de **Rolo** para cualquiera
   de los tres responsables. La oportunidad/responsabilidad nace activa, sin
-  sugerencia de completado y con revisión humana pendiente de Rolo, incluso si
-  `propuesta` es `false`. El proceso nace activo con su plantilla actual.
+  sugerencia de completado, marcada como `propuesta: true` (por validar) y con revisión humana pendiente de Rolo. El proceso nace activo con su plantilla actual.
 - Completar solicita `Done`, no alterna la casilla. Por esta API de Dot, un pendiente
   sin aprobación no puede completarse. Si estaba aprobado, Dot lo deja con cumplimiento pendiente
   de revisión de Rolo: sigue entre activos hasta confirmación en el tablero.

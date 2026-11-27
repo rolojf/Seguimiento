@@ -1,4 +1,4 @@
-module ActivityUi exposing (Model, Msg(..), init, isModal, review, row, update, view, zones)
+module ActivityUi exposing (Model, Msg(..), action, blockedTip, init, isModal, review, update, view, zones)
 
 import Activity
 import Dict
@@ -17,7 +17,7 @@ type alias Model =
 type Dialog
     = Closed
     | Requirements ActivityTarget (List ActivityRef)
-    | Conversion Ref String String String
+    | Conversion Ref String String
     | Review Int Change Impact
 
 
@@ -30,7 +30,6 @@ type Msg
     | DropOn ActivityRef
     | ToWork
     | ToPending
-    | Title String
     | Relation String
     | Count String
     | Confirm
@@ -58,30 +57,35 @@ targetRef : ActivityTarget -> ActivityRef
 targetRef value =
     case value of
         PendingTarget ref ->
-            PendingRef ref.id
+            ActivityRef ref.id
 
         WorkTarget ref ->
-            WorkRef ref.id
+            ActivityRef ref.id
 
 
 target : Board -> ActivityRef -> Maybe ActivityTarget
-target board ref =
-    case ref of
-        PendingRef id ->
-            Dict.get id board.pending |> Maybe.map (Domain.ref >> PendingTarget)
+target board (ActivityRef id) =
+    Dict.get id board.activities
+        |> Maybe.andThen
+            (\item ->
+                case item.modalidad of
+                    Domain.Simple _ ->
+                        Just (PendingTarget (Domain.ref item))
 
-        WorkRef id ->
-            Dict.get id board.workPlan.works |> Maybe.map (Domain.ref >> WorkTarget)
+                    Domain.Trabajo _ _ ->
+                        Just (WorkTarget (Domain.ref item))
+
+                    Domain.Cita _ _ ->
+                        Nothing
+
+                    Domain.Separador ->
+                        Nothing
+            )
 
 
 relation : Board -> ActivityRef -> Maybe W.Link
-relation board ref =
-    case ref of
-        PendingRef id ->
-            Dict.get id board.pending |> Maybe.andThen (Domain.pendingLink board)
-
-        WorkRef id ->
-            Dict.get id board.workPlan.works |> Maybe.map .link
+relation board (ActivityRef id) =
+    Dict.get id board.activities |> Maybe.andThen Domain.activityLink
 
 
 update : User -> Domain.ActivityFilter -> Msg -> Board -> Model -> ( Model, Maybe Change )
@@ -93,23 +97,20 @@ update user selected msg board model =
         send change =
             ( init, Just change )
 
-        convert ref =
-            case ref of
-                PendingRef id ->
-                    case Dict.get id board.pending of
-                        Just pending ->
-                            local { model | dialog = Conversion (Domain.ref pending) (Domain.pendingTitle pending.fields.content) (Domain.pendingLink board pending |> Maybe.map W.linkId |> Maybe.withDefault "") "1", drag = Nothing }
+        toWork reference =
+            local { model | dialog = Conversion reference (relation board (ActivityRef reference.id) |> Maybe.map W.linkId |> Maybe.withDefault "") "1", drag = Nothing }
 
-                        Nothing ->
-                            local init
+        dropped accept =
+            case model.drag of
+                Just ( ref, revision ) ->
+                    if revision == board.revision then
+                        target board ref |> Maybe.map accept |> Maybe.withDefault (local init)
 
-                WorkRef id ->
-                    case Dict.get id board.workPlan.works of
-                        Just work ->
-                            send (ConvertToPending board.revision (Domain.ref work))
+                    else
+                        local { model | drag = Nothing, error = Just "El tablero cambió durante el arrastre. Vuelve a intentarlo." }
 
-                        Nothing ->
-                            local init
+                Nothing ->
+                    local model
     in
     case msg of
         Open ref ->
@@ -122,9 +123,21 @@ update user selected msg board model =
             local { model | drag = Nothing }
 
         DropOn destination ->
-            case ( selected, model.drag ) of
-                ( Domain.OpportunityFilter id, Just ( source, revision ) ) ->
-                    if source /= destination && relation board source == Just (W.OpportunityLink id) && relation board destination == Just (W.OpportunityLink id) then
+            let
+                filteredLink =
+                    case selected of
+                        Domain.OpportunityFilter id ->
+                            Just (W.OpportunityLink id)
+
+                        Domain.ProcessFilter id ->
+                            Just (W.ProcessLink id)
+
+                        _ ->
+                            Nothing
+            in
+            case ( filteredLink, selected, model.drag ) of
+                ( Just targetLink, _, Just ( source, revision ) ) ->
+                    if source /= destination && relation board source == Just targetLink && relation board destination == Just targetLink then
                         case target board source of
                             Just value ->
                                 send (SetRequirements revision value (destination :: Activity.prerequisites source board))
@@ -135,22 +148,17 @@ update user selected msg board model =
                     else
                         local { model | drag = Nothing }
 
-                ( Domain.AllActivities, Just ( WorkRef source, revision ) ) ->
-                    case destination of
-                        WorkRef destinationId ->
-                            let
-                                ids =
-                                    Activity.orderedWorks board |> List.filter (\work -> work.status == W.Open) |> List.map .id
+                ( Nothing, Domain.AllActivities, Just ( ActivityRef source, revision ) ) ->
+                    let
+                        ids =
+                            Activity.orderedWorks board |> List.filter (\work -> work.status == W.Open) |> List.map .id
 
-                                index id =
-                                    ids |> List.indexedMap Tuple.pair |> List.filter (Tuple.second >> (==) id) |> List.head |> Maybe.map Tuple.first |> Maybe.withDefault 0
-                            in
-                            case Dict.get source board.workPlan.works of
-                                Just work ->
-                                    send (MoveWork revision (Domain.ref work) (index destinationId - index source))
-
-                                Nothing ->
-                                    local init
+                        index id =
+                            ids |> List.indexedMap Tuple.pair |> List.filter (Tuple.second >> (==) id) |> List.head |> Maybe.map Tuple.first
+                    in
+                    case ( target board (ActivityRef source), index source, index (Domain.activityId destination) ) of
+                        ( Just (WorkTarget reference), Just before, Just after ) ->
+                            send (MoveWork revision reference (after - before))
 
                         _ ->
                             local { model | drag = Nothing }
@@ -181,10 +189,10 @@ update user selected msg board model =
                 Requirements value refs ->
                     send (SetRequirements board.revision value refs)
 
-                Conversion ref title link count ->
+                Conversion ref link count ->
                     case ( Domain.workLinks board |> List.filter (\item -> W.linkId item.link == link) |> List.head, String.toInt count ) of
                         ( Just snapshot, Just quantity ) ->
-                            send (ConvertToWork board.revision ref (W.Fields title snapshot.link quantity))
+                            send (ConvertToWork board.revision ref snapshot.link quantity)
 
                         _ ->
                             local { model | error = Just "Elige una relación y un número de bloques válido." }
@@ -195,57 +203,51 @@ update user selected msg board model =
         ToWork ->
             case model.dialog of
                 Requirements (PendingTarget ref) _ ->
-                    convert (PendingRef ref.id)
+                    toWork ref
 
                 _ ->
-                    case model.drag of
-                        Just ( PendingRef id, revision ) ->
-                            if revision == board.revision then
-                                convert (PendingRef id)
+                    dropped
+                        (\value ->
+                            case value of
+                                PendingTarget ref ->
+                                    toWork ref
 
-                            else
-                                local { model | drag = Nothing, error = Just "El tablero cambió durante el arrastre. Vuelve a intentarlo." }
-
-                        _ ->
-                            local model
+                                _ ->
+                                    local init
+                        )
 
         ToPending ->
+            let
+                toPending reference =
+                    send (ConvertToPending board.revision reference)
+            in
             case model.dialog of
                 Requirements (WorkTarget ref) _ ->
-                    convert (WorkRef ref.id)
+                    toPending ref
 
                 _ ->
-                    case model.drag of
-                        Just ( WorkRef id, revision ) ->
-                            if revision == board.revision then
-                                convert (WorkRef id)
+                    dropped
+                        (\value ->
+                            case value of
+                                WorkTarget ref ->
+                                    toPending ref
 
-                            else
-                                local { model | drag = Nothing, error = Just "El tablero cambió durante el arrastre. Vuelve a intentarlo." }
-
-                        _ ->
-                            local model
-
-        Title value ->
-            case model.dialog of
-                Conversion ref _ link count ->
-                    local { model | dialog = Conversion ref value link count }
-
-                _ ->
-                    local model
+                                _ ->
+                                    local init
+                        )
 
         Relation value ->
             case model.dialog of
-                Conversion ref title _ count ->
-                    local { model | dialog = Conversion ref title value count }
+                Conversion ref _ count ->
+                    local { model | dialog = Conversion ref value count }
 
                 _ ->
                     local model
 
         Count value ->
             case model.dialog of
-                Conversion ref title link _ ->
-                    local { model | dialog = Conversion ref title link value }
+                Conversion ref link _ ->
+                    local { model | dialog = Conversion ref link value }
 
                 _ ->
                     local model
@@ -272,37 +274,35 @@ update user selected msg board model =
             local model
 
 
-row : User -> Board -> ActivityRef -> Html Msg
-row user board ref =
+action : User -> Board -> String -> ActivityRef -> Html Msg
+action user board label ref =
     let
-        missing =
-            Activity.unfinished ref board
-
-        waiting =
-            Activity.dependents ref board
+        control =
+            Html.button
+                [ A.type_ "button", A.class "activity-action", A.title "Requisitos / convertir"
+                , A.attribute "aria-label" "Requisitos / convertir", E.onClick (Open ref)
+                ]
+                [ Html.text label ]
     in
-    Html.div [ A.class "space-y-1 text-sm" ]
-        [ if List.isEmpty missing then
+    case target board ref of
+        Just (WorkTarget _) ->
+            if user == UserOne then control else Html.text ""
+
+        Just (PendingTarget _) ->
+            control
+
+        Nothing ->
             Html.text ""
 
-          else
-            Html.p [ A.class "text-amber-700" ] [ Html.text ("Bloqueado: " ++ String.join ", " (List.map (Activity.title board) missing)) ]
-        , if List.isEmpty waiting then
-            Html.text ""
 
-          else
-            Html.p [ A.class "text-slate-500" ] [ Html.text ("Esperan: " ++ String.join ", " (List.map (Activity.title board) waiting)) ]
-        , case ref of
-            WorkRef _ ->
-                if user == UserOne then
-                    button (Open ref) "Requisitos / convertir"
+blockedTip : Board -> ActivityRef -> String
+blockedTip board ref =
+    case Activity.unfinished ref board of
+        [] ->
+            ""
 
-                else
-                    Html.text ""
-
-            PendingRef _ ->
-                button (Open ref) "Requisitos / convertir"
-        ]
+        missing ->
+            "Bloqueado por: " ++ String.join ", " (List.map (Activity.title board) missing)
 
 
 zones : User -> Html Msg
@@ -311,41 +311,48 @@ zones user =
         Html.text ""
 
     else
-        Html.div [ A.class "my-3 grid grid-cols-2 gap-3" ]
+        Html.div [ A.class "grid grid-cols-2 gap-2" ]
             (List.map
                 (\( msg, label ) ->
                     Html.div
-                        [ A.class "rounded-lg border-2 border-dashed border-violet-300 p-3 text-center text-sm text-violet-800"
+                        [ A.class "rounded-sm border border-dashed border-violet-300 px-2 py-1 text-center text-xs text-violet-800"
                         , E.preventDefaultOn "dragover" (Decode.succeed ( Noop, True ))
                         , E.preventDefaultOn "drop" (Decode.succeed ( msg, True ))
                         ]
-                        [ Html.text label, Html.p [ A.class "text-xs" ] [ Html.text "Arrastra aquí o usa «Requisitos / convertir»." ] ]
+                        [ Html.span [ A.class "font-medium" ] [ Html.text label ]
+                        , Html.span [ A.class "ml-1.5 opacity-75" ] [ Html.text "(arrastra aquí)" ]
+                        ]
                 )
-                [ ( ToWork, "Convertir en trabajo" ), ( ToPending, "Convertir en pendiente" ) ]
+                [ ( ToWork, "→ Trabajo" ), ( ToPending, "→ Pendiente" ) ]
             )
 
 
 button : Msg -> String -> Html Msg
 button msg label =
-    Html.button [ A.type_ "button", E.onClick msg, A.class "rounded border border-slate-300 px-3 py-2 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-700" ] [ Html.text label ]
+    Html.button [ A.type_ "button", E.onClick msg, A.class "rounded-sm border border-slate-300 px-1.5 py-0.5 text-xs hover:bg-slate-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-700" ] [ Html.text label ]
 
 
 choiceLabel : Board -> ActivityRef -> String
 choiceLabel board ref =
-    case ref of
-        PendingRef id ->
-            "Pendiente · " ++ Activity.title board ref ++ " · " ++ id
+    let
+        kind =
+            case target board ref of
+                Just (WorkTarget _) ->
+                    "Trabajo"
 
-        WorkRef id ->
-            "Trabajo · " ++ Activity.title board ref ++ " · " ++ id
+                _ ->
+                    "Pendiente"
+    in
+    kind ++ " · " ++ Activity.title board ref ++ " · " ++ Domain.activityId ref
 
 
 view : User -> Board -> Model -> Html Msg
 view user board model =
     let
         candidates =
-            (Dict.values board.pending |> List.filter (\item -> not item.deleted && Domain.pendingCompletion item.fields.content /= Nothing) |> List.map (\item -> PendingRef item.id))
-                ++ (Dict.values board.workPlan.works |> List.filter (\item -> item.status /= W.Deleted) |> List.map (\item -> WorkRef item.id))
+            Dict.values board.activities
+                |> List.filter (\item -> not item.deleted && item.modalidad /= Domain.Separador)
+                |> List.map (.id >> ActivityRef)
 
         content =
             case model.dialog of
@@ -371,9 +378,9 @@ view user board model =
                         Html.text ""
                     ]
 
-                Conversion _ title link count ->
+                Conversion ref link count ->
                     [ Html.h3 [ A.id "activity-title", A.class "text-lg font-semibold" ] [ Html.text "Convertir en trabajo sin agendar" ]
-                    , Html.label [ A.class "block" ] [ Html.text "Título del trabajo (hasta 30 caracteres)", Html.input [ A.class "block w-full rounded border p-2", A.value title, A.maxlength W.maxTitleLength, E.onInput Title ] [] ]
+                    , Html.p [] [ Html.text (Activity.title board (ActivityRef ref.id)) ]
                     , Html.label [ A.class "block" ] [ Html.text "Relación", Html.select [ A.class "block w-full rounded border p-2", A.value link, E.onInput Relation ] (Html.option [ A.value "" ] [ Html.text "Selecciona…" ] :: List.map (\item -> Html.option [ A.value (W.linkId item.link), A.selected (W.linkId item.link == link) ] [ Html.text item.title ]) (Domain.workLinks board)) ]
                     , Html.label [ A.class "block" ] [ Html.text "Bloques previstos", Html.input [ A.class "block rounded border p-2", A.type_ "number", A.min "1", A.max "1000", A.value count, E.onInput Count ] [] ]
                     , button Save "Convertir"
@@ -382,7 +389,7 @@ view user board model =
                 Review _ _ impact ->
                     [ Html.h3 [ A.id "activity-title", A.class "text-lg font-semibold" ] [ Html.text "Confirmar impacto" ]
                     , Html.p [] [ Html.text "Cancelar conserva todos los datos y horarios. Confirmar aplica el cambio y libera únicamente estas reservas:" ]
-                    , Html.ul [] (List.map (\reservation -> Html.li [] [ Html.text (Activity.title board (WorkRef reservation.workId) ++ " · " ++ W.slotKey reservation.slot ++ " · " ++ W.slotLabel reservation.slot.index) ]) impact.releases)
+                    , Html.ul [] (List.map (\reservation -> Html.li [] [ Html.text (Activity.title board (ActivityRef reservation.workId) ++ " · " ++ W.slotKey reservation.slot ++ " · " ++ W.slotLabel reservation.slot.index) ]) impact.releases)
                     , Html.p [] [ Html.text "Se retirarán estos vínculos de requisitos:" ]
                     , Html.ul [] (List.map (\edge -> Html.li [] [ Html.text (Activity.title board edge.dependent ++ " espera a " ++ Activity.title board edge.requirement) ]) impact.removed)
                     , if user == UserOne then
@@ -396,9 +403,9 @@ view user board model =
         Html.text ""
 
     else
-        Html.div [ A.class "fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" ]
+        Html.div [ A.class "fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-3" ]
             [ Html.div
-                [ A.class "max-h-[90vh] w-full max-w-xl space-y-4 overflow-auto rounded-xl bg-white p-5 text-slate-900 shadow-xl"
+                [ A.class "max-h-[90vh] w-full max-w-lg space-y-2.5 overflow-auto rounded-sm border border-slate-300 bg-white p-3.5 text-sm text-slate-900 shadow-lg"
                 , A.attribute "role" "dialog"
                 , A.attribute "aria-modal" "true"
                 , A.attribute "aria-labelledby" "activity-title"
@@ -415,9 +422,9 @@ view user board model =
                     )
                 ]
                 ([ Html.button [ A.class "sr-only", E.onFocus (Focus "activity-cancel") ] [ Html.text "Volver al final del diálogo" ]
-                 , Html.button [ A.id "activity-first", A.type_ "button", E.onClick Cancel, A.class "rounded border px-3 py-2" ] [ Html.text "Cerrar sin guardar" ]
+                 , Html.button [ A.id "activity-first", A.type_ "button", E.onClick Cancel, A.class "rounded-sm border border-slate-300 px-2 py-0.5 text-xs" ] [ Html.text "Cerrar sin guardar" ]
                  ]
                     ++ content
-                    ++ [ model.error |> Maybe.map (\error -> Html.p [ A.attribute "role" "alert" ] [ Html.text error ]) |> Maybe.withDefault (Html.text ""), Html.button [ A.id "activity-cancel", A.type_ "button", E.onClick Cancel, A.class "rounded border px-3 py-2" ] [ Html.text "Cancelar" ], Html.button [ A.class "sr-only", E.onFocus (Focus "activity-first") ] [ Html.text "Volver al inicio del diálogo" ] ]
+                    ++ [ model.error |> Maybe.map (\error -> Html.p [ A.attribute "role" "alert", A.class "text-xs text-red-700" ] [ Html.text error ]) |> Maybe.withDefault (Html.text ""), Html.button [ A.id "activity-cancel", A.type_ "button", E.onClick Cancel, A.class "rounded-sm border border-slate-300 px-2 py-0.5 text-xs" ] [ Html.text "Cancelar" ], Html.button [ A.class "sr-only", E.onFocus (Focus "activity-first") ] [ Html.text "Volver al inicio del diálogo" ] ]
                 )
             ]
