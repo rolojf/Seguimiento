@@ -17,14 +17,25 @@ app =
         { init = init
         , update = update
         , updateFromFrontend = updateFromFrontend
-        , subscriptions = \_ -> Sub.batch [ Lamdera.onConnect OnConnect, Lamdera.onDisconnect OnDisconnect ]
+        , subscriptions =
+            \_ ->
+                Sub.batch
+                    [ Lamdera.onConnect OnConnect
+                    , Lamdera.onDisconnect OnDisconnect
+                    , Time.every (60 * 1000) SyncClock
+                    ]
         }
 
 
 init : ( BackendModel, Cmd BackendMsg )
 init =
-    ( { board = Domain.empty, archive = Domain.emptyArchive, sessions = Dict.empty, clients = Dict.empty }
-    , Cmd.none
+    ( { board = Domain.empty
+      , archive = Domain.emptyArchive
+      , sessions = Dict.empty
+      , clients = Dict.empty
+      , clock = Nothing
+      }
+    , Task.perform SyncClock Time.now
     )
 
 
@@ -39,33 +50,44 @@ update msg model =
         OnDisconnect _ cid ->
             ( { model | clients = Dict.remove cid model.clients }, Cmd.none )
 
+        SyncClock now ->
+            ( { model | clock = Just (Time.posixToMillis now) }, Cmd.none )
+
         ApplyChange sid cid session request change now ->
-            if sameSession sid session model then
-                case BoardStore.apply session.user (BoardStore.timestamp now) change model.board of
+            let
+                timed =
+                    { model | clock = Just (Time.posixToMillis now) }
+            in
+            if sameSession sid session timed then
+                case BoardStore.apply session.user (BoardStore.timestamp now) change timed.board of
                     Ok board ->
-                        accept cid request { model | board = board }
+                        accept cid request { timed | board = board }
 
                     Err error ->
-                        reject cid request error model
+                        reject cid request error timed
 
             else
-                denied cid model
+                denied cid timed
 
         ApplyApiWrite hash request now ->
+            let
+                timed =
+                    { model | clock = Just (Time.posixToMillis now) }
+            in
             if Access.writeCurrent hash then
-                case BoardApi.applyWrite (BoardStore.timestamp now) request model.board of
+                case BoardApi.applyWrite (BoardStore.timestamp now) request timed.board of
                     Ok board ->
                         let
                             updated =
-                                { model | board = board }
+                                { timed | board = board }
                         in
                         ( updated, sendPrivate (BoardChanged board) updated )
 
                     Err _ ->
-                        ( model, Cmd.none )
+                        ( timed, Cmd.none )
 
             else
-                ( model, Cmd.none )
+                ( timed, Cmd.none )
 
         ApplyImport sid cid session request source ->
             if not (sameSession sid session model) then
@@ -93,11 +115,15 @@ update msg model =
                         reject cid request error model
 
         PrepareExport sid cid session request now ->
-            if sameSession sid session model then
-                ( model, Lamdera.sendToFrontend cid (ExportReady request (Backup.encode (BoardStore.timestamp now) model.board model.archive)) )
+            let
+                timed =
+                    { model | clock = Just (Time.posixToMillis now) }
+            in
+            if sameSession sid session timed then
+                ( timed, Lamdera.sendToFrontend cid (ExportReady request (Backup.encode (BoardStore.timestamp now) timed.board timed.archive)) )
 
             else
-                denied cid model
+                denied cid timed
 
 
 updateFromFrontend : SessionId -> ClientId -> ToBackend -> BackendModel -> ( BackendModel, Cmd BackendMsg )

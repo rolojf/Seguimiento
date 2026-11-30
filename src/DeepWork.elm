@@ -43,7 +43,6 @@ type alias Model =
     , lunchStart : String
     , lunchEnd : String
     , lunchEditing : Bool
-    , review : Maybe Review
     , error : Maybe String
     , listing : Listing
     , parentTitle : String
@@ -95,7 +94,6 @@ type Drag
 
 type alias GridData =
     { confirmed : Dict String (List ( W.Work, W.Block ))
-    , proposed : Dict String (List ( String, String, W.Slot ))
     , history : Dict String (List HistoryMark)
     }
 
@@ -108,17 +106,6 @@ type HistoryKind
     = ScheduledMark
     | RealizedMark
     | StartedMark
-
-
-type alias Review =
-    { id : String
-    , revision : Int
-    , moves : List W.Edit
-    , work : String
-    , block : String
-    , day : String
-    , time : String
-    }
 
 
 type Msg
@@ -158,15 +145,6 @@ type Msg
     | LunchStart String
     | LunchEnd String
     | SaveLunch
-    | ReviewProposal String
-    | ReviewWork String
-    | ReviewBlock String
-    | ReviewDate String
-    | ReviewTime String
-    | AddResolution
-    | ClearResolutions
-    | Accept
-    | Reject String
     | ShowListing Listing
     | FocusAt String
     | ToggleEditor
@@ -204,7 +182,6 @@ init =
     , lunchStart = "15"
     , lunchEnd = "18"
     , lunchEditing = False
-    , review = Nothing
     , error = Nothing
     , listing = NoListing
     , parentTitle = ""
@@ -288,7 +265,7 @@ settle result model =
                 { model | error = Nothing, request = Idle }
 
             else
-                { model | title = "", editor = ClosedEditor, chosen = Nothing, drag = Nothing, menu = Nothing, review = Nothing, error = Nothing, lunchEditing = False, request = Idle }
+                { model | title = "", editor = ClosedEditor, chosen = Nothing, drag = Nothing, menu = Nothing, error = Nothing, lunchEditing = False, request = Idle }
 
 
 update : User -> Maybe W.Link -> Msg -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
@@ -321,11 +298,8 @@ update user selectedLink msg board model =
             then
                 local { model | error = Just "El título del trabajo debe tener como máximo 30 caracteres." }
 
-            else if user == UserOne then
-                send (W.Apply edit)
-
             else
-                send (W.Propose [ edit ])
+                send (W.Apply edit)
 
         fail message =
             local { model | error = Just message }
@@ -426,7 +400,7 @@ update user selectedLink msg board model =
             local { model | scope = scope }
 
         SetDraftKind kind ->
-            if user == UserOne && not (isEditing model.editor) then
+            if not (isEditing model.editor) then
                 local { model | draftKind = kind }
 
             else
@@ -549,10 +523,7 @@ update user selectedLink msg board model =
             in
             case ( model.draftKind, relation ) of
                 ( AppointmentDraft, _ ) ->
-                    if user /= UserOne then
-                        fail "Solo Rolo puede guardar citas."
-
-                    else if model.link /= "" && relation == Nothing then
+                    if model.link /= "" && relation == Nothing then
                         fail "Termina de crear la relación o elige Sin vínculo."
 
                     else
@@ -589,7 +560,7 @@ update user selectedLink msg board model =
         Edit id ->
             case Dict.get id (Domain.works board) of
                 Just work ->
-                    if work.status /= W.Open || (W.isAppointment work && user /= UserOne) then
+                    if work.status /= W.Open then
                         local model
 
                     else
@@ -612,7 +583,7 @@ update user selectedLink msg board model =
         Cancel ->
             let
                 next =
-                    { model | title = "", link = "", editor = ClosedEditor, chosen = Nothing, review = Nothing, menu = Nothing, error = Nothing }
+                    { model | title = "", link = "", editor = ClosedEditor, chosen = Nothing, menu = Nothing, error = Nothing }
             in
             case model.editor of
                 AtSlot slot _ ->
@@ -622,20 +593,15 @@ update user selectedLink msg board model =
                     local next
 
         ScheduleWork id ->
-            case user of
-                UserOne ->
-                    case Dict.get id (Domain.works board) of
-                        Just work ->
-                            ( { model | scheduling = Just ( refOf work, String.fromInt (W.remaining work) ), chosen = Nothing, drag = Nothing, menu = Nothing, listing = NoListing }
-                            , Task.attempt Focused (Browser.Dom.focus "schedule-count")
-                            , Nothing
-                            )
+            case Dict.get id (Domain.works board) of
+                Just work ->
+                    ( { model | scheduling = Just ( refOf work, String.fromInt (W.remaining work) ), chosen = Nothing, drag = Nothing, menu = Nothing, listing = NoListing }
+                    , Task.attempt Focused (Browser.Dom.focus "schedule-count")
+                    , Nothing
+                    )
 
-                        Nothing ->
-                            fail "El trabajo ya no existe."
-
-                UserTwo ->
-                    fail "Solo Rolo puede agendar directamente."
+                Nothing ->
+                    fail "El trabajo ya no existe."
 
         Choose drag ->
             ( { model | chosen = Just drag, scheduling = Nothing, blocking = False, editor = ClosedEditor, listing = NoListing, menu = Nothing, moveDate = WorkDate.iso model.day, moveTime = "first" }
@@ -783,52 +749,6 @@ update user selectedLink msg board model =
 
                 _ ->
                     fail "Elige horas válidas para la comida."
-
-        ReviewProposal id ->
-            local { model | review = Just { id = id, revision = board.revision, moves = [], work = "", block = "", day = WorkDate.iso model.day, time = "0" } }
-
-        ReviewWork id ->
-            local { model | review = Maybe.map (\review -> { review | work = id, block = "" }) model.review }
-
-        ReviewBlock id ->
-            local { model | review = Maybe.map (\review -> { review | block = id }) model.review }
-
-        ReviewDate day ->
-            local { model | review = Maybe.map (\review -> { review | day = day }) model.review }
-
-        ReviewTime time ->
-            local { model | review = Maybe.map (\review -> { review | time = time }) model.review }
-
-        AddResolution ->
-            case model.review of
-                Just review ->
-                    case ( Dict.get review.work (reviewPlan board review).works, WorkDate.parse review.day, String.toInt review.time ) of
-                        ( Just work, Just day, Just index ) ->
-                            if String.isEmpty review.block then
-                                fail "Selecciona el bloque que deseas reubicar."
-
-                            else
-                                local { model | review = Just { review | moves = review.moves ++ [ W.Move (refOf work) review.block { day = day, index = index } ] } }
-
-                        _ ->
-                            fail "Selecciona un trabajo, bloque, fecha y hora para la reubicación."
-
-                Nothing ->
-                    local model
-
-        ClearResolutions ->
-            local { model | review = Maybe.map (\review -> { review | moves = [] }) model.review }
-
-        Accept ->
-            case model.review of
-                Just review ->
-                    send (W.Accept review.id review.revision review.moves)
-
-                Nothing ->
-                    local model
-
-        Reject id ->
-            send (W.Reject id)
 
         ShowListing listing ->
             ( { model | listing = listing, menu = Nothing }, Task.attempt Focused (Browser.Dom.focus "work-list-close"), Nothing )
@@ -1093,7 +1013,6 @@ view state user board selected model =
                             ]
                         ]
                     ]
-                , proposals user board selected model
                 , cellEditor user board model
                 ]
             ]
@@ -1156,7 +1075,7 @@ draftFields : User -> Board -> Model -> Html Msg
 draftFields user board model =
     Html.div []
         [ Html.div [ A.class "work-form" ]
-            [ if user == UserOne && not (isEditing model.editor) then
+            [ if not (isEditing model.editor) then
                 field "Modalidad"
                     (Html.select
                         [ E.onInput (\value -> SetDraftKind (if value == "cita" then AppointmentDraft else WorkDraft)) ]
@@ -1217,11 +1136,11 @@ draftFields user board model =
         , Html.div [ A.class "work-actions" ]
             [ button Save
                 "work-primary"
-                (if user == UserOne then
-                    if model.draftKind == AppointmentDraft then "Guardar cita" else "Guardar trabajo"
+                (if model.draftKind == AppointmentDraft then
+                    "Guardar cita"
 
                  else
-                    "Proponer trabajo"
+                    "Guardar trabajo"
                 )
             , button Cancel "work-button" "Cancelar"
             ]
@@ -1240,12 +1159,18 @@ parentForm model =
                             (if value == "ventex" then
                                 Ventex
 
+                             else if value == "personal" then
+                                Personal
+
                              else
                                 Contractor
                             )
                     )
                 ]
-                [ option "ventex" (model.parentCategory == Ventex) "Ventex", option "contractor" (model.parentCategory == Contractor) "Contratista" ]
+                [ option "ventex" (model.parentCategory == Ventex) "Ventex"
+                , option "contractor" (model.parentCategory == Contractor) "Contratista"
+                , option "personal" (model.parentCategory == Personal) "Personal"
+                ]
             )
         , field "Tipo"
             (Html.select
@@ -1321,14 +1246,37 @@ cellEditor user board model =
             Html.text ""
 
 
+dotNoticeControl : User -> W.Work -> Html Msg
+dotNoticeControl user work =
+    if work.notice == W.DotChanged && work.status /= W.Finished then
+        if user == UserOne then
+            Html.button
+                [ A.type_ "button"
+                , A.class "inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-amber-600 text-xs font-bold text-white hover:bg-amber-700"
+                , A.title "Cambio reciente de Dot · Confirmar"
+                , A.attribute "aria-label" ("Confirmar cambio de Dot en «" ++ work.title ++ "»")
+                , E.custom "click" (Decode.succeed { message = Do (W.ConfirmWork (refOf work)), stopPropagation = True, preventDefault = True })
+                ]
+                [ Html.text "!" ]
+
+        else
+            Html.span
+                [ A.class "inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-amber-600 text-xs font-bold text-white"
+                , A.title "Pendiente de confirmación por Rolo"
+                , A.attribute "role" "img"
+                , A.attribute "aria-label" "Pendiente de confirmación por Rolo"
+                ]
+                [ Html.text "!" ]
+
+    else
+        Html.text ""
+
+
 workCard : User -> Board -> Domain.ActivityFilter -> Bool -> W.Work -> Html Msg
 workCard user board filter isFocused work =
     let
         active =
             work.status == W.Open
-
-        mayEdit =
-            user == UserOne || not (W.isAppointment work)
 
         ref =
             Domain.ActivityRef work.id
@@ -1348,12 +1296,12 @@ workCard user board filter isFocused work =
 
             else
                 ( "◐", "Parcialmente agendado: " ++ String.fromInt scheduled ++ " de " ++ String.fromInt (List.length work.blocks) )
-        tip =
-            if active then
-                ActivityUi.blockedTip board ref
 
-            else
-                ""
+        blocked =
+            active && not (List.isEmpty (Activity.unfinished ref board))
+
+        tip =
+            ActivityUi.activityTip board ref
     in
     Html.article
         ([ A.id ("kbd-item-" ++ work.id)
@@ -1361,7 +1309,7 @@ workCard user board filter isFocused work =
          , A.classList
             [ ( "work-list-card", True )
             , ( "work-appointment", W.isAppointment work )
-            , ( "pending-waiting", active && not (String.isEmpty tip) )
+            , ( "pending-waiting", blocked )
             , ( "kbd-item-focused", isFocused )
             ]
          , A.draggable (if active && user == UserOne then "true" else "false")
@@ -1384,24 +1332,21 @@ workCard user board filter isFocused work =
                else
                 Html.text ""
              , Html.strong [ A.class "activity-title flex-1" ] [ Html.text work.title ]
+             , dotNoticeControl user work
              ]
                 ++ (if active then
                         [ Html.span [ A.class "work-agenda-mark", A.title description, A.attribute "role" "img", A.attribute "aria-label" description ] [ Html.text mark ]
-                        , if mayEdit && remaining > 0 then
+                        , if remaining > 0 then
                             icon (agendaAction user work.id) "Agendar" "↗"
 
                           else
                             Html.text ""
-                        , if user == UserOne && remaining > 0 then
+                        , if remaining > 0 then
                             icon (Choose (WholeWork work.id)) manualLabel "▦"
 
                           else
                             Html.text ""
-                        , if mayEdit then
-                            icon (Edit work.id) "Editar" "Ed"
-
-                          else
-                            Html.text ""
+                        , icon (Edit work.id) "Editar" "Ed"
                         , if user == UserOne then
                             icon (Do (W.Finish (refOf work))) "Terminar actividad" "✓"
 
@@ -1841,12 +1786,8 @@ gridData board =
 
                 W.Unscheduled ->
                     Nothing
-
-        proposalsInSlot =
-            W.proposalSlots (Domain.agenda board) |> List.map (\(( _, _, slot ) as item) -> ( slot, item ))
     in
     { confirmed = group W.slotKey timed
-    , proposed = group W.slotKey proposalsInSlot
     , history = List.filterMap mark timed |> group (.day >> WorkDate.iso)
     }
 
@@ -1856,9 +1797,6 @@ slotView user board selected model data slot =
     let
         occupied =
             Dict.get (W.slotKey slot) data.confirmed |> Maybe.withDefault []
-
-        proposed =
-            Dict.get (W.slotKey slot) data.proposed |> Maybe.withDefault [] |> List.take 1
 
         blocked =
             List.member slot.index (W.blocked (Domain.agenda board) slot.day)
@@ -1873,8 +1811,7 @@ slotView user board selected model data slot =
         , E.preventDefaultOn "drop" (Decode.succeed ( Drop slot, True ))
         ]
         (List.map (\( work, block ) -> blockCard user board selected model work block) occupied
-            ++ List.map (\( proposal, title, _ ) -> Html.button [ A.type_ "button", A.classList [ ( "work-proposed", True ), ( "work-unrelated", proposalUnrelated selected board proposal ) ], E.onClick (ReviewProposal proposal), A.title ("Revisar propuesta: " ++ title) ] [ Html.text ("Propuesta · " ++ title) ]) proposed
-            ++ [ if List.isEmpty occupied && List.isEmpty proposed then
+            ++ [ if List.isEmpty occupied then
                     Html.button
                         [ A.type_ "button"
                         , A.id (cellId slot)
@@ -2116,7 +2053,7 @@ blockCard user board selected model work block =
         , A.title label
         , A.attribute "aria-label" label
         , A.draggable
-            (if isHistorical block || work.status /= W.Open || (W.isAppointment work && user /= UserOne) then
+            (if isHistorical block || work.status /= W.Open then
                 "false"
 
              else
@@ -2134,6 +2071,11 @@ blockCard user board selected model work block =
                     ""
                 )
             ]
+        , if first then
+            dotNoticeControl user work
+
+          else
+            Html.text ""
         , if done then
             Html.span
                 [ A.class "work-done-mark"
@@ -2212,7 +2154,7 @@ blockMenu user model work lastBlock run =
     Html.div (A.class "work-block-menu" :: A.attribute "aria-label" "Acciones del trabajo y sus bloques" :: menuPosition model)
         [ field "Bloque / horario"
             (Html.select [ E.onInput MenuBlock ] (List.map (\block -> option block.id (block.id == selected.id) (blockLabel block)) run))
-        , if not historical && work.status == W.Open && (user == UserOne || not (W.isAppointment work)) then
+        , if not historical && work.status == W.Open then
             button (Choose (OneBlock work.id selected.id)) "work-link" "Mover bloque"
 
           else
@@ -2275,45 +2217,6 @@ unrelated selected link =
             link /= Just (W.ProcessLink id)
 
 
-proposalUnrelated : Domain.ActivityFilter -> Board -> String -> Bool
-proposalUnrelated selected board proposalId =
-    let
-        editLink edit =
-            case edit of
-                W.Create fields ->
-                    Just fields.link
-
-                W.CreateAt fields _ ->
-                    Just fields.link
-
-                W.Update _ _ link ->
-                    Just link
-
-                W.Schedule ref _ ->
-                    Dict.get ref.id (Domain.works board) |> Maybe.andThen W.workLink
-
-                W.Move ref _ _ ->
-                    Dict.get ref.id (Domain.works board) |> Maybe.andThen W.workLink
-
-                W.MoveToDate ref _ _ ->
-                    Dict.get ref.id (Domain.works board) |> Maybe.andThen W.workLink
-
-                W.Unschedule ref _ ->
-                    Dict.get ref.id (Domain.works board) |> Maybe.andThen W.workLink
-
-                W.Delete ref ->
-                    Dict.get ref.id (Domain.works board) |> Maybe.andThen W.workLink
-    in
-    case selected of
-        Domain.AllActivities ->
-            False
-
-        _ ->
-            Dict.get proposalId (Domain.agenda board).proposals
-                |> Maybe.map (\proposal -> List.filterMap editLink proposal.edits |> List.all (Just >> unrelated selected))
-                |> Maybe.withDefault False
-
-
 pastSlot : Model -> W.Slot -> Bool
 pastSlot model slot =
     model.clock
@@ -2350,7 +2253,7 @@ activityDay activity selected model date =
             List.filter (\mark -> mark.kind == StartedMark) marks |> List.length
 
         classes =
-            [ W.AppointmentColor, W.VentexOpportunity, W.VentexResponsibility, W.ContractorOpportunity, W.ContractorResponsibility, W.ProcessColor ] |> List.filter (\color -> List.any (\snapshot -> snapshot.color == color) colors)
+            [ W.AppointmentColor, W.VentexOpportunity, W.VentexResponsibility, W.ContractorOpportunity, W.ContractorResponsibility, W.PersonalOpportunity, W.PersonalResponsibility, W.ProcessColor ] |> List.filter (\color -> List.any (\snapshot -> snapshot.color == color) colors)
     in
     Html.div [ A.classList [ ( "work-activity-day", True ), ( "work-completed-day", completed ), ( "work-selected", day == model.day ), ( "work-today", model.clock |> Maybe.map (\clock -> WorkDate.today clock == day) |> Maybe.withDefault False ) ] ]
         [ Html.span [] [ Html.text (String.fromInt (Date.day date)) ]
@@ -2383,128 +2286,6 @@ activityDay activity selected model date =
         ]
 
 
-proposals : User -> Board -> Domain.ActivityFilter -> Model -> Html Msg
-proposals user board selected model =
-    Html.div [ A.class "work-proposals" ]
-        [ Html.h3 [ A.class "font-semibold" ] [ Html.text "Propuestas de Dot" ]
-        , if Dict.isEmpty (Domain.agenda board).proposals then
-            Html.p [ A.class "work-muted" ] [ Html.text "No hay propuestas pendientes." ]
-
-          else
-            Html.div [ A.class "work-stack" ]
-                (Dict.values (Domain.agenda board).proposals |> List.map (\proposal -> Html.article [ A.classList [ ( "work-proposal-card", True ), ( "work-unrelated", proposalUnrelated selected board proposal.id ) ] ] [ Html.strong [] [ Html.text ("Propuesta " ++ proposal.id) ], Html.ul [] (List.map (\edit -> Html.li [] [ Html.text (editLabel board edit) ]) proposal.edits), button (ReviewProposal proposal.id) "work-button" "Revisar conjunto" ]))
-        , case model.review of
-            Just review ->
-                case Dict.get review.id (Domain.agenda board).proposals of
-                    Nothing ->
-                        Html.text ""
-
-                    Just proposal ->
-                        reviewPanel user board review proposal
-
-            Nothing ->
-                Html.text ""
-        ]
-
-
-reviewPanel : User -> Board -> Review -> W.Proposal -> Html Msg
-reviewPanel user board review proposal =
-    Html.div [ A.class "work-review" ]
-        [ Html.h4 [ A.class "font-semibold" ] [ Html.text ("Revisar " ++ proposal.id ++ " · conjunto completo") ]
-        , Html.p [] [ Html.text "El calendario muestra la propuesta junto a lo confirmado. Elige qué bloque reubicar y su destino. La aceptación guarda todo el conjunto o conserva toda la agenda si persiste un conflicto." ]
-        , Html.ul [] (List.map (\edit -> Html.li [] [ Html.text (editLabel board edit) ]) proposal.edits)
-        , if board.revision /= review.revision then
-            Html.p [ A.class "work-error", A.attribute "role" "status" ] [ Html.text "El tablero cambió durante esta revisión. Cierra y vuelve a revisar antes de aceptar." ]
-
-          else
-            Html.text ""
-        , if user == UserOne then
-            Html.div []
-                [ Html.div [ A.class "work-form" ]
-                    [ field "Trabajo que deseas reubicar" (Html.select [ E.onInput ReviewWork ] (option "" (review.work == "") "Elige el trabajo" :: (Dict.values (reviewPlan board review).works |> List.filter (\work -> work.status == W.Open) |> List.map (\work -> option work.id (review.work == work.id) work.title))))
-                    , field "Bloque que deseas mover"
-                        (Html.select [ E.onInput ReviewBlock ]
-                            (option "" (review.block == "") "Elige el bloque"
-                                :: (Dict.get review.work (reviewPlan board review).works
-                                        |> Maybe.map .blocks
-                                        |> Maybe.withDefault []
-                                        |> List.filterMap
-                                            (\block ->
-                                                case block.state of
-                                                    W.Scheduled slot ->
-                                                        Just (option block.id (review.block == block.id) (WorkDate.iso slot.day ++ " " ++ W.slotLabel slot.index))
-
-                                                    W.Unscheduled ->
-                                                        Just (option block.id (review.block == block.id) ("Por agendar · " ++ block.id))
-
-                                                    W.Started _ _ ->
-                                                        Nothing
-
-                                                    W.Realized _ _ ->
-                                                        Nothing
-                                            )
-                                   )
-                            )
-                        )
-                    , field "Fecha de destino" (Html.input [ A.type_ "date", A.value review.day, E.onInput ReviewDate ] [])
-                    , field "Hora de destino" (slotSelect review.time ReviewTime)
-                    , button AddResolution "work-button" "Añadir reubicación al conjunto"
-                    ]
-                , Html.ul [] (List.map (\edit -> Html.li [] [ Html.text (editLabel board edit) ]) review.moves)
-                , Html.div [ A.class "work-actions" ] [ button ClearResolutions "work-button" "Limpiar reubicaciones", button Accept "work-primary" "Aceptar conjunto completo", button (Reject proposal.id) "work-danger" "Rechazar conjunto", button Cancel "work-button" "Cerrar revisión" ]
-                ]
-
-          else
-            Html.p [ A.class "work-muted" ] [ Html.text "Rolo confirma o rechaza este conjunto." ]
-        ]
-
-
-
--- Include stable proposed work ids so Rolo can move either side of a conflict.
-
-
-reviewPlan : Board -> Review -> W.Model
-reviewPlan board review =
-    Dict.get review.id (Domain.agenda board).proposals
-        |> Maybe.andThen (\proposal -> W.preview proposal (Domain.agenda board) |> Result.toMaybe)
-        |> Maybe.withDefault (Domain.agenda board)
-
-
-editLabel : Board -> W.Edit -> String
-editLabel board edit =
-    let
-        title ref =
-            Dict.get ref.id (Domain.works board) |> Maybe.map .title |> Maybe.withDefault ref.id
-
-        at slot =
-            WorkDate.iso slot.day ++ " " ++ W.slotLabel slot.index
-    in
-    case edit of
-        W.Create fields ->
-            "Crear «" ++ fields.title ++ "» · " ++ String.fromInt fields.count ++ " bloques · " ++ parentLabel board fields.link
-
-        W.CreateAt fields slot ->
-            "Crear «" ++ fields.title ++ "» en " ++ at slot ++ " · " ++ parentLabel board fields.link
-
-        W.Update ref value link ->
-            "Editar «" ++ title ref ++ "» → «" ++ value ++ "» · " ++ parentLabel board link
-
-        W.Schedule ref slot ->
-            "Agendar «" ++ title ref ++ "» desde " ++ at slot
-
-        W.Move ref block slot ->
-            "Mover «" ++ title ref ++ "» (" ++ block ++ ") a " ++ at slot
-
-        W.MoveToDate ref block day ->
-            "Mover «" ++ title ref ++ "» (" ++ block ++ ") al primer horario libre del " ++ WorkDate.iso day
-
-        W.Unschedule ref block ->
-            "Devolver bloque de «" ++ title ref ++ "» (" ++ block ++ ") a por agendar"
-
-        W.Delete ref ->
-            "Borrar «" ++ title ref ++ "» conservando el historial"
-
-
 titleFor : W.Work -> String
 titleFor work =
     if W.isAppointment work then
@@ -2527,7 +2308,7 @@ parentLabel board link =
 legend : Html Msg
 legend =
     Html.div [ A.class "work-legend", A.attribute "aria-label" "Colores de actividad e historial" ]
-        (List.map (\color -> Html.span [] [ Html.i [ A.class ("work-color-mark " ++ colorClass color) ] [], Html.text (colorLabel color) ]) [ W.AppointmentColor, W.VentexOpportunity, W.VentexResponsibility, W.ContractorOpportunity, W.ContractorResponsibility, W.ProcessColor ])
+        (List.map (\color -> Html.span [] [ Html.i [ A.class ("work-color-mark " ++ colorClass color) ] [], Html.text (colorLabel color) ]) [ W.AppointmentColor, W.VentexOpportunity, W.VentexResponsibility, W.ContractorOpportunity, W.ContractorResponsibility, W.PersonalOpportunity, W.PersonalResponsibility, W.ProcessColor ])
 
 
 colorClass : W.Color -> String
@@ -2547,6 +2328,12 @@ colorClass color =
 
         W.ContractorResponsibility ->
             "work-color-4"
+
+        W.PersonalOpportunity ->
+            "work-color-6"
+
+        W.PersonalResponsibility ->
+            "work-color-7"
 
         W.ProcessColor ->
             "work-color-5"
@@ -2569,6 +2356,12 @@ colorLabel color =
 
         W.ContractorResponsibility ->
             "Responsabilidad Contratista"
+
+        W.PersonalOpportunity ->
+            "Oportunidad Personal"
+
+        W.PersonalResponsibility ->
+            "Responsabilidad Personal"
 
         W.ProcessColor ->
             "Proceso"

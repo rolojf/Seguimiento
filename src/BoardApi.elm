@@ -70,24 +70,51 @@ type QueryError
 
 type WriteEndpoint
     = NewPendingEndpoint
+    | EditPendingEndpoint
     | DonePendingEndpoint
+    | ConvertToWorkEndpoint
+    | ConvertToPendingEndpoint
     | NewProcessEndpoint
     | NewOpportunityEndpoint
+    | EditOpportunityEndpoint
     | SuggestDoneEndpoint
-    | ProposeWorkEndpoint
+    | ManageAgendaEndpoint
 
 
 type WriteRequest
     = WriteRequest Int WriteOperation
 
 
+type alias OpportunityPatch =
+    { title : Maybe String
+    , category : Maybe Domain.Category
+    , kind : Maybe Domain.Kind
+    , x : Maybe Domain.Rating
+    , y : Maybe Domain.Rating
+    , z : Maybe Domain.Rating
+    , notes : Maybe String
+    , source : Maybe String
+    }
+
+
+type alias PendingPatch =
+    { title : Maybe String
+    , owner : Maybe Domain.Owner
+    , relation : Maybe (Maybe WorkPlan.Link)
+    }
+
+
 type WriteOperation
     = NewPending Domain.PendingFields (Maybe WorkPlan.Link)
+    | EditPending Domain.Ref PendingPatch
     | DonePending Domain.Ref
+    | ConvertToWork Domain.Ref WorkPlan.Link Int
+    | ConvertToPending Domain.Ref
     | NewProcess Domain.ProcessFields
     | NewOpportunity Domain.OpportunityFields
+    | EditOpportunity Domain.Ref OpportunityPatch
     | SuggestDone Domain.Ref
-    | ProposeWork (List WorkPlan.Edit)
+    | ManageAgenda (List WorkPlan.Operation)
 
 
 type WriteError
@@ -237,6 +264,7 @@ opportunityDecoder =
                 (choice
                     [ ( "ventex", Just Domain.Ventex )
                     , ( "contratista", Just Domain.Contractor )
+                    , ( "personal", Just Domain.Personal )
                     , ( "todas", Nothing )
                     ]
                 )
@@ -425,8 +453,22 @@ decodeWrite endpoint value =
                 NewPendingEndpoint ->
                     ( [ "titulo", "responsable", "relacion" ], Decode.map2 NewPending pendingFieldsDecoder (optionalField "relacion" Nothing (Decode.nullable WorkCodec.linkDecoder)) )
 
+                EditPendingEndpoint ->
+                    ( [ "id", "version", "titulo", "responsable", "relacion" ], Decode.map2 EditPending referenceDecoder pendingPatchDecoder )
+
                 DonePendingEndpoint ->
                     ( [ "id", "version" ], Decode.map DonePending referenceDecoder )
+
+                ConvertToWorkEndpoint ->
+                    ( [ "id", "version", "relacion", "bloquesPrevistos" ]
+                    , Decode.map3 ConvertToWork
+                        referenceDecoder
+                        (Decode.field "relacion" WorkCodec.linkDecoder)
+                        (Decode.field "bloquesPrevistos" (boundedInt 1))
+                    )
+
+                ConvertToPendingEndpoint ->
+                    ( [ "id", "version" ], Decode.map ConvertToPending referenceDecoder )
 
                 NewProcessEndpoint ->
                     ( [ "cliente", "tipo", "plantillaId", "fechaInicio", "contexto" ], Decode.map NewProcess processFieldsDecoder )
@@ -436,11 +478,16 @@ decodeWrite endpoint value =
                     , Decode.map NewOpportunity opportunityInput
                     )
 
+                EditOpportunityEndpoint ->
+                    ( [ "id", "version", "titulo", "categoria", "tipo", "facilidad", "cercania", "potencial", "notas", "fuente" ]
+                    , Decode.map2 EditOpportunity referenceDecoder opportunityPatchDecoder
+                    )
+
                 SuggestDoneEndpoint ->
                     ( [ "id", "version" ], Decode.map SuggestDone referenceDecoder )
 
-                ProposeWorkEndpoint ->
-                    ( [ "cambios" ], Decode.map ProposeWork (Decode.field "cambios" (Decode.list WorkCodec.editDecoder)) )
+                ManageAgendaEndpoint ->
+                    ( [ "cambios" ], Decode.map ManageAgenda (Decode.field "cambios" (Decode.list WorkCodec.operationDecoder)) )
     in
     Decode.decodeValue
         (strictObject ("revisionEsperada" :: campos)
@@ -517,7 +564,7 @@ opportunityInput =
             }
         )
         (Decode.field "titulo" Decode.string)
-        (Decode.field "categoria" (choice [ ( "ventex", Domain.Ventex ), ( "contratista", Domain.Contractor ) ]))
+        (Decode.field "categoria" (choice [ ( "ventex", Domain.Ventex ), ( "contratista", Domain.Contractor ), ( "personal", Domain.Personal ) ]))
         (Decode.field "tipo" (choice [ ( "oportunidad", Domain.OpportunityKind ), ( "responsabilidad", Domain.Responsibility ) ]))
         (Decode.map3 (\x y z -> ( x, y, z ))
             (Decode.field "facilidad" ratingDecoder)
@@ -562,6 +609,101 @@ referenceDecoder =
         (Decode.field "version" (boundedInt 0))
 
 
+opportunityPatchDecoder : Decode.Decoder OpportunityPatch
+opportunityPatchDecoder =
+    Decode.map8 OpportunityPatch
+        (optionalField "titulo" Nothing (Decode.map Just Decode.string))
+        (optionalField "categoria" Nothing (Decode.map Just (choice [ ( "ventex", Domain.Ventex ), ( "contratista", Domain.Contractor ), ( "personal", Domain.Personal ) ])))
+        (optionalField "tipo" Nothing (Decode.map Just (choice [ ( "oportunidad", Domain.OpportunityKind ), ( "responsabilidad", Domain.Responsibility ) ])))
+        (optionalField "facilidad" Nothing (Decode.map Just ratingDecoder))
+        (optionalField "cercania" Nothing (Decode.map Just ratingDecoder))
+        (optionalField "potencial" Nothing (Decode.map Just ratingDecoder))
+        (optionalField "notas" Nothing (Decode.map Just Decode.string))
+        (optionalField "fuente" Nothing (Decode.map Just Decode.string))
+        |> Decode.andThen
+            (\patch ->
+                if
+                    patch.title
+                        == Nothing
+                        && patch.category
+                        == Nothing
+                        && patch.kind
+                        == Nothing
+                        && patch.x
+                        == Nothing
+                        && patch.y
+                        == Nothing
+                        && patch.z
+                        == Nothing
+                        && patch.notes
+                        == Nothing
+                        && patch.source
+                        == Nothing
+                then
+                    Decode.fail "Debes enviar al menos un campo editable."
+
+                else
+                    Decode.succeed patch
+            )
+
+
+pendingPatchDecoder : Decode.Decoder PendingPatch
+pendingPatchDecoder =
+    Decode.map3 PendingPatch
+        (optionalField "titulo" Nothing (Decode.map Just Decode.string))
+        (optionalField "responsable"
+            Nothing
+            (Decode.map Just
+                (choice
+                    [ ( "rolo", Domain.Rolando )
+                    , ( "dot", Domain.Dot )
+                    , ( "otros", Domain.Others )
+                    ]
+                )
+            )
+        )
+        (optionalField "relacion" Nothing (Decode.map Just (Decode.nullable WorkCodec.linkDecoder)))
+        |> Decode.andThen
+            (\patch ->
+                if patch.title == Nothing && patch.owner == Nothing && patch.relation == Nothing then
+                    Decode.fail "Debes enviar al menos un campo editable."
+
+                else
+                    Decode.succeed patch
+            )
+
+
+mergeOpportunityPatch : OpportunityPatch -> Domain.OpportunityFields -> Domain.OpportunityFields
+mergeOpportunityPatch patch fields =
+    { fields
+        | title = Maybe.withDefault fields.title patch.title
+        , category = Maybe.withDefault fields.category patch.category
+        , kind = Maybe.withDefault fields.kind patch.kind
+        , x = Maybe.withDefault fields.x patch.x
+        , y = Maybe.withDefault fields.y patch.y
+        , z = Maybe.withDefault fields.z patch.z
+        , notes = Maybe.withDefault fields.notes patch.notes
+        , source = Maybe.withDefault fields.source patch.source
+    }
+
+
+mergePendingPatch : PendingPatch -> Domain.Pending -> Result WriteError Domain.PendingFields
+mergePendingPatch patch item =
+    if item.deleted || item.location /= Domain.OnBoard then
+        Err (RejectedWrite "Solo se pueden editar pendientes vigentes en el tablero.")
+
+    else
+        case item.fields.content of
+            Domain.Separator _ ->
+                Err (RejectedWrite "Un separador no se puede editar desde esta ruta.")
+
+            Domain.PendingTask currentTitle status ->
+                Ok
+                    { content = Domain.PendingTask (Maybe.withDefault currentTitle patch.title) status
+                    , owner = Maybe.withDefault item.fields.owner patch.owner
+                    }
+
+
 checkWrite : WriteRequest -> Domain.Board -> Result WriteError ()
 checkWrite (WriteRequest revision operacion) board =
     if revision /= board.revision then
@@ -581,8 +723,51 @@ checkWrite (WriteRequest revision operacion) board =
                                 Err (RejectedWrite "La relación no existe.")
                         )
 
+            EditPending reference patch ->
+                writeRecord reference (Domain.pendings board)
+                    |> Result.andThen (mergePendingPatch patch)
+                    |> Result.andThen (BoardStore.validatePending >> Result.mapError RejectedWrite)
+                    |> Result.andThen
+                        (\_ ->
+                            case patch.relation of
+                                Just (Just link) ->
+                                    if List.any (\target -> target.link == link) (Domain.workLinks board) then
+                                        Ok ()
+
+                                    else
+                                        Err (RejectedWrite "La relación no existe.")
+
+                                _ ->
+                                    Ok ()
+                        )
+
             DonePending reference ->
                 writeRecord reference (Domain.pendings board) |> Result.map (\_ -> ())
+
+            ConvertToWork reference link count ->
+                writeRecord reference (Domain.pendings board)
+                    |> Result.andThen
+                        (\_ ->
+                            if count < 1 || count > 1000 then
+                                Err (RejectedWrite "La actividad requiere entre 1 y 1000 bloques.")
+
+                            else if List.any (\target -> target.link == link) (Domain.workLinks board) then
+                                Ok ()
+
+                            else
+                                Err (RejectedWrite "La relación no existe.")
+                        )
+
+            ConvertToPending reference ->
+                writeRecord reference (Domain.works board)
+                    |> Result.andThen
+                        (\work ->
+                            if WorkPlan.isAppointment work || work.status /= WorkPlan.Open then
+                                Err (RejectedWrite "Solo un trabajo abierto puede convertirse en pendiente.")
+
+                            else
+                                Ok ()
+                        )
 
             NewProcess fields ->
                 BoardStore.validateProcess fields
@@ -599,12 +784,16 @@ checkWrite (WriteRequest revision operacion) board =
             NewOpportunity fields ->
                 BoardStore.validateOpportunity fields |> Result.mapError RejectedWrite
 
+            EditOpportunity reference patch ->
+                writeRecord reference board.opportunities
+                    |> Result.andThen (\item -> BoardStore.validateOpportunity (mergeOpportunityPatch patch item.fields) |> Result.mapError RejectedWrite)
+
             SuggestDone reference ->
                 writeRecord reference board.opportunities |> Result.map (\_ -> ())
 
-            ProposeWork edits ->
-                if List.isEmpty edits || List.length edits > 100 then
-                    Err (RejectedWrite "La propuesta requiere de 1 a 100 cambios.")
+            ManageAgenda ops ->
+                if List.isEmpty ops || List.length ops > 100 then
+                    Err (RejectedWrite "La solicitud requiere de 1 a 100 cambios.")
 
                 else
                     Ok ()
@@ -635,6 +824,21 @@ applyWrite now ((WriteRequest _ operacion) as request) board =
                             NewPending fields relation ->
                                 Ok (Domain.SaveLinkedPending Domain.New fields Domain.KeepPosition Domain.KeepCompletion relation)
 
+                            EditPending reference patch ->
+                                writeRecord reference (Domain.pendings board)
+                                    |> Result.andThen
+                                        (\item ->
+                                            mergePendingPatch patch item
+                                                |> Result.map
+                                                    (\mergedFields ->
+                                                        let
+                                                            mergedRelation =
+                                                                Maybe.withDefault (Domain.pendingLink board item) patch.relation
+                                                        in
+                                                        Domain.SaveLinkedPending (Domain.Existing reference) mergedFields Domain.KeepPosition Domain.KeepCompletion mergedRelation
+                                                    )
+                                        )
+
                             DonePending reference ->
                                 -- Los campos vigentes no provienen del cliente ni del acuse de recepción.
                                 writeRecord reference (Domain.pendings board)
@@ -643,17 +847,27 @@ applyWrite now ((WriteRequest _ operacion) as request) board =
                                             Domain.SavePending (Domain.Existing reference) item.fields Domain.KeepPosition (Domain.ChangeCompletion Domain.Done)
                                         )
 
+                            ConvertToWork reference link count ->
+                                Ok (Domain.ConvertToWork board.revision reference link count)
+
+                            ConvertToPending reference ->
+                                Ok (Domain.ConvertToPending board.revision reference)
+
                             NewProcess fields ->
                                 Ok (Domain.CreateProcess fields)
 
                             NewOpportunity fields ->
                                 Ok (Domain.SaveOpportunity Domain.New fields)
 
+                            EditOpportunity reference patch ->
+                                writeRecord reference board.opportunities
+                                    |> Result.map (\item -> Domain.SaveOpportunity (Domain.Existing reference) (mergeOpportunityPatch patch item.fields))
+
                             SuggestDone reference ->
                                 Ok (Domain.SuggestCompletion reference Domain.CompletionProposed)
 
-                            ProposeWork edits ->
-                                Ok (Domain.WorkChange (WorkPlan.Propose edits))
+                            ManageAgenda ops ->
+                                Ok (Domain.WorkChange (WorkPlan.ApplyOperations ops))
                 in
                 change
                     |> Result.andThen
@@ -672,8 +886,17 @@ receivedWrite (WriteRequest revision operacion) =
                 NewPending _ _ ->
                     ( "crear-pendiente", "pendientes", Nothing )
 
+                EditPending reference _ ->
+                    ( "editar-pendiente", "pendientes", Just reference.id )
+
                 DonePending reference ->
                     ( "completar-pendiente", "pendientes", Just reference.id )
+
+                ConvertToWork reference _ _ ->
+                    ( "convertir-a-trabajo", "trabajo-profundo", Just reference.id )
+
+                ConvertToPending reference ->
+                    ( "convertir-a-pendiente", "pendientes", Just reference.id )
 
                 NewProcess _ ->
                     ( "crear-proceso", "procesos", Nothing )
@@ -681,11 +904,14 @@ receivedWrite (WriteRequest revision operacion) =
                 NewOpportunity _ ->
                     ( "crear-oportunidad", "oportunidades", Nothing )
 
+                EditOpportunity reference _ ->
+                    ( "editar-oportunidad", "oportunidades", Just reference.id )
+
                 SuggestDone reference ->
                     ( "sugerir-completado", "oportunidades", Just reference.id )
 
-                ProposeWork _ ->
-                    ( "proponer-trabajo", "trabajo-profundo", Nothing )
+                ManageAgenda _ ->
+                    ( "gestionar-agenda", "trabajo-profundo", Nothing )
     in
     Encode.object
         [ ( "version", Encode.int apiVersion )
@@ -698,8 +924,8 @@ receivedWrite (WriteRequest revision operacion) =
         ]
 
 
-run : Query -> Domain.Board -> Result QueryError Encode.Value
-run query board =
+run : Maybe Int -> Query -> Domain.Board -> Result QueryError Encode.Value
+run clock query board =
     case query of
         PendingQuery opciones ->
             -- Los separadores no consumen posiciones ni cuentan en el total de la API.
@@ -719,7 +945,7 @@ run query board =
                 |> Result.map (encodePage OpportunityEndpoint encodeOpportunity)
 
         WorkQuery options ->
-            WorkApi.run options board |> Result.mapError InvalidQuery
+            WorkApi.run clock options board |> Result.mapError InvalidQuery
 
 
 selectPending : PendingOptions -> Domain.Board -> List Domain.Pending
@@ -1014,6 +1240,9 @@ encodeOpportunity item =
 
                     Domain.Contractor ->
                         "contratista"
+
+                    Domain.Personal ->
+                        "personal"
                 )
           )
         , ( "facilidad", Encode.int (Domain.rating item.fields.x) )

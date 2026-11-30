@@ -48,8 +48,8 @@ optional key fallback decode =
             )
 
 
-run : Query -> Domain.Board -> Result String E.Value
-run query board =
+run : Maybe Int -> Query -> Domain.Board -> Result String E.Value
+run clock query board =
     if not (List.member query.modality [ Nothing, Just "trabajo", Just "cita" ]) then
         Err "Modalidad inválida; usa trabajo o cita."
 
@@ -116,9 +116,8 @@ run query board =
                                 E.null
                           )
                         , ( "trabajos", E.list WorkCodec.work selected )
-                        , ( "propuestas", E.list WorkCodec.proposal (Dict.values (Domain.agenda board).proposals) )
                         , ( "relaciones", E.list WorkCodec.snapshot (Domain.workLinks board) )
-                        , ( "disponibilidad", E.list (availability (Domain.agenda board)) dates )
+                        , ( "disponibilidad", E.list (availability clock (Domain.agenda board)) dates )
                         ]
                 )
 
@@ -151,26 +150,34 @@ dateRange start end =
             Err "Indica desde y hasta juntos."
 
 
-availability : W.Model -> WorkDate.Day -> E.Value
-availability model day =
-    let
-        proposals =
-            W.proposalSlots model
+isPast : Maybe Int -> W.Slot -> Bool
+isPast clock slot =
+    case clock of
+        Just millis ->
+            let
+                today =
+                    WorkDate.today millis
+            in
+            WorkDate.iso slot.day
+                < WorkDate.iso today
+                || (slot.day == today && 7 * 60 + slot.index * 30 < WorkDate.minute millis)
 
+        Nothing ->
+            False
+
+
+availability : Maybe Int -> W.Model -> WorkDate.Day -> E.Value
+availability clock model day =
+    let
         free index =
             let
                 time =
                     W.Slot day index
             in
-            W.isFree model time && not (List.any (\( _, _, proposed ) -> proposed == time) proposals)
+            W.isFree model time && not (isPast clock time)
     in
     E.object
         [ ( "fecha", E.string (WorkDate.iso day) )
         , ( "bloqueados", E.list (W.slotLabel >> E.string) (W.blocked model day) )
         , ( "libres", E.list (W.slotLabel >> E.string) (List.range 0 31 |> List.filter free) )
-        , ( "propuestas"
-          , E.list
-                (\( id, title, time ) -> E.object [ ( "id", E.string id ), ( "titulo", E.string title ), ( "horario", WorkCodec.slot time ) ])
-                (proposals |> List.filter (\( _, _, time ) -> time.day == day))
-          )
         ]

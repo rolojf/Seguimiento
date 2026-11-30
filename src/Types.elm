@@ -97,6 +97,7 @@ type alias BackendModel =
     , archive : Domain.Archive
     , sessions : Dict SessionId Session
     , clients : Dict ClientId SessionId
+    , clock : Maybe Int
     }
 
 
@@ -131,6 +132,7 @@ type ToBackend
 type BackendMsg
     = OnConnect SessionId ClientId
     | OnDisconnect SessionId ClientId
+    | SyncClock Time.Posix
     | ApplyChange SessionId ClientId Session Int Domain.Change Time.Posix
     | ApplyApiWrite String BoardApi.WriteRequest Time.Posix
     | ApplyImport SessionId ClientId Session Int String

@@ -20,7 +20,7 @@ formatName =
 
 formatVersion : Int
 formatVersion =
-    9
+    10
 
 
 singleOwnerVersion : Int
@@ -83,14 +83,10 @@ migrateLegacy source =
                         |> Result.map
                             (\( board, archive ) ->
                                 let
-                                    schedule =
-                                        board.schedule
-
                                     migrated =
                                         { board
                                             | activities = Dict.empty
                                             , activity = { requirements = [], workOrder = [] }
-                                            , schedule = { schedule | proposals = Dict.empty }
                                         }
                                 in
                                 encode exportedAt migrated archive
@@ -103,7 +99,7 @@ backupDecoder =
     D.map2 Tuple.pair (D.field "format" D.string) (D.field "formatVersion" D.int)
         |> D.andThen
             (\( format, version ) ->
-                if format == formatName && version == formatVersion then
+                if format == formatName && (version == formatVersion || version == 9) then
                     readBackup unifiedTables
 
                 else if format == formatName && version == 8 then
@@ -264,7 +260,7 @@ validActivity item =
                 BoardStore.validatePending row.fields
 
         Nothing ->
-            if item.owner /= Rolando || item.location /= OnBoard || not (List.member item.status [ Approved, CompletedBy UserOne Reviewed ]) then
+            if item.owner /= Rolando || item.location /= OnBoard || not (List.member item.status [ Approved, AwaitingApproval UserOne, CompletedBy UserOne Reviewed ]) then
                 Err "El estado de un trabajo o cita no es válido."
 
             else
@@ -1420,6 +1416,9 @@ categoryDecoder =
 
                     "Contratista" ->
                         D.succeed Contractor
+
+                    "Personal" ->
+                        D.succeed Personal
 
                     _ ->
                         D.fail "Categoría no reconocida."

@@ -17,6 +17,7 @@ type Review
 type Category
     = Ventex
     | Contractor
+    | Personal
 
 
 type Kind
@@ -532,6 +533,9 @@ categoryLabel value =
         Contractor ->
             "Contratista"
 
+        Personal ->
+            "Personal"
+
 
 kindLabel : Kind -> String
 kindLabel value =
@@ -712,6 +716,12 @@ asWork item =
             , relation = relation
             , blocks = blocks
             , version = item.version
+            , notice =
+                if item.status == AwaitingApproval UserOne then
+                    W.DotChanged
+
+                else
+                    W.Clear
             , status =
                 if item.deleted then
                     W.Deleted
@@ -762,13 +772,24 @@ putWork now work board =
         status =
             case work.status of
                 W.Open ->
-                    Approved
+                    if work.notice == W.DotChanged then
+                        AwaitingApproval UserOne
+
+                    else
+                        Approved
 
                 W.Finished ->
                     CompletedBy UserOne Reviewed
 
                 W.Deleted ->
-                    entry.status
+                    if work.notice == W.DotChanged then
+                        AwaitingApproval UserOne
+
+                    else if entry.status == AwaitingApproval UserOne then
+                        Approved
+
+                    else
+                        entry.status
     in
     { board
         | activities =
@@ -858,6 +879,12 @@ workLinks board =
 
                     ( Contractor, Responsibility ) ->
                         W.ContractorResponsibility
+
+                    ( Personal, OpportunityKind ) ->
+                        W.PersonalOpportunity
+
+                    ( Personal, Responsibility ) ->
+                        W.PersonalResponsibility
             }
 
         process item =

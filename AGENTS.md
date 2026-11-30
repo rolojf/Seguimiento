@@ -14,7 +14,7 @@ La idea es programar todo con Elm y evitar hasta donde sea posible, programar en
 
 ## Flujo de desarrollo (`git worktree`)
 - **Producción local** (`main`, `:8000`, carpeta principal): uso diario con datos reales; no desarrollar ni probar cambios aquí.
-- **Desarrollo** (rama nueva en un `git worktree` aparte, p. ej. `../seguimiento-dev`): trabajo y pruebas con una réplica de prueba de los datos, sin commitear cambios en `src/Env.elm`. Detener producción local antes de arrancar `lamdera live` en desarrollo (Lamdera 0.19.3 usa el puerto auxiliar fijo `8001` y no aísla dos instancias simultáneas).
+- **Desarrollo** (rama nueva en un `git worktree` aparte, p. ej. `../seguimiento-dev`): trabajo y pruebas con una réplica de prueba de los datos, sin commitear cambios en `src/Env.elm`. Detener producción local antes de arrancar `lamdera live` en desarrollo (Lamdera 0.19.3 usa el puerto auxiliar fijo `8001` y no aísla dos instancias simultáneas). Para probar la API HTTP en desarrollo con credenciales desechables separadas de `~/.config/seguimiento/`, usar `node scripts/setup-dev-api.mjs` (o `--replace`) y ejecutar `node scripts/setup-dev-api.mjs --clear` antes de hacer commits para dejar `src/Env.elm` limpio.
 - **Producción estable** (Lamdera nube): recibe los cambios desde `main` solo después de probarlos en producción local (respaldando antes si cambian tipos persistidos).
 
 

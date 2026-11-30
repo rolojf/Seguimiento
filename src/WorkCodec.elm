@@ -1,4 +1,4 @@
-module WorkCodec exposing (agenda, agendaDecoder, block, blockDecoder, day, edit, editDecoder, link, linkDecoder, modelDecoder, proposal, slot, slotDecoder, snapshot, strict, work)
+module WorkCodec exposing (agenda, agendaDecoder, block, blockDecoder, day, edit, editDecoder, link, linkDecoder, modelDecoder, operationDecoder, slot, slotDecoder, snapshot, strict, work)
 
 import Dict
 import Json.Decode as D exposing (Decoder)
@@ -98,6 +98,12 @@ colorName value =
         W.ContractorResponsibility ->
             "contratista-responsabilidad"
 
+        W.PersonalOpportunity ->
+            "personal-oportunidad"
+
+        W.PersonalResponsibility ->
+            "personal-responsabilidad"
+
         W.ProcessColor ->
             "proceso"
 
@@ -110,7 +116,7 @@ historyDecoder =
         (D.field "color" D.string
             |> D.andThen
                 (\name ->
-                    [ W.AppointmentColor, W.VentexOpportunity, W.VentexResponsibility, W.ContractorOpportunity, W.ContractorResponsibility, W.ProcessColor ]
+                    [ W.AppointmentColor, W.VentexOpportunity, W.VentexResponsibility, W.ContractorOpportunity, W.ContractorResponsibility, W.PersonalOpportunity, W.PersonalResponsibility, W.ProcessColor ]
                         |> List.filter (\color -> colorName color == name)
                         |> List.head
                         |> Maybe.map D.succeed
@@ -174,6 +180,7 @@ work value =
         , ( "relacion", W.workLink value |> Maybe.map link |> Maybe.withDefault E.null )
         , ( "version", E.int value.version )
         , ( "estado", E.string (statusName value.status) )
+        , ( "avisoDot", E.bool (value.notice == W.DotChanged) )
         , ( "bloques", E.list block value.blocks )
         , ( "porAgendar", E.int (W.remaining value) )
         ]
@@ -194,7 +201,7 @@ statusName value =
 
 workDecoder : Decoder W.Work
 workDecoder =
-    D.map6 W.Work
+    D.map6 (\id title relation status blocks version -> W.Work id title relation status blocks version W.Clear)
         (D.field "id" identifier)
         (D.field "titulo" identifier)
         (D.field "relacion" (D.map W.WorkRelation linkDecoder))
@@ -322,18 +329,86 @@ editDecoder =
             )
 
 
-proposal : W.Proposal -> E.Value
-proposal value =
-    E.object [ ( "id", E.string value.id ), ( "revision", E.int value.revision ), ( "nextId", E.int value.nextId ), ( "cambios", E.list edit value.edits ) ]
+optionalSlotDecoder : Decoder (Maybe W.Slot)
+optionalSlotDecoder =
+    D.keyValuePairs D.value
+        |> D.andThen
+            (\pairs ->
+                if List.any (Tuple.first >> (==) "horario") pairs then
+                    D.map Just (D.field "horario" slotDecoder)
+
+                else
+                    D.succeed Nothing
+            )
 
 
-proposalDecoder : Decoder W.Proposal
-proposalDecoder =
-    D.map4 (\id revision nextId edits -> { id = id, revision = revision, nextId = nextId, edits = edits })
-        (D.field "id" identifier)
-        (D.field "revision" (integer 0))
-        (D.field "nextId" (integer 1))
-        (D.field "cambios" (D.list editDecoder))
+operationDecoder : Decoder W.Operation
+operationDecoder =
+    D.field "tipo" D.string
+        |> D.andThen
+            (\kind ->
+                let
+                    withRef fields =
+                        strict ("tipo" :: "id" :: "version" :: fields)
+                in
+                case kind of
+                    "crear-trabajo" ->
+                        strict [ "tipo", "titulo", "relacion", "bloquesPrevistos", "horario" ] <|
+                            D.map4
+                                (\title relation count time ->
+                                    case time of
+                                        Nothing ->
+                                            W.OpEdit (W.Create (W.Fields title relation count))
+
+                                        Just start ->
+                                            W.OpEdit (W.CreateAt (W.Fields title relation count) start)
+                                )
+                                (D.field "titulo" identifier)
+                                (D.field "relacion" linkDecoder)
+                                (D.field "bloquesPrevistos" (integer 1))
+                                optionalSlotDecoder
+
+                    "crear-cita" ->
+                        strict [ "tipo", "titulo", "relacion", "bloquesPrevistos", "horario" ] <|
+                            D.map4
+                                (\title relation count time ->
+                                    W.OpCreateAppointment (W.AppointmentFields title relation count) time
+                                )
+                                (D.field "titulo" identifier)
+                                (D.field "relacion" (D.nullable linkDecoder))
+                                (D.field "bloquesPrevistos" (integer 1))
+                                optionalSlotDecoder
+
+                    "editar" ->
+                        withRef [ "titulo", "relacion" ] <|
+                            D.map3 W.OpUpdate refDecoder (D.field "titulo" identifier) (D.field "relacion" (D.nullable linkDecoder))
+
+                    "agendar" ->
+                        withRef [ "horario" ] <| D.map2 (\r s -> W.OpEdit (W.Schedule r s)) refDecoder (D.field "horario" slotDecoder)
+
+                    "agendar-siguientes" ->
+                        withRef [ "cantidad" ] <| D.map2 W.OpScheduleNext refDecoder (D.field "cantidad" (integer 1))
+
+                    "mover" ->
+                        withRef [ "bloqueId", "horario" ] <|
+                            D.map3 (\r b s -> W.OpEdit (W.Move r b s)) refDecoder (D.field "bloqueId" identifier) (D.field "horario" slotDecoder)
+
+                    "mover-fecha" ->
+                        withRef [ "bloqueId", "fecha" ] <|
+                            D.map3 (\r b d -> W.OpEdit (W.MoveToDate r b d)) refDecoder (D.field "bloqueId" identifier) (D.field "fecha" day)
+
+                    "desagendar" ->
+                        withRef [ "bloqueId" ] <| D.map2 (\r b -> W.OpEdit (W.Unschedule r b)) refDecoder (D.field "bloqueId" identifier)
+
+                    "desagendar-todo" ->
+                        withRef [] <| D.map W.OpUnplan refDecoder
+
+                    "borrar" ->
+                        withRef [] <| D.map (W.OpEdit << W.Delete) refDecoder
+
+                    _ ->
+                        D.fail "Operación de agenda no permitida."
+            )
 
 
 agenda : W.Agenda -> E.Value
@@ -341,22 +416,21 @@ agenda value =
     E.object
         [ ( "noDisponibles", E.dict identity (E.list E.int) value.unavailable )
         , ( "comida", E.dict identity (E.list E.int) value.lunch )
-        , ( "propuestas", E.list proposal (Dict.values value.proposals) )
         , ( "nextId", E.int value.nextId )
         ]
 
 
 agendaDecoder : Decoder W.Agenda
 agendaDecoder =
+    -- Legacy backups (v6-v9) may include "propuestas"; accept and discard them cleanly.
     strict [ "noDisponibles", "comida", "propuestas", "nextId" ] agendaFields
 
 
 agendaFields : Decoder W.Agenda
 agendaFields =
-    D.map4 W.Agenda
+    D.map3 W.Agenda
         (D.field "noDisponibles" (D.dict (D.list (integer 0))))
         (D.field "comida" (D.dict (D.list (integer 0))))
-        (D.field "propuestas" (unique proposalDecoder))
         (D.field "nextId" (integer 1))
 
 

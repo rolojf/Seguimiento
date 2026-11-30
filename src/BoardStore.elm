@@ -285,16 +285,18 @@ changeBoard actor now change board =
 
         MoveOpportunity reference placement ->
             if validOffset placement.dx && validOffset placement.dy then
-                changeOpportunity now
-                    reference
-                    (\item ->
-                        let
-                            fields =
-                                item.fields
-                        in
-                        { item | fields = { fields | x = placement.x, z = placement.y }, dx = placement.dx, dy = placement.dy }
-                    )
-                    board
+                current reference board.opportunities
+                    |> Result.map
+                        (\item ->
+                            let
+                                fields =
+                                    item.fields
+
+                                moved =
+                                    { item | fields = { fields | x = placement.x, z = placement.y }, dx = placement.dx, dy = placement.dy }
+                            in
+                            { board | opportunities = Dict.insert item.id (touch now moved) board.opportunities }
+                        )
 
             else
                 Err "El desplazamiento debe estar entre -0.32 y 0.32."
@@ -443,8 +445,8 @@ convertToWork actor now reference link count board =
             (\item ->
                 case item.modalidad of
                     Simple previous ->
-                        if actor /= UserOne || item.owner /= Rolando || item.status /= Approved then
-                            Err "Solo Rolo puede convertir un pendiente suyo aprobado y sin completar."
+                        if (actor /= UserOne && actor /= UserTwo) || item.owner /= Rolando || item.status /= Approved then
+                            Err "Solo se puede convertir un pendiente aprobado y sin completar de Rolo."
 
                         else if previous /= Nothing && previous /= Just link then
                             Err "El trabajo debe conservar la relación del pendiente."
@@ -453,10 +455,18 @@ convertToWork actor now reference link count board =
                             Err "La relación seleccionada ya no existe."
 
                         else
+                            let
+                                nextStatus =
+                                    if actor == UserTwo then
+                                        AwaitingApproval UserOne
+
+                                    else
+                                        Approved
+                            in
                             WorkPlan.initBlocks item.id count
                                 |> Result.map
                                     (\blocks ->
-                                        { board | activities = Dict.insert item.id (touch now { item | modalidad = Trabajo link blocks }) board.activities }
+                                        { board | activities = Dict.insert item.id (touch now { item | modalidad = Trabajo link blocks, status = nextStatus }) board.activities }
                                             |> normalizePending Rolando
                                             |> advancePendingOrder board
                                     )
@@ -472,17 +482,43 @@ convertToPending actor now reference board =
         |> Result.andThen
             (\item ->
                 case item.modalidad of
-                    Trabajo link _ ->
-                        if actor /= UserOne || item.status /= Approved then
-                            Err "Solo Rolo puede convertir un trabajo abierto en pendiente."
+                    Trabajo link blocks ->
+                        let
+                            hasHistory =
+                                List.any
+                                    (\block ->
+                                        case block.state of
+                                            WorkPlan.Started _ _ ->
+                                                True
+
+                                            WorkPlan.Realized _ _ ->
+                                                True
+
+                                            _ ->
+                                                False
+                                    )
+                                    blocks
+                        in
+                        if (actor /= UserOne && actor /= UserTwo) || (item.status /= Approved && item.status /= AwaitingApproval UserOne) then
+                            Err "Solo se puede convertir un trabajo abierto en pendiente."
+
+                        else if actor == UserTwo && hasHistory then
+                            Err "No se puede convertir un trabajo con bloques iniciados o realizados."
 
                         else
                             let
                                 position =
                                     List.length (orderedPending item.owner board)
 
+                                nextStatus =
+                                    if actor == UserTwo then
+                                        AwaitingApproval UserOne
+
+                                    else
+                                        Approved
+
                                 converted =
-                                    touch now { item | modalidad = Simple (Just link), position = position }
+                                    touch now { item | modalidad = Simple (Just link), status = nextStatus, position = position }
                             in
                             Ok ({ board | activities = Dict.insert item.id converted board.activities } |> advancePendingOrder board)
 
@@ -568,7 +604,10 @@ saveOpportunity actor now target fields board =
                                 nextOffset normalizedFields (Just item.id) board
 
                         nextReview =
-                            if actor == UserOne && not normalizedFields.proposed then
+                            if actor == UserTwo then
+                                NeedsReview UserOne
+
+                            else if actor == UserOne && not normalizedFields.proposed then
                                 Reviewed
 
                             else
@@ -785,7 +824,15 @@ editPendingFields actor fields item =
     case ( fields.content, item.fields.content ) of
         ( PendingTask title _, PendingTask _ status ) ->
             if fields.owner == item.fields.owner then
-                { fields | content = PendingTask title status }
+                let
+                    nextStatus =
+                        if actor == UserTwo && not (pendingIsComplete item.fields.content) then
+                            AwaitingApproval UserOne
+
+                        else
+                            status
+                in
+                { fields | content = PendingTask title nextStatus }
 
             else
                 withApproval actor fields
@@ -1511,12 +1558,12 @@ purgeOpportunity actor reference board =
                     if linkedUnfinished (WorkPlan.OpportunityLink item.id) board then
                         Err "Termina los trabajos y pendientes vinculados antes de borrar la oportunidad."
 
-                    else if item.location == OnBoard && (opportunityComplete item || opportunityDiscarded item) then
+                    else if item.location == InBox || (item.location == OnBoard && (opportunityComplete item || opportunityDiscarded item)) then
                         -- The retained sequence prevents a deleted identifier from being reused.
                         Ok { board | opportunities = Dict.remove item.id board.opportunities }
 
                     else
-                        Err "Descarta o completa la oportunidad antes de borrarla definitivamente."
+                        Err "Envía a Box, descarta o completa la oportunidad antes de borrarla definitivamente."
                 )
 
 

@@ -686,17 +686,18 @@
 .work-block[draggable="true"] { cursor: grab; }
 .work-block .work-actions { gap: .2rem; margin-top: .25rem; }
 .work-realized { display: block; font-size: .6rem; color: var(--positive-ink); margin-top: .2rem; }
-.work-proposed { display: block; width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.125rem; border: 1px dashed var(--warning-ink); background: var(--warning-soft); color: var(--warning-ink); padding: 0 .2rem; font-size: .7rem; border-radius: .2rem; text-align: left; }
 .work-color-1 { --work-color: #10b981; }
 .work-color-2 { --work-color: #0ea5e9; }
 .work-color-3 { --work-color: #f59e0b; }
 .work-color-4 { --work-color: #f43f5e; }
 .work-color-5 { --work-color: #a78bfa; }
+.work-color-6 { --work-color: #14b8a6; }
+.work-color-7 { --work-color: #6366f1; }
 .work-color-appointment, .work-appointment { --work-color: #d946ef; }
 .work-appointment { border-inline-start: 3px solid var(--work-color); }
 .work-color-mark.work-color-appointment { border-radius: .1rem; }
 .appointment-label { flex: 0 0 auto; border: 1px solid var(--work-color); border-radius: .2rem; padding-inline: .2rem; font-size: .68rem; }
-.work-agenda-mark { flex: 0 0 auto; color: var(--info-ink); }
+.work-agenda-mark { flex: 0 0 auto; color: var(--info-ink); font-size: 1.05rem; line-height: 1; }
 .work-legend { margin-top: .8rem; font-size: .65rem; color: var(--text-muted); }
 .work-legend > span { display: inline-flex; align-items: center; gap: .25rem; }
 .work-color-mark { display: inline-block; background: var(--work-color); min-width: .55rem; height: .55rem; border-radius: 50%; }
@@ -704,9 +705,6 @@
 .work-activity-day { min-height: 2.8rem; border: 1px solid var(--line-soft); padding: .25rem; text-align: center; font-size: .7rem; }
 .work-weekday { font-size: .68rem; text-align: center; padding: .3rem; font-weight: 600; }
 .work-month-title { text-align: center; font-weight: 600; margin: 1rem 0 .4rem; }
-.work-proposals { margin-top: 1.2rem; border-top: 1px solid var(--line); padding-top: 1rem; }
-.work-proposal-card ul, .work-review ul { margin: .5rem 0; padding-left: 1.1rem; list-style: disc; font-size: .78rem; }
-.work-review { margin-top: 1rem; font-size: .8rem; }
 .work-error { color: var(--danger-ink); background: var(--danger-soft); border: 1px solid var(--danger-line); border-radius: .5rem; padding: .7rem; margin-bottom: .8rem; }
 @media (max-width: 760px) {
   .work-sidebar { border-bottom: 1px solid var(--line); padding-bottom: .8rem; }

@@ -9,7 +9,6 @@ import Html.Attributes as Attr
 import Html.Events as Events
 import Json.Decode as Decode
 import Task
-import Url
 
 
 type alias Model =
@@ -68,7 +67,6 @@ type DragState
 type TextField
     = Title
     | Notes
-    | Source
 
 
 type Axis
@@ -166,29 +164,33 @@ askComplete user board id =
         active id board |> Maybe.map (\item -> AskComplete (Domain.ref item))
 
 
-visibleIds : Board -> Model -> List String
-visibleIds board model =
+selectItems : Board -> Model -> List Opportunity
+selectItems board model =
     Dict.values board.opportunities
-        |> List.filter (\item -> item.location == Domain.OnBoard)
         |> List.filter
             (case model.status of
                 ActiveOnly ->
-                    Domain.opportunityActive
+                    \item -> item.location == Domain.OnBoard && Domain.opportunityActive item
 
                 CompletedOnly ->
-                    Domain.opportunityComplete
+                    \item -> item.location == Domain.OnBoard && Domain.opportunityComplete item
 
                 DiscardedOnly ->
-                    Domain.opportunityDiscarded
+                    \item -> item.location == Domain.OnBoard && Domain.opportunityDiscarded item
 
                 BoxOnly ->
-                    \_ -> False
+                    \item -> item.location == Domain.InBox
             )
         |> List.filter
             (\item ->
                 (model.category == Nothing || model.category == Just item.fields.category)
                     && (model.kind == Nothing || model.kind == Just item.fields.kind)
             )
+
+
+visibleIds : Board -> Model -> List String
+visibleIds board model =
+    selectItems board model
         |> List.sortBy (\item -> ( 5 - Domain.rating item.fields.z, Domain.rating item.fields.x, item.createdAt ))
         |> List.map .id
 
@@ -347,9 +349,6 @@ updateReady user msg board model =
                     if String.isEmpty clean.title then
                         unchanged { model | error = Just "Escribe el nombre del elemento." }
 
-                    else if clean.source /= "" && Url.fromString clean.source == Nothing then
-                        unchanged { model | error = Just "La fuente debe ser un enlace http:// o https://." }
-
                     else
                         submit (SaveForm target)
                             (SaveOpportunity target clean)
@@ -459,7 +458,7 @@ updateReady user msg board model =
                     unchanged model
 
                 _ ->
-                    case active id board of
+                    case Dict.get id board.opportunities of
                         Just item ->
                             let
                                 next =
@@ -571,7 +570,7 @@ actionAvailable action item =
             Domain.opportunityActive item
 
         PermanentlyDelete ->
-            item.location == Domain.OnBoard && (Domain.opportunityComplete item || Domain.opportunityDiscarded item)
+            item.location == Domain.InBox || (item.location == Domain.OnBoard && (Domain.opportunityComplete item || Domain.opportunityDiscarded item))
 
 
 editFields : (OpportunityFields -> OpportunityFields) -> Model -> ( Model, Cmd Msg, Maybe Change )
@@ -592,9 +591,6 @@ setText textField value fields =
 
         Notes ->
             { fields | notes = value }
-
-        Source ->
-            { fields | source = value }
 
 
 setRating : Axis -> Rating -> OpportunityFields -> OpportunityFields
@@ -625,7 +621,7 @@ startDrag id board model =
             unchanged model
 
         _ ->
-            case active id board of
+            case Dict.get id board.opportunities of
                 Just item ->
                     unchanged { model | drag = Dragging (Domain.ref item) (placement item) Nothing, skipClick = Nothing }
 
@@ -679,199 +675,65 @@ view saveState user board opportunityFilter focusedItem model =
             else
                 Ready
 
-        items =
-            Dict.values board.opportunities
-                |> List.filter (\item -> item.location == Domain.OnBoard)
-                |> List.filter
-                    (case model.status of
-                        ActiveOnly ->
-                            Domain.opportunityActive
-
-                        CompletedOnly ->
-                            Domain.opportunityComplete
-
-                        DiscardedOnly ->
-                            Domain.opportunityDiscarded
-
-                        BoxOnly ->
-                            \_ -> False
-                    )
-
         visible =
-            List.filter
-                (\item ->
-                    (model.category == Nothing || model.category == Just item.fields.category)
-                        && (model.kind == Nothing || model.kind == Just item.fields.kind)
-                )
-                items
+            selectItems board model
+
+        addLabel =
+            case model.kind of
+                Just OpportunityKind ->
+                    "+ Añadir oportunidad"
+
+                Just Responsibility ->
+                    "+ Añadir responsabilidad"
+
+                Nothing ->
+                    "+ Añadir oportunidad o responsabilidad"
+
+        hasBoxItems =
+            Dict.values board.opportunities |> List.any (\item -> item.location == Domain.InBox)
     in
     Html.section
         [ Attr.id "oportunidades"
         , Attr.class "rounded-sm border border-stone-200 bg-white p-2 sm:p-3"
-        , Attr.attribute "aria-labelledby" "opportunities-heading"
+        , Attr.attribute "aria-label" "Oportunidades y responsabilidades"
         , Events.custom "keydown" (keyEvent escapeDecoder)
         ]
-        [ Html.div [ Attr.class "flex flex-wrap items-center justify-between gap-2" ]
-            [ Html.div [ Attr.class "flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5" ]
-                [ Html.h2 [ Attr.id "opportunities-heading", Attr.class "text-base font-semibold text-stone-900" ] [ Html.text "Oportunidades y responsabilidades" ]
-                , Html.p [ Attr.class "text-xs text-stone-500" ]
-                    [ Html.text
-                        (case model.status of
-                            ActiveOnly ->
-                                "Más fácil y mayor potencial hacia arriba a la derecha."
+        [ Html.div [ Attr.class "mb-2 flex flex-wrap items-center justify-between gap-2" ]
+            [ Html.div [ Attr.class "flex flex-wrap items-center gap-2" ]
+                [ filterButtons "Estado" model.status FilterStatus [ ( ActiveOnly, "Vigentes" ), ( CompletedOnly, "Completados" ), ( DiscardedOnly, "Descartados" ), ( BoxOnly, "Box" ) ]
+                , filterButtons "Categoría" model.category FilterCategory [ ( Nothing, "Todas" ), ( Just Ventex, "Ventex" ), ( Just Contractor, "Contratista" ), ( Just Personal, "Personal" ) ]
+                , filterButtons "Tipo" model.kind FilterKind [ ( Nothing, "Ambas" ), ( Just OpportunityKind, "Oportunidades" ), ( Just Responsibility, "Responsabilidades" ) ]
+                , if model.status == BoxOnly && hasBoxItems then
+                    button state (BoxAction (Box.All Box.OpportunityBox board.revision)) "Reactivar todos" secondary
 
-                            CompletedOnly ->
-                                "Completados, del más reciente al más antiguo."
-
-                            DiscardedOnly ->
-                                "Descartados, del más reciente al más antiguo."
-
-                            BoxOnly ->
-                                "Elementos en espera de esta sección."
-                        )
-                    ]
+                  else
+                    Html.text ""
                 ]
             , Html.button
                 [ Attr.id "opportunity-add"
                 , Attr.type_ "button"
                 , Attr.disabled (state == Saving || not (canAdd model))
-                , Attr.title "Añadir oportunidad"
+                , Attr.title addLabel
                 , Attr.class (primary ++ " disabled:cursor-wait disabled:opacity-50")
                 , Events.onClick Add
                 ]
-                [ Html.text "+ Añadir oportunidad" ]
-            ]
-        , Html.div [ Attr.class "my-2 flex flex-wrap gap-2" ]
-            [ filterButtons "Estado" model.status FilterStatus [ ( ActiveOnly, "Vigentes" ), ( CompletedOnly, "Completados" ), ( DiscardedOnly, "Descartados" ), ( BoxOnly, "Box" ) ]
-            , filterButtons "Categoría" model.category FilterCategory [ ( Nothing, "Ambas" ), ( Just Ventex, "Ventex" ), ( Just Contractor, "Contratista" ) ]
-            , filterButtons "Tipo" model.kind FilterKind [ ( Nothing, "Ambas" ), ( Just OpportunityKind, "Oportunidades" ), ( Just Responsibility, "Responsabilidades" ) ]
-            ]
-        , Html.p [ Attr.hidden (model.status == BoxOnly), Attr.class "mb-2 text-xs text-stone-600" ]
-            [ Html.text
-                (String.fromInt (List.length visible)
-                    ++ (case model.status of
-                            ActiveOnly ->
-                                " elementos · Cercanía: verde 1–2 (hay tiempo), amarillo 3–4 (se acerca), rojo 5 (crítico) · Borde punteado: por validar"
-
-                            CompletedOnly ->
-                                " elementos completados"
-
-                            DiscardedOnly ->
-                                " elementos descartados"
-
-                            BoxOnly ->
-                                " elementos en el mapa"
-                       )
-                )
+                [ Html.text addLabel ]
             ]
         , viewError model.error
         , viewUndo state board model.undo
-        , case model.status of
-            BoxOnly ->
-                Html.map BoxAction (Box.view Box.OpportunityBox state board)
+        , Html.div
+            [ Attr.class
+                (if model.panel == Closed then
+                    "grid min-w-0 gap-3"
 
-            ActiveOnly ->
-                Html.div
-                    [ Attr.class
-                        (if model.panel == Closed then
-                            "grid min-w-0 gap-3"
-
-                         else
-                            "grid min-w-0 gap-3 xl:grid-cols-[minmax(0,1fr)_19rem]"
-                        )
-                    ]
-                    [ viewMap state user (List.sortBy (\item -> ( item.createdAt, item.id )) visible) opportunityFilter focusedItem model
-                    , viewPanel state user board model.panel
-                    ]
-
-            DiscardedOnly ->
-                Html.div [ Attr.class "grid min-w-0 gap-3" ]
-                    [ viewDiscarded state user visible
-                    , viewPanel state user board model.panel
-                    ]
-
-            CompletedOnly ->
-                Html.div
-                    [ Attr.class
-                        (if model.panel == Closed then
-                            "grid min-w-0 gap-3"
-
-                         else
-                            "grid min-w-0 gap-3 xl:grid-cols-[minmax(0,1fr)_19rem]"
-                        )
-                    ]
-                    [ viewCompleted state user visible
-                    , viewPanel state user board model.panel
-                    ]
+                 else
+                    "grid min-w-0 gap-3 xl:grid-cols-[minmax(0,1fr)_19rem]"
+                )
+            ]
+            [ viewMap state user (List.sortBy (\item -> ( item.createdAt, item.id )) visible) opportunityFilter focusedItem model
+            , viewPanel state user board model.panel
+            ]
         ]
-
-
-viewCompleted : SaveState -> User -> List Opportunity -> Html Msg
-viewCompleted state user items =
-    if List.isEmpty items then
-        Html.p [ Attr.class "rounded-lg bg-stone-50 p-6 text-center text-base text-stone-500" ]
-            [ Html.text "No hay elementos completados en este filtro." ]
-
-    else
-        Html.ul [ Attr.class "divide-y divide-stone-200 rounded-lg border border-stone-200 px-4" ]
-            (items
-                |> List.sortBy (\item -> ( item.updatedAt, item.id ))
-                |> List.reverse
-                |> List.map
-                    (\item ->
-                        Html.li [ Attr.class "space-y-2 py-4" ]
-                            [ Html.div [ Attr.class "flex flex-wrap items-center gap-2" ]
-                                [ Html.h3 [ Attr.class "break-words font-medium text-stone-800" ] [ Html.text item.fields.title ]
-                                , Html.span [ Attr.class "rounded-full bg-emerald-50 px-2 py-1 text-sm text-emerald-800" ] [ Html.text "Completado" ]
-                                ]
-                            , Html.p [ Attr.class "text-sm text-stone-500" ]
-                                [ Html.text (Domain.kindLabel item.fields.kind ++ " · " ++ Domain.categoryLabel item.fields.category) ]
-                            , Html.time [ Attr.datetime item.updatedAt, Attr.class "block text-sm text-stone-500" ]
-                                [ Html.text ("Completado el " ++ (String.left 19 item.updatedAt |> String.replace "T" " ") ++ " UTC") ]
-                            , Html.div [ Attr.class "flex flex-wrap gap-3" ]
-                                [ button state (Select item.id) "Ver detalle" secondary
-                                , if user == UserOne then
-                                    button state (AskPurge (Domain.ref item)) "Borrar definitivamente" "text-base text-red-700 underline"
-
-                                  else
-                                    Html.text ""
-                                ]
-                            ]
-                    )
-            )
-
-
-viewDiscarded : SaveState -> User -> List Opportunity -> Html Msg
-viewDiscarded state user items =
-    if List.isEmpty items then
-        Html.p [ Attr.class "rounded-lg bg-stone-50 p-6 text-center text-base text-stone-500" ]
-            [ Html.text "No hay elementos descartados en este filtro." ]
-
-    else
-        Html.ul [ Attr.class "divide-y divide-stone-200 rounded-lg border border-stone-200 px-4" ]
-            (items
-                |> List.sortBy (\item -> ( item.updatedAt, item.id ))
-                |> List.reverse
-                |> List.map
-                    (\item ->
-                        Html.li [ Attr.class "space-y-2 py-4" ]
-                            [ Html.div [ Attr.class "flex flex-wrap items-center gap-2" ]
-                                [ Html.h3 [ Attr.class "break-words font-medium text-stone-800" ] [ Html.text item.fields.title ]
-                                , Html.span [ Attr.class "rounded-full bg-stone-100 px-2 py-1 text-sm text-stone-600" ] [ Html.text "Descartado" ]
-                                ]
-                            , Html.p [ Attr.class "text-sm text-stone-500" ]
-                                [ Html.text (Domain.kindLabel item.fields.kind ++ " · " ++ Domain.categoryLabel item.fields.category) ]
-                            , Html.time [ Attr.datetime item.updatedAt, Attr.class "block text-sm text-stone-500" ]
-                                [ Html.text ("Descartado el " ++ (String.left 19 item.updatedAt |> String.replace "T" " ") ++ " UTC") ]
-                            , button state (Restore (Domain.ref item)) "Volver a vigentes" secondary
-                            , if user == UserOne then
-                                button state (AskPurge (Domain.ref item)) "Borrar definitivamente" "text-base text-red-700 underline"
-
-                              else
-                                Html.text ""
-                            ]
-                    )
-            )
 
 
 viewMap : SaveState -> User -> List Opportunity -> Maybe String -> Maybe String -> Model -> Html Msg
@@ -902,7 +764,7 @@ viewMap state user items opportunityFilter focusedItem model =
                     eases
     in
     Html.div [ Attr.class "min-w-0" ]
-        [ Html.p [ Attr.class "mb-1 text-xs text-stone-600" ] [ Html.text "Beneficio potencial ↑ · 5: mayor potencial" ]
+        [ Html.p [ Attr.class "mb-1 text-xs text-stone-600" ] [ Html.text "Beneficio potencial ↑ · 5: mayor potencial/beneficio" ]
         , Html.div [ Attr.class "overflow-x-auto pb-1" ]
             [ Html.div
                 [ Attr.id "opportunity-map"
@@ -923,8 +785,6 @@ viewMap state user items opportunityFilter focusedItem model =
             , Html.strong [] [ Html.text "Facilidad →" ]
             , Html.span [] [ Html.text "5: fácil / simple" ]
             ]
-        , Html.p [ Attr.id "opportunity-map-help", Attr.class "font-prose mt-2 border-t border-stone-100 pt-1.5 text-xs text-stone-500" ]
-            [ Html.text "Selecciona un elemento para filtrar pendientes y resaltar sus trabajos. Posición = facilidad y potencial; color = cercanía. Arrastra a otro cuadrante o usa las flechas para cambiar facilidad y potencial; cambia la cercanía en Editar." ]
         ]
 
 
@@ -1051,7 +911,6 @@ viewLabel state user opportunityFilter focusedItem model item =
                             ""
                        )
                 )
-             , Attr.attribute "aria-describedby" "opportunity-map-help"
              , Events.onClick (Select item.id)
              ]
                 ++ (if state == Ready then
@@ -1066,8 +925,16 @@ viewLabel state user opportunityFilter focusedItem model item =
             )
             [ Html.span [ Attr.class "block truncate" ] [ Html.text item.fields.title ]
             ]
-        , confirmControl state user item
-        , completionControl state user item
+        , if Domain.opportunityActive item then
+            confirmControl state user item
+
+          else
+            Html.text ""
+        , if Domain.opportunityActive item then
+            completionControl state user item
+
+          else
+            Html.text ""
         ]
 
 
@@ -1081,6 +948,17 @@ confirmControl state user item =
             , Attr.title ("Confirmar «" ++ item.fields.title ++ "»")
             , Attr.attribute "aria-label" ("Confirmar «" ++ item.fields.title ++ "»")
             , Events.stopPropagationOn "click" (Decode.succeed ( Confirm (Domain.ref item), True ))
+            ]
+            [ Html.text "!" ]
+
+    else if user == UserOne && item.review == Reviewed && item.fields.proposed then
+        Html.button
+            [ Attr.type_ "button"
+            , Attr.disabled (state == Saving)
+            , Attr.class "inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-amber-600 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-50"
+            , Attr.title ("Validar «" ++ item.fields.title ++ "»")
+            , Attr.attribute "aria-label" ("Validar «" ++ item.fields.title ++ "»")
+            , Events.stopPropagationOn "click" (Decode.succeed ( Validate (Domain.ref item), True ))
             ]
             [ Html.text "!" ]
 
@@ -1145,6 +1023,29 @@ viewPanel state user board panel =
             Html.text ""
 
         Editor target fields ->
+            let
+                headerActions =
+                    case target of
+                        New ->
+                            []
+
+                        Existing _ ->
+                            [ Html.button
+                                [ Attr.type_ "submit"
+                                , Attr.attribute "form" "opportunity-editor-form"
+                                , Attr.disabled (state == Saving || String.isEmpty (String.trim fields.title))
+                                , Attr.class primary
+                                ]
+                                [ Html.text
+                                    (if state == Saving then
+                                        "Guardando…"
+
+                                     else
+                                        "Guardar"
+                                    )
+                                ]
+                            ]
+            in
             panelFrame state
                 (case target of
                     New ->
@@ -1153,10 +1054,11 @@ viewPanel state user board panel =
                     Existing _ ->
                         "Editar elemento"
                 )
+                headerActions
                 [ viewEditor state user fields ]
 
         Detail id ->
-            panelFrame state "Detalle" [ viewDetail state user board id ]
+            panelFrame state "Detalle" [] [ viewDetail state user board id ]
 
         Confirmation action reference ->
             panelFrame state
@@ -1167,6 +1069,7 @@ viewPanel state user board panel =
                     PermanentlyDelete ->
                         "Borrar definitivamente"
                 )
+                []
                 [ viewConfirmation state user board action reference ]
 
 
@@ -1211,12 +1114,13 @@ viewConfirmation state user board action reference =
                     ]
 
 
-panelFrame : SaveState -> String -> List (Html Msg) -> Html Msg
-panelFrame state title content =
+panelFrame : SaveState -> String -> List (Html Msg) -> List (Html Msg) -> Html Msg
+panelFrame state title headerActions content =
     Html.aside [ Attr.class "min-w-0 rounded-sm border border-stone-200 bg-stone-50 p-2.5", Attr.attribute "aria-label" title ]
         (Html.div [ Attr.class "mb-2 flex items-center justify-between gap-2 border-b border-stone-200 pb-1.5" ]
             [ Html.h3 [ Attr.class "text-sm font-semibold text-stone-900" ] [ Html.text title ]
-            , button state Close "Cerrar" "text-xs text-stone-600 underline"
+            , Html.div [ Attr.class "flex items-center gap-2" ]
+                (headerActions ++ [ button state Close "Cerrar" "text-xs text-stone-600 underline" ])
             ]
             :: content
         )
@@ -1237,7 +1141,7 @@ canAdd model =
 
 viewEditor : SaveState -> User -> OpportunityFields -> Html Msg
 viewEditor state user fields =
-    Html.form [ Events.onSubmit Save, Attr.class "space-y-2.5" ]
+    Html.form [ Attr.id "opportunity-editor-form", Events.onSubmit Save, Attr.class "space-y-2.5" ]
         [ field "Nombre corto"
             (Html.input [ Attr.id "opportunity-title", Attr.required True, Attr.maxlength 80, Attr.value fields.title, Attr.disabled (state == Saving), Attr.class inputClass, Events.onInput (SetText Title) ] [])
         , field "Tipo"
@@ -1262,11 +1166,14 @@ viewEditor state user fields =
                         (if value == "Contratista" then
                             Contractor
 
+                         else if value == "Personal" then
+                            Personal
+
                          else
                             Ventex
                         )
                 )
-                [ ( "Ventex", "Ventex" ), ( "Contratista", "Contratista" ) ]
+                [ ( "Ventex", "Ventex" ), ( "Contratista", "Contratista" ), ( "Personal", "Personal" ) ]
             )
         , Html.div [ Attr.class "grid grid-cols-3 gap-2" ]
             [ ratingInput state Ease "Facilidad" fields.x
@@ -1294,8 +1201,6 @@ viewEditor state user fields =
             ]
         , field "Notas (opcional)"
             (Html.textarea [ Attr.rows 4, Attr.maxlength 2000, Attr.value fields.notes, Attr.disabled (state == Saving), Attr.class (inputClass ++ " font-prose"), Events.onInput (SetText Notes) ] [])
-        , field "Fuente o enlace (opcional)"
-            (Html.input [ Attr.type_ "url", Attr.maxlength 2000, Attr.value fields.source, Attr.disabled (state == Saving), Attr.placeholder "https://…", Attr.class inputClass, Events.onInput (SetText Source) ] [])
         , Html.div [ Attr.class "flex gap-2" ]
             [ Html.button [ Attr.type_ "submit", Attr.disabled (state == Saving || String.isEmpty (String.trim fields.title)), Attr.class primary ]
                 [ Html.text
@@ -1324,7 +1229,7 @@ viewDetail state user board id =
                     [ Html.text item.fields.title
                     , Html.text " "
                     , if Domain.opportunityActive item then
-                        reviewBadge user item.review
+                        reviewBadge user item
 
                       else
                         Html.text ""
@@ -1332,7 +1237,6 @@ viewDetail state user board id =
                 , Html.dl [ Attr.class "grid grid-cols-3 gap-1.5 rounded-sm border border-stone-200 bg-white p-2 text-center" ]
                     [ score "Facilidad" item.fields.x, score "Cercanía" item.fields.y, score "Potencial" item.fields.z ]
                 , Html.p [ Attr.class "font-prose whitespace-pre-wrap break-words text-sm leading-relaxed text-stone-600" ] [ Html.text item.fields.notes ]
-                , sourceLink item.fields.source
                 , detailActions state user item
                 ]
 
@@ -1340,7 +1244,15 @@ viewDetail state user board id =
 detailActions : SaveState -> User -> Opportunity -> Html Msg
 detailActions state user item =
     if item.location == Domain.InBox then
-        Html.p [ Attr.class "text-base text-stone-600" ] [ Html.text "En Box. Reactiva el elemento desde Box para continuar." ]
+        Html.div [ Attr.class "space-y-3" ]
+            [ Html.p [ Attr.class "text-base text-stone-600" ] [ Html.text "En Box" ]
+            , button state (BoxAction (Box.Opportunity (Domain.ref item))) "Volver a vigentes" secondary
+            , if user == UserOne then
+                button state (AskPurge (Domain.ref item)) "Borrar definitivamente" "text-base text-red-700 underline"
+
+              else
+                Html.text ""
+            ]
 
     else if Domain.opportunityComplete item then
         Html.div [ Attr.class "space-y-3" ]
@@ -1386,9 +1298,9 @@ detailActions state user item =
             ]
 
 
-reviewBadge : User -> Review -> Html msg
-reviewBadge user review =
-    if user == UserOne && review /= Reviewed then
+reviewBadge : User -> Opportunity -> Html msg
+reviewBadge user item =
+    if user == UserOne && (item.review /= Reviewed || item.fields.proposed) then
         Html.span
             [ Attr.class "inline-flex h-4 w-4 items-center justify-center rounded-full bg-amber-600 text-xs font-bold text-white"
             , Attr.title "Pendiente de tu revisión"
@@ -1423,20 +1335,6 @@ viewReview state user item =
 
     else
         Html.p [ Attr.class "text-xs text-emerald-700" ] [ Html.text "Validado" ]
-
-
-sourceLink : String -> Html msg
-sourceLink source =
-    if source == "" then
-        Html.text ""
-
-    else
-        case Url.fromString source of
-            Just url ->
-                Html.a [ Attr.href (Url.toString url), Attr.target "_blank", Attr.rel "noopener noreferrer", Attr.class "block text-base text-emerald-800 underline" ] [ Html.text "Ver correo o fuente ↗" ]
-
-            Nothing ->
-                Html.p [ Attr.class "break-words text-base text-stone-600" ] [ Html.text source ]
 
 
 score : String -> Rating -> Html msg

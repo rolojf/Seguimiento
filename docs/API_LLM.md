@@ -27,9 +27,12 @@ No devuelve secretos, sesiones, clientes conectados ni el archivo histórico del
 backend. Sí devuelve los campos históricos conservados dentro de los registros.
 
 La credencial de lectura solo permite consultas. Una credencial de escritura
-separada permite además crear pendientes, procesos y oportunidades/responsabilidades,
-completar pendientes, sugerir completado de oportunidades y proponer cambios de Trabajo Profundo. Estas propuestas solo alteran la agenda confirmada cuando Rolo acepta el conjunto desde el tablero. No permite elegir
-actor, aprobar ni confirmar revisiones. Los cierres finales de procesos y
+separada permite además crear y editar pendientes, convertir pendientes ↔ trabajos,
+crear procesos, crear y editar oportunidades/responsabilidades, completar pendientes,
+sugerir completado de oportunidades y administrar directamente la agenda de Trabajo Profundo
+(`gestionar-agenda`). Todo cambio aplicado por Dot sobre oportunidades, pendientes, trabajos
+o citas marca el aviso `!` correspondiente para revisión o confirmación de Rolo en el tablero.
+No permite elegir actor, aprobar ni confirmar revisiones. Los cierres finales de procesos y
 oportunidades siguen reservados a Rolo desde el tablero; aprobaciones y revisiones
 también se resuelven allí conforme a sus reglas.
 
@@ -55,12 +58,16 @@ enrutamiento REST general.
 | `POST /_r/pendientes` | Tareas pendientes; excluye separadores. |
 | `POST /_r/procesos` | Procesos basados en plantillas editables, con avance dinámico y pendientes vinculados. |
 | `POST /_r/oportunidades` | Oportunidades y responsabilidades, con valoraciones, notas, fuente y sugerencias. |
-| `POST /_r/trabajo-profundo` | Trabajos, propuestas, relaciones e intervalos disponibles. |
-| `POST /_r/proponer-trabajo` | Proponer un conjunto de cambios para que lo revise Rolo. |
+| `POST /_r/trabajo-profundo` | Trabajos, citas, relaciones e intervalos disponibles (sin horas pasadas del día actual). |
+| `POST /_r/gestionar-agenda` | Aplicar cambios directos atómicos sobre trabajos y citas (con `avisoDot: true` / `!`). |
 | `POST /_r/crear-pendiente` | Crear un pendiente como Dot, con relación opcional. |
+| `POST /_r/editar-pendiente` | Editar parcialmente título, responsable o relación de un pendiente vigente (marca `!`). |
 | `POST /_r/completar-pendiente` | Solicitar el estado completado de un pendiente existente. |
+| `POST /_r/convertir-a-trabajo` | Convertir un pendiente aprobado de Rolo en trabajo (conservando ID estable, con `avisoDot: true`). |
+| `POST /_r/convertir-a-pendiente` | Convertir un trabajo abierto sin historial en pendiente de Rolo (conservando ID estable, marca `!`). |
 | `POST /_r/crear-proceso` | Crear un proceso de la plantilla elegida. |
-| `POST /_r/crear-oportunidad` | Crear una oportunidad o responsabilidad. |
+| `POST /_r/crear-oportunidad` | Crear una oportunidad o responsabilidad (`ventex`, `contratista` o `personal`). |
+| `POST /_r/editar-oportunidad` | Editar parcialmente una oportunidad o responsabilidad vigente conservando ID y campos omitidos (marca `!`). |
 | `POST /_r/sugerir-completado` | Sugerir completado de una oportunidad/responsabilidad existente. |
 
 Cabeceras para todas las operaciones: `Authorization: Bearer …` y
@@ -96,6 +103,13 @@ antes de ejecutarse, pero no deshace cambios ni recupera información ya entrega
 `scripts/setup-access.mjs` solo genera las claves del navegador: conserva
 `apiReadKeyHash` y `apiWriteKeyHash` al regenerarlas y añade campos vacíos si faltan
 en un `Env` legado. No genera ni rota las credenciales API.
+
+En el worktree de desarrollo (`../seguimiento-dev`, nunca en la rama `main`),
+`node scripts/setup-dev-api.mjs` (o `--replace`) crea credenciales desechables
+en `.local/api-read.header` y `.local/api-write.header` (modo `0600`) y guarda
+sus hashes en `src/Env.elm` sin tocar `~/.config/seguimiento/`. Antes de
+commitear, ejecutar `node scripts/setup-dev-api.mjs --clear` para dejar vacíos
+`apiReadKeyHash` y `apiWriteKeyHash` en `src/Env.elm`.
 
 El usuario prepara, mediante un canal privado ajeno al contexto del LLM, archivos
 de cabecera separados fuera del repositorio, por ejemplo
@@ -195,7 +209,7 @@ Orden por `(fechaInicio, creadoEn, id)` descendente. No admite `responsable`, `u
 
 | Campo | Valores (string) | Por defecto |
 | --- | --- | --- |
-| `categoria` | `ventex`, `contratista`, `todas` | `todas` |
+| `categoria` | `ventex`, `contratista`, `personal`, `todas` | `todas` |
 | `tipo` | `oportunidad`, `responsabilidad`, `todos` | `todos` |
 | `ubicacion` | `tablero`, `box` | `tablero` |
 | `estado` | `activos`, `completados`, `descartados` | `activos` |
@@ -356,7 +370,7 @@ Ejemplo ficticio de un registro dentro de `items` de oportunidades:
 ```
 
 `id`, `titulo`, `notas`, `fuente` y las fechas son strings; `version`, entero;
-`tipo` es `oportunidad` o `responsabilidad`; `categoria`, `ventex` o `contratista`.
+`tipo` es `oportunidad` o `responsabilidad`; `categoria`, `ventex`, `contratista` o `personal`.
 `facilidad` (`x`), `cercania` (`y`) y `potencial` (`z`) son enteros de 1 a 5.
 Por decisión de Rolo, `desplazamientoX` y `desplazamientoY` **no se exponen en el
 JSON del API**. Son desplazamientos visuales de la etiqueta y se conservan en
@@ -370,11 +384,11 @@ global entera del sobre. `ubicacion` es `tablero` o `box`.
 Una sugerencia no es cierre ni aprobación. Descartados y completados devuelven
 la sugerencia en `false`.
 
-## Trabajo Profundo: consulta y propuestas
+## Trabajo Profundo: consulta y gestión directa de agenda
 
-El actor sigue siendo Dot y el responsable de todo trabajo es Rolo. No hay operaciones API para realizar bloques, terminar trabajos, cambiar bloqueos o comida, aceptar o rechazar propuestas. Solo Rolo hace esas acciones desde el tablero. Las propuestas se guardan separadas de la agenda confirmada y se revisan completas.
+El actor sigue siendo Dot y el responsable de todo trabajo o cita es Rolo. Dot administra directamente la agenda confirmada mediante `POST /_r/gestionar-agenda`, validando que no haya empalmes con bloques ocupados, horas bloqueadas o comida y sin alterar bloques `realizado` ni `iniciado`. Cada cambio aplicado por Dot deja `avisoDot: true` (`!` en la fila de «Trabajos y citas» y en la celda del calendario) para que Rolo lo confirme en el tablero. No hay operaciones API para realizar bloques, terminar trabajos, cambiar bloqueos o comida ni confirmar avisos (`!`). Solo Rolo hace esas acciones desde el tablero.
 
-Desde el tablero, Rolo también puede eliminar un bloque concreto (incluso realizado), regresar un trabajo a «Por agendar», reactivar trabajos terminados/borrados o borrarlos definitivamente. Eliminar el último bloque deja el trabajo como borrado recuperable. Desagendar y reactivar conservan los bloques realizados y sus historiales; si no quedan bloques pendientes, añaden uno por agendar. Reactivar exige que la relación siga disponible. La candidata V6 conserva también los bloques empezados sin marcar realizado; reactivar un trabajo de proceso se rechaza si ese origen ya tiene otro pendiente o trabajo activo de Rolo. El borrado normal del trabajo conserva ambos tipos de historial; el borrado definitivo elimina también ese historial y solo admite trabajos cerrados. Estas acciones no amplían las operaciones API de Dot.
+Desde el tablero, Rolo también puede eliminar un bloque concreto (incluso realizado), regresar un trabajo a «Por agendar», reactivar trabajos terminados/borrados o borrarlos definitivamente. Eliminar el último bloque deja el trabajo como borrado recuperable. Desagendar y reactivar conservan los bloques realizados y sus historiales; si no quedan bloques pendientes, añaden uno por agendar. Reactivar exige que la relación siga disponible. Los bloques empezados sin marcar realizado se conservan al terminar un trabajo. El borrado normal del trabajo conserva ambos tipos de historial; el borrado definitivo elimina también ese historial y solo admite trabajos cerrados.
 
 ### Consulta `POST /_r/trabajo-profundo`
 
@@ -390,11 +404,11 @@ Cuerpo `{}` válido. Estos campos son opcionales y se rechazan los desconocidos;
 | `limite` | Entero de 1 a 200. | `50`. |
 | `revision` | Revisión global observada; debe coincidir con la actual, incluso en la primera página. | Sin precondición para la primera página. |
 
-`id`, `modalidad` y `estado` filtran los registros de agenda; `desde`/`hasta` solo seleccionan fechas de disponibilidad. **No recortan los bloques de los trabajos, las propuestas ni las relaciones devueltas.** Los trabajos se ordenan por la clave string de su ID; el límite solo afecta a `trabajos`. Las listas `propuestas` y `relaciones` siempre se devuelven completas.
+`id`, `modalidad` y `estado` filtran los registros de agenda; `desde`/`hasta` solo seleccionan fechas de disponibilidad. **No recortan los bloques de los trabajos ni las relaciones devueltas.** Los trabajos se ordenan por la clave string de su ID; el límite solo afecta a `trabajos`. La lista `relaciones` siempre se devuelve completa.
 
-La respuesta contiene `version:1`, `revision`, `responsable:"rolo"`, `minutosTrabajo:20`, `minutosDescanso:10`, `total`, `desplazamiento`, `siguiente`, `trabajos`, `propuestas`, `relaciones` y `disponibilidad`. `siguiente` es el siguiente desplazamiento entero o `null`, **no un objeto cursor**. Para continuar, conservar filtros y límite y enviar ese entero como `desplazamiento` junto a la `revision` observada. Reiniciar si cambia el tablero; este endpoint devuelve `400 consulta_invalida` para una revisión obsoleta, no `409 pagina_obsoleta`.
+La respuesta contiene `version:1`, `revision`, `responsable:"rolo"`, `minutosTrabajo:20`, `minutosDescanso:10`, `total`, `desplazamiento`, `siguiente`, `trabajos`, `relaciones` y `disponibilidad` (ya no existe el campo `propuestas`). `siguiente` es el siguiente desplazamiento entero o `null`, **no un objeto cursor**. Para continuar, conservar filtros y límite y enviar ese entero como `desplazamiento` junto a la `revision` observada. Reiniciar si cambia el tablero; este endpoint devuelve `400 consulta_invalida` para una revisión obsoleta, no `409 pagina_obsoleta`.
 
-Cada registro contiene `id`, `modalidad` (`trabajo` o `cita`), `titulo`, `relacion`, `version`, `estado` (`abierto`, `terminado`, `borrado`), `bloques` y `porAgendar` calculado. Solo una cita puede devolver `relacion: null`. El ID de un pendiente (`modalidad: simple`) se conserva al convertirlo en trabajo o viceversa; cambia su versión y el endpoint donde aparece. No deduzcas la modalidad del prefijo del ID. Cada bloque tiene `id` y una de estas formas:
+Cada registro contiene `id`, `modalidad` (`trabajo` o `cita`), `titulo`, `relacion`, `version`, `estado` (`abierto`, `terminado`, `borrado`), `avisoDot` (booleano que indica si tiene aviso `!` pendiente de confirmación por Rolo), `bloques` y `porAgendar` calculado. Solo una cita puede devolver `relacion: null`. El ID de un pendiente (`modalidad: simple`) se conserva al convertirlo en trabajo o viceversa; cambia su versión y el endpoint donde aparece. No deduzcas la modalidad del prefijo del ID. Cada bloque tiene `id` y una de estas formas:
 
 ```json
 {"id":"work-demo-block-1","estado":"por-agendar"}
@@ -408,57 +422,50 @@ Cada registro contiene `id`, `modalidad` (`trabajo` o `cita`), `titulo`, `relaci
 {"id":"work-demo-block-3","estado":"realizado","horario":{"fecha":"2026-10-28","hora":"09:30"},"historial":{"relacion":{"tipo":"oportunidad","id":"oportunidad-demo-1"},"titulo":"Padre ficticio al realizar","color":"ventex-oportunidad"}}
 ```
 
-La candidata V6 añade historial empezado **sin marcar realizado** al terminar un trabajo:
-
 ```json
 {"id":"work-demo-block-4","estado":"iniciado","horario":{"fecha":"2026-10-28","hora":"10:00"},"historial":{"relacion":{"tipo":"oportunidad","id":"oportunidad-demo-1"},"titulo":"Padre ficticio al terminar","color":"ventex-oportunidad"}}
 ```
 
-`iniciado` no significa `realizado`; conserva la celda original y no incrementa el número de bloques realizados. El respaldo v7 usa la misma distinción; no se amplían las operaciones de escritura de Dot.
+`iniciado` no significa `realizado`; conserva la celda original y no incrementa el número de bloques realizados.
 
-Una relación es `{"tipo":"oportunidad","id":"…"}` (también para responsabilidades) o `{"tipo":"proceso","id":"…"}`. Un historial y cada elemento de `relaciones` contienen `relacion`, `titulo` y `color`: `ventex-oportunidad`, `ventex-responsabilidad`, `contratista-oportunidad`, `contratista-responsabilidad` o `proceso`. El historial fija esos datos al realizar el bloque o al conservarlo empezado cuando termina el trabajo. Se conserva en el borrado recuperable del trabajo o del padre; el borrado definitivo del trabajo elimina también ese historial.
+Una relación es `{"tipo":"oportunidad","id":"…"}` (también para responsabilidades) o `{"tipo":"proceso","id":"…"}`. Un historial y cada elemento de `relaciones` contienen `relacion`, `titulo` y `color`: `ventex-oportunidad`, `ventex-responsabilidad`, `contratista-oportunidad`, `contratista-responsabilidad`, `personal-oportunidad`, `personal-responsabilidad`, `cita` o `proceso`. El historial fija esos datos al realizar el bloque o al conservarlo empezado cuando termina el trabajo. Se conserva en el borrado recuperable del trabajo o del padre; el borrado definitivo del trabajo elimina también ese historial.
 
-Cada fecha de `disponibilidad` contiene `fecha`, `bloqueados` (lista de horas), `libres` (lista de horas) y `propuestas` (objetos `id`, `titulo`, `horario`). Los horarios civiles válidos son `07:00`, `07:30`, …, `22:30`, en la referencia fija UTC−06:00 de Rolo, sin conversión por dispositivo. Comida, bloqueos, bloques confirmados y propuestas visibles excluyen horas de `libres`. Una propuesta visible puede señalar también el origen de un movimiento, edición o borrado; no equivale a una reserva confirmada. Sin rango, `disponibilidad` es `[]`.
+Cada fecha de `disponibilidad` contiene `fecha`, `bloqueados` (lista de horas) y `libres` (lista de horas). Los horarios civiles válidos son `07:00`, `07:30`, …, `22:30`, en la referencia fija UTC−06:00 de Rolo, sin conversión por dispositivo. Comida, bloqueos, bloques confirmados y **las horas ya pasadas del día actual (o fechas pasadas)** en UTC−06:00 se excluyen de `libres`. Sin rango, `disponibilidad` es `[]`.
 
-### Propuesta `POST /_r/proponer-trabajo`
+### Gestión directa `POST /_r/gestionar-agenda`
 
-Requiere la credencial de escritura existente. Cuerpo exacto: `revisionEsperada` (entero ≥ 0 de una consulta reciente) y `cambios` (entre 1 y 100 ediciones). Se rechazan campos desconocidos tanto en la raíz como en cada edición, relación y horario.
+Sustituye a `POST /_r/proponer-trabajo`. Requiere la credencial de escritura existente. Cuerpo exacto: `revisionEsperada` (entero ≥ 0 de una consulta reciente) y `cambios` (lista de 1 a 100 operaciones aplicadas de forma atómica). Se rechazan campos desconocidos tanto en la raíz como en cada operación, relación y horario. Si cualquier operación falla o genera un choque con bloques ocupados, bloqueos o comida, no se aplica ningún cambio. Todas las operaciones aplicadas dejan `avisoDot: true` (`!`).
 
-Todas las operaciones salvo `crear` llevan `id` y `version` del **trabajo** consultado. Dot no puede proponer cambios sobre citas ni convertir actividades por API. `bloqueId` identifica un bloque de ese trabajo. Si varias ediciones afectan al mismo trabajo en un conjunto, todas usan su versión inicial observada; no adivinar versiones intermedias.
+Todas las operaciones salvo `crear-trabajo` y `crear-cita` llevan `id` y `version` del trabajo o cita consultado. `bloqueId` identifica un bloque de ese registro. Si varias operaciones afectan al mismo registro en un lote, todas usan su versión inicial observada; no adivinar versiones intermedias.
 
 | `tipo` | Campos obligatorios además de `tipo` |
 | --- | --- |
-| `crear` | `titulo`, `relacion`, `bloquesPrevistos` (entero de 1 a 1000); `horario` (`fecha`, `hora`) opcional para proponer la creación y programación juntas. |
-| `editar` | `id`, `version`, `titulo`, `relacion` (edición completa de ambos campos). |
+| `crear-trabajo` | `titulo`, `relacion` (obligatoria), `bloquesPrevistos` (entero de 1 a 1000); `horario` (`fecha`, `hora`) opcional para crear y agendar juntos. |
+| `crear-cita` | `titulo`, `relacion` (`Link` o `null`), `bloquesPrevistos` (entero de 1 a 1000); `horario` (`fecha`, `hora`) opcional. |
+| `editar` | `id`, `version`, `titulo`, `relacion` (`Link` obligatorio para trabajo; `Link` o `null` para cita). |
 | `agendar` | `id`, `version`, `horario` (`fecha`, `hora`); coloca consecutivamente lo que estaba por agendar. |
+| `agendar-siguientes` | `id`, `version`, `cantidad` (entero ≥ 1); coloca los siguientes `cantidad` bloques en los primeros huecos futuros libres. |
 | `mover` | `id`, `version`, `bloqueId`, `horario` (`fecha`, `hora`). |
-| `mover-fecha` | `id`, `version`, `bloqueId`, `fecha`; busca el primer hueco de esa fecha. |
-| `desagendar` | `id`, `version`, `bloqueId`. |
-| `borrar` | `id`, `version`. |
+| `mover-fecha` | `id`, `version`, `bloqueId`, `fecha`; busca el primer hueco libre de esa fecha. |
+| `desagendar` | `id`, `version`, `bloqueId`; devuelve ese bloque a `por-agendar`. |
+| `desagendar-todo` | `id`, `version`; devuelve todos los bloques agendados pendientes a `por-agendar` (conserva historial). |
+| `borrar` | `id`, `version`; borrado recuperable conservando historial. |
 
-IDs y títulos deben contener texto; al crear o editar trabajos los títulos admiten hasta 30 caracteres en el valor original. Los títulos largos de hasta 90 caracteres (incluidas conversiones desde Pendientes) siguen siendo válidos si no se modifican; al cambiar el título se aplica el límite de 30. `version` es un entero ≥ 0. Las fechas y horas usan el formato anterior. El backend comprueba las reglas de dominio al aplicar la escritura diferida: el handler puede reconocer con 202 un conjunto que después se rechaza, por ejemplo por versiones internas, vínculos o superposición de propuestas visibles.
+IDs y títulos deben contener texto; al crear o editar trabajos o citas los títulos admiten hasta 30 caracteres en el valor original. Los títulos largos de hasta 90 caracteres (incluidas conversiones desde Pendientes) siguen siendo válidos si no se modifican; al cambiar el título se aplica el límite de 30. `version` es un entero ≥ 0. El backend comprueba las reglas de dominio al aplicar la escritura diferida: el handler puede reconocer con 202 un lote que después se rechaza por versiones, vínculos o empalmes.
 
-Ejemplo ficticio de alta propuesta, sin reservar fechas:
-
-```json
-{"revisionEsperada":42,"cambios":[{"tipo":"crear","titulo":"Preparar revisión ficticia","relacion":{"tipo":"oportunidad","id":"oportunidad-demo-1"},"bloquesPrevistos":3}]}
-```
-
-Con `horario`, la misma operación crea y coloca los bloques consecutivos desde esa celda. Si el inicio está bloqueado, se rechaza completa; los bloques que no caben después del primero quedan por agendar. La proyección de Dot puede mostrar empalmes con reservas confirmadas, que Rolo debe resolver antes de aceptar. Omitir `horario` conserva el alta sin agenda; `null` no es un horario válido.
+Ejemplo ficticio de alta de trabajo con horario y cita sin vínculo:
 
 ```json
-{"revisionEsperada":42,"cambios":[{"tipo":"crear","titulo":"Preparar revisión ficticia","relacion":{"tipo":"oportunidad","id":"oportunidad-demo-1"},"bloquesPrevistos":3,"horario":{"fecha":"2026-11-02","hora":"09:00"}}]}
+{"revisionEsperada":42,"cambios":[{"tipo":"crear-trabajo","titulo":"Preparar revisión ficticia","relacion":{"tipo":"oportunidad","id":"oportunidad-demo-1"},"bloquesPrevistos":2,"horario":{"fecha":"2026-11-02","hora":"09:00"}},{"tipo":"crear-cita","titulo":"Llamada cliente demo","relacion":null,"bloquesPrevistos":1,"horario":{"fecha":"2026-11-02","hora":"10:00"}}]}
 ```
 
-Ejemplo ficticio para proponer una reubicación:
+Ejemplo ficticio para mover un bloque y desagendar otro:
 
 ```json
-{"revisionEsperada":42,"cambios":[{"tipo":"mover","id":"work-7","version":2,"bloqueId":"work-7-block-1","horario":{"fecha":"2026-11-02","hora":"09:00"}}]}
+{"revisionEsperada":42,"cambios":[{"tipo":"mover","id":"work-7","version":2,"bloqueId":"work-7-block-1","horario":{"fecha":"2026-11-02","hora":"11:00"}},{"tipo":"desagendar","id":"work-8","version":1,"bloqueId":"work-8-block-1"}]}
 ```
 
-El acuse usa el sobre común con `operacion:"proponer-trabajo"`, `recurso:"trabajo-profundo"` e `id:null`. **202 no confirma almacenamiento ni aprobación de Rolo.** Después consultar `trabajo-profundo`: una propuesta almacenada contiene `id`, `revision` de origen, `nextId` y `cambios`. `nextId` es la semilla reservada de los trabajos nuevos para su proyección estable, no un campo admitido en esta escritura ni un ID de solicitud HTTP. Aceptar o rechazar elimina la propuesta pendiente; no hay historial API de decisiones ni endpoint de estado de solicitudes.
-
-Rolo acepta o rechaza todo el conjunto y resuelve conflictos antes de confirmar. Se revalidan la revisión actual, versiones de trabajos y agenda final; un fallo conserva todo el estado anterior. Los bloques realizados y los empezados conservados no se mueven ni se inventan mediante propuestas. Tras una respuesta perdida, mantener revisión y versiones originales al reintentar; no renovarlas automáticamente ni deducir éxito solo del título o de una consulta vacía.
+El acuse usa el sobre común con `operacion:"gestionar-agenda"`, `recurso:"trabajo-profundo"` e `id:null`. **202 no confirma almacenamiento.** Después consultar `trabajo-profundo` y verificar la nueva `revision`, el trabajo/cita resultante (`version`, `bloques` y `avisoDot: true`). Tras una respuesta perdida, mantener revisión y versiones originales al reintentar; no renovarlas automáticamente.
 
 ## Escrituras: contrato y recepción diferida
 
@@ -472,11 +479,15 @@ ubicación, orden, separadores, origen ni IDs de actividad.
 | Ruta bajo `/_r/` | Obligatorios además de `revisionEsperada` | Opcionales y valores por defecto |
 | --- | --- | --- |
 | `crear-pendiente` | `titulo`: string; `responsable`: `rolo`, `dot` u `otros`. | `relacion`: objeto de relación de Trabajo Profundo o `null`; por defecto sin relación. |
+| `editar-pendiente` | `id`, `version` y al menos un campo editable. | `titulo`, `responsable` (`rolo`/`dot`/`otros`), `relacion` (`Link` o `null`). Conserva los campos omitidos y deja `estado.tipo: "pendiente-aprobacion"` (`!`) para Rolo. |
 | `completar-pendiente` | `id`: string no vacío ni solo espacios (coincidencia exacta, sin recortar); `version`: entero ≥ 0 del registro consultado. | Ninguno. |
+| `convertir-a-trabajo` | `id`, `version` (pendiente aprobado de Rolo), `relacion` (`Link`), `bloquesPrevistos` (entero 1–1000). | Ninguno. Conserva `id` estable y deja `avisoDot: true` (`!`). |
+| `convertir-a-pendiente` | `id`, `version` (trabajo abierto sin bloques iniciados ni realizados). | Ninguno. Conserva `id` estable y relación; deja `estado.tipo: "pendiente-aprobacion"` (`!`). |
 | `crear-proceso` | `cliente`: string; `plantillaId` (ID de plantilla existente) o `tipo` (`nueva-oti` / `entregas` / ID de plantilla); `fechaInicio`: string de fecha real `AAAA-MM-DD`. | `contexto`: string, `""`. Genera automáticamente los pendientes vinculados de la plantilla (con flujo normal de aprobación y requisitos previos). |
-| `crear-oportunidad` | `titulo`: string; `categoria`: `ventex` o `contratista`; `tipo`: `oportunidad` o `responsabilidad`; `facilidad`, `cercania`, `potencial`: enteros de 1 a 5. | `notas`, `fuente`: strings, `""`; `propuesta`: booleano, `true` (al crear como Dot se registra siempre por validar). |
+| `crear-oportunidad` | `titulo`: string; `categoria`: `ventex`, `contratista` o `personal`; `tipo`: `oportunidad` o `responsabilidad`; `facilidad`, `cercania`, `potencial`: enteros de 1 a 5. | `notas`, `fuente`: strings, `""`; `propuesta`: booleano, `true` (al crear como Dot se registra siempre por validar). |
+| `editar-oportunidad` | `id`, `version` y al menos un campo editable. | `titulo`, `categoria`, `tipo`, `facilidad`, `cercania`, `potencial`, `notas`, `fuente`. Conserva `id`, vínculos y campos omitidos; marca `revision: {"estado":"pendiente","usuario":"rolo"}` (`!`). |
 | `sugerir-completado` | `id` y `version`, con los mismos tipos que al completar pendientes. | Ninguno. |
-| `proponer-trabajo` | `cambios`: lista cerrada descrita en Trabajo Profundo. | Ninguno. |
+| `gestionar-agenda` | `cambios`: lista cerrada de 1 a 100 operaciones descritas en Trabajo Profundo. | Ninguno. |
 
 Títulos y cliente deben contener texto no vacío tras quitar espacios y admitir
 como máximo 90 caracteres en el valor original. `contexto` admite 240; `notas` y
@@ -547,11 +558,15 @@ revisión posterior. Las parejas `operacion`/`recurso` son:
 | Ruta | `operacion` | `recurso` | `id` del acuse |
 | --- | --- | --- | --- |
 | `crear-pendiente` | `crear-pendiente` | `pendientes` | `null` |
+| `editar-pendiente` | `editar-pendiente` | `pendientes` | ID existente enviado. |
 | `completar-pendiente` | `completar-pendiente` | `pendientes` | ID existente enviado. |
+| `convertir-a-trabajo` | `convertir-a-trabajo` | `trabajo-profundo` | ID existente enviado. |
+| `convertir-a-pendiente` | `convertir-a-pendiente` | `pendientes` | ID existente enviado. |
 | `crear-proceso` | `crear-proceso` | `procesos` | `null` |
 | `crear-oportunidad` | `crear-oportunidad` | `oportunidades` | `null` |
+| `editar-oportunidad` | `editar-oportunidad` | `oportunidades` | ID existente enviado. |
 | `sugerir-completado` | `sugerir-completado` | `oportunidades` | ID existente enviado. |
-| `proponer-trabajo` | `proponer-trabajo` | `trabajo-profundo` | `null` |
+| `gestionar-agenda` | `gestionar-agenda` | `trabajo-profundo` | `null` |
 
 En `crear-pendiente`, `crear-proceso` y `crear-oportunidad` **no se reserva ni predice un identificador**: `id:null` no permite
 consultar un alta concreta. En completar/sugerir, el ID es del registro, no de la
@@ -706,6 +721,56 @@ curl --fail-with-body --silent --show-error \
   --header "@$WRITE_HEADER_FILE" \
   --header 'Content-Type: application/json; charset=utf-8' \
   --data '{"revisionEsperada":42,"id":"oportunidad-demo-1","version":2}'
+```
+
+Editar parcialmente una oportunidad o responsabilidad (conserva ID, vínculos y campos omitidos; marca `revision.estado == "pendiente"`):
+
+```sh
+curl --fail-with-body --silent --show-error \
+  --request POST "$BASE_URL/_r/editar-oportunidad" \
+  --header "@$WRITE_HEADER_FILE" \
+  --header 'Content-Type: application/json; charset=utf-8' \
+  --data '{"revisionEsperada":42,"id":"oportunidad-demo-1","version":2,"titulo":"Nombre actualizado"}'
+```
+
+Editar parcialmente un pendiente vigente (deja `estado.tipo == "pendiente-aprobacion"` para Rolo):
+
+```sh
+curl --fail-with-body --silent --show-error \
+  --request POST "$BASE_URL/_r/editar-pendiente" \
+  --header "@$WRITE_HEADER_FILE" \
+  --header 'Content-Type: application/json; charset=utf-8' \
+  --data '{"revisionEsperada":42,"id":"pendiente-demo-1","version":3,"titulo":"Título actualizado"}'
+```
+
+Convertir pendiente aprobado de Rolo en trabajo (conserva `id` estable y deja `avisoDot: true`):
+
+```sh
+curl --fail-with-body --silent --show-error \
+  --request POST "$BASE_URL/_r/convertir-a-trabajo" \
+  --header "@$WRITE_HEADER_FILE" \
+  --header 'Content-Type: application/json; charset=utf-8' \
+  --data '{"revisionEsperada":42,"id":"pendiente-demo-1","version":3,"relacion":{"tipo":"oportunidad","id":"oportunidad-demo-1"},"bloquesPrevistos":2}'
+```
+
+Convertir trabajo abierto en pendiente de Rolo (conserva `id` estable y deja `estado.tipo == "pendiente-aprobacion"`):
+
+```sh
+curl --fail-with-body --silent --show-error \
+  --request POST "$BASE_URL/_r/convertir-a-pendiente" \
+  --header "@$WRITE_HEADER_FILE" \
+  --header 'Content-Type: application/json; charset=utf-8' \
+  --data '{"revisionEsperada":43,"id":"pendiente-demo-1","version":4}'
+```
+
+Gestionar agenda directamente (crea y agenda un trabajo con `avisoDot: true`):
+
+```sh
+curl --fail-with-body --silent --show-error \
+  --request POST "$BASE_URL/_r/gestionar-agenda" \
+  --header "@$WRITE_HEADER_FILE" \
+  --header 'Content-Type: application/json; charset=utf-8' \
+  --data '{"revisionEsperada":43,"cambios":[{"tipo":"crear-trabajo","titulo":"Sesión ficticia","relacion":{"tipo":"oportunidad","id":"oportunidad-demo-1"},"bloquesPrevistos":2,"horario":{"fecha":"2026-11-02","hora":"09:00"}}]}'
 ```
 
 En escrituras, validar HTTP `202` y el JSON de recepción esperado (incluidos

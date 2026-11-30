@@ -1305,8 +1305,8 @@ activeRow state user board revision ids ui isFocused item =
                 _ ->
                     locked
         tip =
-            if Domain.pendingCompletion item.fields.content /= Nothing && not (Domain.pendingIsComplete item.fields.content) then
-                ActivityUi.blockedTip board (Domain.ActivityRef item.id)
+            if Domain.pendingCompletion item.fields.content /= Nothing then
+                ActivityUi.activityTip board (Domain.ActivityRef item.id)
 
             else
                 ""
@@ -2001,6 +2001,9 @@ relationField state board draft =
                                             (if value == "ventex" then
                                                 Domain.Ventex
 
+                                             else if value == "personal" then
+                                                Domain.Personal
+
                                              else
                                                 Domain.Contractor
                                             )
@@ -2008,6 +2011,7 @@ relationField state board draft =
                                 ]
                                 [ Html.option [ A.value "ventex", A.selected (fields.category == Domain.Ventex) ] [ Html.text "Ventex" ]
                                 , Html.option [ A.value "contractor", A.selected (fields.category == Domain.Contractor) ] [ Html.text "Contratista" ]
+                                , Html.option [ A.value "personal", A.selected (fields.category == Domain.Personal) ] [ Html.text "Personal" ]
                                 ]
                             )
                         , Html.p [ A.class "text-sm text-slate-600" ] [ Html.text "Se creará y vinculará al guardar el pendiente, con revisión del otro usuario." ]

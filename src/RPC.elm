@@ -29,7 +29,7 @@ type ApiError
 
 lamdera_handleEndpoints : Encode.Value -> LamderaRPC.HttpRequest -> Types.BackendModel -> ( LamderaRPC.RPCResult, Types.BackendModel, Cmd Types.BackendMsg )
 lamdera_handleEndpoints _ request model =
-    case authenticate request.headers |> Result.andThen (\access -> dispatch access request model.board) of
+    case authenticate request.headers |> Result.andThen (\access -> dispatch access request model.clock model.board) of
         Ok ( status, body, command ) ->
             -- ResultRaw discards model changes; only Backend applies queued writes.
             ( toResponse status body, model, command )
@@ -75,8 +75,8 @@ headerValues name headers =
         |> List.map Tuple.second
 
 
-dispatch : Access.ReadAccess -> LamderaRPC.HttpRequest -> Domain.Board -> Result ApiError ( StatusCode, Encode.Value, Cmd Types.BackendMsg )
-dispatch _ request board =
+dispatch : Access.ReadAccess -> LamderaRPC.HttpRequest -> Maybe Int -> Domain.Board -> Result ApiError ( StatusCode, Encode.Value, Cmd Types.BackendMsg )
+dispatch _ request clock board =
     route request.endpoint
         |> Result.andThen
             (\endpoint ->
@@ -84,7 +84,7 @@ dispatch _ request board =
                     ReadRoute readEndpoint ->
                         jsonBody request
                             |> Result.andThen (BoardApi.decode readEndpoint >> Result.mapError QueryRejected)
-                            |> Result.andThen (\query -> BoardApi.run query board |> Result.mapError QueryRejected)
+                            |> Result.andThen (\query -> BoardApi.run clock query board |> Result.mapError QueryRejected)
                             |> Result.map (\value -> ( StatusOK, value, Cmd.none ))
 
                     WriteRoute writeEndpoint ->
@@ -130,20 +130,32 @@ route endpoint =
         "trabajo-profundo" ->
             Ok (ReadRoute BoardApi.WorkEndpoint)
 
-        "proponer-trabajo" ->
-            Ok (WriteRoute BoardApi.ProposeWorkEndpoint)
+        "gestionar-agenda" ->
+            Ok (WriteRoute BoardApi.ManageAgendaEndpoint)
 
         "crear-pendiente" ->
             Ok (WriteRoute BoardApi.NewPendingEndpoint)
 
+        "editar-pendiente" ->
+            Ok (WriteRoute BoardApi.EditPendingEndpoint)
+
         "completar-pendiente" ->
             Ok (WriteRoute BoardApi.DonePendingEndpoint)
+
+        "convertir-a-trabajo" ->
+            Ok (WriteRoute BoardApi.ConvertToWorkEndpoint)
+
+        "convertir-a-pendiente" ->
+            Ok (WriteRoute BoardApi.ConvertToPendingEndpoint)
 
         "crear-proceso" ->
             Ok (WriteRoute BoardApi.NewProcessEndpoint)
 
         "crear-oportunidad" ->
             Ok (WriteRoute BoardApi.NewOpportunityEndpoint)
+
+        "editar-oportunidad" ->
+            Ok (WriteRoute BoardApi.EditOpportunityEndpoint)
 
         "sugerir-completado" ->
             Ok (WriteRoute BoardApi.SuggestDoneEndpoint)

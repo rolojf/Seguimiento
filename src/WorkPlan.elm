@@ -1,4 +1,4 @@
-module WorkPlan exposing (Actor(..), Agenda, AppointmentFields, Block, BlockState(..), Color(..), Command(..), Context, Edit(..), Fields, History, Link(..), Relation(..), Model, Proposal, Ref, Slot, Snapshot, Status(..), Work, apply, blocked, canExtend, empty, emptyAgenda, history, initBlocks, isAppointment, isFree, linkId, lunch, maxTitleLength, preview, proposalSlots, realized, remaining, scheduleNext, slotKey, slotLabel, started, stateSlot, toAgenda, validate, withWorks, workLink)
+module WorkPlan exposing (Actor(..), Agenda, AppointmentFields, Block, BlockState(..), Color(..), Command(..), Context, Edit(..), Fields, History, Link(..), Model, Notice(..), Operation(..), Ref, Relation(..), Slot, Snapshot, Status(..), Work, apply, blocked, canExtend, empty, emptyAgenda, history, initBlocks, isAppointment, isFree, linkId, lunch, maxTitleLength, realized, remaining, scheduleNext, slotKey, slotLabel, started, stateSlot, toAgenda, validate, withWorks, workLink)
 
 import Dict exposing (Dict)
 import Set
@@ -22,6 +22,8 @@ type Color
     | VentexResponsibility
     | ContractorOpportunity
     | ContractorResponsibility
+    | PersonalOpportunity
+    | PersonalResponsibility
     | ProcessColor
 
 
@@ -54,8 +56,13 @@ type Status
     | Deleted
 
 
+type Notice
+    = Clear
+    | DotChanged
+
+
 type alias Work =
-    { id : String, title : String, relation : Relation, status : Status, blocks : List Block, version : Int }
+    { id : String, title : String, relation : Relation, status : Status, blocks : List Block, version : Int, notice : Notice }
 
 
 type alias Fields =
@@ -81,14 +88,18 @@ type Edit
     | Delete Ref
 
 
-type alias Proposal =
-    { id : String, revision : Int, edits : List Edit, nextId : Int }
+type Operation
+    = OpEdit Edit
+    | OpCreateAppointment AppointmentFields (Maybe Slot)
+    | OpUpdate Ref String (Maybe Link)
+    | OpUpdateAppointment Ref String (Maybe Link)
+    | OpScheduleNext Ref Int
+    | OpUnplan Ref
 
 
 type alias Agenda =
     { unavailable : Dict String (List Int)
     , lunch : Dict String (List Int)
-    , proposals : Dict String Proposal
     , nextId : Int
     }
 
@@ -97,7 +108,6 @@ type alias Model =
     { works : Dict String Work
     , unavailable : Dict String (List Int)
     , lunch : Dict String (List Int)
-    , proposals : Dict String Proposal
     , nextId : Int
     }
 
@@ -113,8 +123,10 @@ type alias Context =
 
 type Command
     = Apply Edit
+    | ApplyOperations (List Operation)
     | CreateAppointment AppointmentFields (Maybe Slot)
     | UpdateAppointment Ref String (Maybe Link)
+    | ConfirmWork Ref
     | Realize Ref String
     | Finish Ref
     | DeleteBlock Ref String
@@ -125,9 +137,6 @@ type Command
     | SetUnavailable WorkDate.Day (List Int)
     | SetAvailability WorkDate.Day (List Int) (List Edit)
     | SetLunch WorkDate.Day Int Int
-    | Propose (List Edit)
-    | Accept String Int (List Edit)
-    | Reject String
     | ScheduleNext Ref Int
 
 
@@ -143,17 +152,17 @@ empty =
 
 emptyAgenda : Agenda
 emptyAgenda =
-    { unavailable = Dict.empty, lunch = Dict.empty, proposals = Dict.empty, nextId = 1 }
+    { unavailable = Dict.empty, lunch = Dict.empty, nextId = 1 }
 
 
 withWorks : Dict String Work -> Agenda -> Model
 withWorks works agenda =
-    Model works agenda.unavailable agenda.lunch agenda.proposals agenda.nextId
+    Model works agenda.unavailable agenda.lunch agenda.nextId
 
 
 toAgenda : Model -> Agenda
 toAgenda model =
-    Agenda model.unavailable model.lunch model.proposals model.nextId
+    Agenda model.unavailable model.lunch model.nextId
 
 
 initBlocks : String -> Int -> Result String (List Block)
@@ -309,7 +318,17 @@ confirmedFree model slot =
 
 isFree : Model -> Slot -> Bool
 isFree model slot =
-    confirmedFree model slot && not (List.any (\( _, _, proposed ) -> proposed == slot) (proposalSlots model))
+    confirmedFree model slot
+
+
+noticeFor : Actor -> Notice
+noticeFor actor =
+    case actor of
+        Dot ->
+            DotChanged
+
+        Rolo ->
+            Clear
 
 
 future : Context -> Slot -> Bool
@@ -341,49 +360,19 @@ canExtend work block =
 apply : Context -> Command -> Model -> Result String Model
 apply context command model =
     case command of
-        Propose edits ->
-            if List.isEmpty edits || List.length edits > 100 then
-                Err "La propuesta debe contener entre 1 y 100 cambios."
-
-            else
-                let
-                    id =
-                        "proposal-" ++ String.fromInt model.nextId
-
-                    proposal =
-                        { id = id, revision = context.revision, edits = edits, nextId = model.nextId + 1 }
-
-                    createCount =
-                        List.filter isCreate edits
-                            |> List.length
-
-                    proposed =
-                        { model | proposals = Dict.insert id proposal model.proposals, nextId = model.nextId + createCount + 1 }
-                in
-                preview proposal model
-                    |> Result.andThen (validateLinks context)
-                    |> Result.andThen (\_ -> validatePreview model proposed)
-
-        _ ->
-            if context.actor /= Rolo then
-                Err "Dot solo puede enviar propuestas de Trabajo Profundo."
-
-            else
-                applyRolo context command model
-
-
-applyRolo : Context -> Command -> Model -> Result String Model
-applyRolo context command model =
-    case command of
         Apply edit ->
             applyEdits context [ edit ] model |> Result.andThen (validateFinal context)
+
+        ApplyOperations ops ->
+            applyOperations context ops model |> Result.andThen (validateFinal context)
 
         CreateAppointment fields start ->
             createWork context fields.title (AppointmentRelation fields.link) fields.count start model
                 |> Result.andThen (validateFinal context)
 
         UpdateAppointment reference title link ->
-            changeWork reference
+            changeWork context.actor
+                reference
                 (\work ->
                     if isAppointment work then
                         rename title (AppointmentRelation link) work
@@ -394,8 +383,41 @@ applyRolo context command model =
                 model
                 |> Result.andThen (validateFinal context)
 
+        ScheduleNext reference count ->
+            scheduleNext context Nothing reference count model
+
+        Unplan reference ->
+            changeWork context.actor reference (returnToQueue >> Ok) model
+                |> Result.andThen (validateFinal context)
+
+        _ ->
+            if context.actor /= Rolo then
+                Err "Solo Rolo puede realizar esta operación de Trabajo Profundo."
+
+            else
+                applyRolo context command model
+
+
+applyRolo : Context -> Command -> Model -> Result String Model
+applyRolo context command model =
+    case command of
+        ConfirmWork reference ->
+            findWork reference model
+                |> Result.andThen
+                    (\work ->
+                        if work.status == Finished then
+                            Err "El trabajo ya está terminado."
+
+                        else if work.notice /= DotChanged then
+                            Err "Este elemento no tiene cambios pendientes de confirmar."
+
+                        else
+                            Ok (saveWork { work | notice = Clear } model)
+                    )
+
         Realize reference blockId ->
-            changeWork reference
+            changeWork Rolo
+                reference
                 (\work ->
                     case history context.links work of
                         Nothing ->
@@ -420,7 +442,8 @@ applyRolo context command model =
                 model
 
         Finish reference ->
-            changeWork reference
+            changeWork Rolo
+                reference
                 (\work ->
                     case history context.links work of
                         Nothing ->
@@ -455,9 +478,6 @@ applyRolo context command model =
                 )
                 model
 
-        ScheduleNext reference count ->
-            scheduleNext context Nothing reference count model
-
         DeleteBlock reference blockId ->
             findWork reference model
                 |> Result.andThen
@@ -477,12 +497,8 @@ applyRolo context command model =
                                     else
                                         work.status
                             in
-                            Ok (saveWork { work | blocks = blocks, status = status } model)
+                            Ok (saveWork { work | blocks = blocks, status = status, notice = Clear } model)
                     )
-
-        Unplan reference ->
-            changeWork reference (returnToQueue >> Ok) model
-                |> Result.andThen (validateFinal context)
 
         Reactivate reference ->
             findWork reference model
@@ -492,7 +508,7 @@ applyRolo context command model =
                             Err "El trabajo ya está abierto."
 
                         else
-                            Ok (saveWork (returnToQueue { work | status = Open }) model)
+                            Ok (saveWork (returnToQueue { work | status = Open, notice = Clear }) model)
                     )
                 |> Result.andThen (validateFinal context)
 
@@ -508,7 +524,8 @@ applyRolo context command model =
                     )
 
         Extend reference blockId ->
-            changeWork reference
+            changeWork Rolo
+                reference
                 (\work ->
                     case List.filter (\block -> block.id == blockId) work.blocks |> List.head of
                         Just block ->
@@ -582,37 +599,8 @@ applyRolo context command model =
                 in
                 Ok { model | unavailable = Dict.insert (WorkDate.iso day) manual model.unavailable, lunch = Dict.insert (WorkDate.iso day) currentLunch model.lunch }
 
-        Accept id revision resolutions ->
-            if revision /= context.revision then
-                Err "El tablero cambió. Revisa la propuesta de nuevo."
-
-            else
-                case Dict.get id model.proposals of
-                    Nothing ->
-                        Err "La propuesta ya no existe."
-
-                    Just proposal ->
-                        let
-                            without =
-                                { model | proposals = Dict.remove id model.proposals }
-                        in
-                        applyEdits { context | actor = Dot } proposal.edits { without | nextId = proposal.nextId }
-                            |> Result.andThen
-                                (\projected ->
-                                    applyResolutions context model projected resolutions
-                                )
-                            |> Result.map (\updated -> { updated | nextId = max model.nextId updated.nextId })
-                            |> Result.andThen (validateFinal context)
-
-        Reject id ->
-            if Dict.member id model.proposals then
-                Ok { model | proposals = Dict.remove id model.proposals }
-
-            else
-                Err "La propuesta ya no existe."
-
-        Propose _ ->
-            Err "Operación de propuesta no válida."
+        _ ->
+            Err "Operación de Trabajo Profundo no válida."
 
 
 
@@ -627,44 +615,41 @@ scheduleHorizon =
 
 scheduleNext : Context -> Maybe Slot -> Ref -> Int -> Model -> Result String Model
 scheduleNext context after reference count model =
-    if context.actor /= Rolo then
-        Err "Solo Rolo puede agendar directamente."
+    changeWork context.actor
+        reference
+        (\work ->
+            if count < 1 || count > remaining work then
+                Err "Elige entre uno y el número de bloques aún por agendar."
 
-    else
-        changeWork reference
-            (\work ->
-                if count < 1 || count > remaining work then
-                    Err "Elige entre uno y el número de bloques aún por agendar."
+            else
+                let
+                    allowed slot =
+                        future context slot
+                            && (after |> Maybe.map (\limit -> slotKey slot > slotKey limit) |> Maybe.withDefault True)
+                            && isFree model slot
+
+                    slots =
+                        List.range 0 (scheduleHorizon - 1)
+                            |> List.concatMap (\offset -> List.range 0 31 |> List.map (\index -> Slot (WorkDate.shift offset context.day) index))
+                            |> List.filter allowed
+                            |> List.take count
+
+                    place block ( available, accumulated ) =
+                        case ( block.state, available ) of
+                            ( Unscheduled, slot :: rest ) ->
+                                ( rest, { block | state = Scheduled slot } :: accumulated )
+
+                            _ ->
+                                ( available, block :: accumulated )
+                in
+                if List.length slots /= count then
+                    Err "No caben todos los bloques solicitados en el próximo año; no se cambió la agenda."
 
                 else
-                    let
-                        allowed slot =
-                            future context slot
-                                && (after |> Maybe.map (\limit -> slotKey slot > slotKey limit) |> Maybe.withDefault True)
-                                && isFree model slot
-
-                        slots =
-                            List.range 0 (scheduleHorizon - 1)
-                                |> List.concatMap (\offset -> List.range 0 31 |> List.map (\index -> Slot (WorkDate.shift offset context.day) index))
-                                |> List.filter allowed
-                                |> List.take count
-
-                        place block ( available, accumulated ) =
-                            case ( block.state, available ) of
-                                ( Unscheduled, slot :: rest ) ->
-                                    ( rest, { block | state = Scheduled slot } :: accumulated )
-
-                                _ ->
-                                    ( available, block :: accumulated )
-                    in
-                    if List.length slots /= count then
-                        Err "No caben todos los bloques solicitados en el próximo año; no se cambió la agenda."
-
-                    else
-                        Ok { work | blocks = List.foldl place ( slots, [] ) work.blocks |> Tuple.second |> List.reverse }
-            )
-            model
-            |> Result.andThen (validateFinal context)
+                    Ok { work | blocks = List.foldl place ( slots, [] ) work.blocks |> Tuple.second |> List.reverse }
+        )
+        model
+        |> Result.andThen (validateFinal context)
 
 
 newBlockId : Work -> String
@@ -730,8 +715,8 @@ saveWork work model =
     { model | works = Dict.insert work.id { work | version = work.version + 1 } model.works }
 
 
-changeWork : Ref -> (Work -> Result String Work) -> Model -> Result String Model
-changeWork reference transform model =
+changeWork : Actor -> Ref -> (Work -> Result String Work) -> Model -> Result String Model
+changeWork actor reference transform model =
     case Dict.get reference.id model.works of
         Nothing ->
             Err "El trabajo ya no existe."
@@ -745,7 +730,7 @@ changeWork reference transform model =
 
             else
                 transform work
-                    |> Result.map (\updated -> { model | works = Dict.insert work.id { updated | version = work.version + 1 } model.works })
+                    |> Result.map (\updated -> { model | works = Dict.insert work.id { updated | version = work.version + 1, notice = noticeFor actor } model.works })
 
 
 changeBlock : String -> (BlockState -> Result String BlockState) -> Work -> Result String Work
@@ -788,11 +773,8 @@ applyEdits context edits model =
                 Just reference ->
                     case Dict.get reference.id model.works of
                         Just work ->
-                            if context.actor == Dot && isAppointment work then
-                                Err "Las propuestas de Dot solo pueden modificar trabajos."
-
-                            else if work.version /= reference.version then
-                                Err "La propuesta quedó obsoleta: el trabajo cambió."
+                            if work.version /= reference.version then
+                                Err "El trabajo cambió. Vuelve a revisarlo."
 
                             else
                                 Ok ()
@@ -802,13 +784,159 @@ applyEdits context edits model =
                                 Ok ()
 
                             else
-                                Err "El trabajo de la propuesta ya no existe."
+                                Err "El trabajo ya no existe."
 
         run edit result =
             result |> Result.andThen (\current -> applyEdit context (refreshRef current edit) current)
     in
     List.foldl (\edit result -> result |> Result.andThen (\_ -> check edit)) (Ok ()) edits
         |> Result.andThen (\_ -> List.foldl run (Ok model) edits)
+
+
+applyOperations : Context -> List Operation -> Model -> Result String Model
+applyOperations context ops model =
+    if List.isEmpty ops || List.length ops > 100 then
+        Err "La solicitud debe contener entre 1 y 100 cambios."
+
+    else
+        let
+            createdIds =
+                ops
+                    |> List.filter isCreateOp
+                    |> List.indexedMap (\index _ -> "work-" ++ String.fromInt (model.nextId + index))
+
+            check op =
+                case opRef op of
+                    Nothing ->
+                        Ok ()
+
+                    Just reference ->
+                        case Dict.get reference.id model.works of
+                            Just work ->
+                                if work.version /= reference.version then
+                                    Err "El trabajo cambió. Vuelve a revisarlo."
+
+                                else
+                                    Ok ()
+
+                            Nothing ->
+                                if reference.version == 1 && List.member reference.id createdIds then
+                                    Ok ()
+
+                                else
+                                    Err "El trabajo ya no existe."
+
+            run op result =
+                result |> Result.andThen (\current -> applyOperation context (refreshOpRef current op) current)
+        in
+        List.foldl (\op result -> result |> Result.andThen (\_ -> check op)) (Ok ()) ops
+            |> Result.andThen (\_ -> List.foldl run (Ok model) ops)
+
+
+isCreateOp : Operation -> Bool
+isCreateOp op =
+    case op of
+        OpEdit edit ->
+            isCreate edit
+
+        OpCreateAppointment _ _ ->
+            True
+
+        _ ->
+            False
+
+
+opRef : Operation -> Maybe Ref
+opRef op =
+    case op of
+        OpEdit edit ->
+            editRef edit
+
+        OpCreateAppointment _ _ ->
+            Nothing
+
+        OpUpdate reference _ _ ->
+            Just reference
+
+        OpUpdateAppointment reference _ _ ->
+            Just reference
+
+        OpScheduleNext reference _ ->
+            Just reference
+
+        OpUnplan reference ->
+            Just reference
+
+
+refreshOpRef : Model -> Operation -> Operation
+refreshOpRef model op =
+    let
+        fresh reference =
+            { reference | version = Dict.get reference.id model.works |> Maybe.map .version |> Maybe.withDefault reference.version }
+    in
+    case op of
+        OpEdit edit ->
+            OpEdit (refreshRef model edit)
+
+        OpCreateAppointment _ _ ->
+            op
+
+        OpUpdate reference title link ->
+            OpUpdate (fresh reference) title link
+
+        OpUpdateAppointment reference title link ->
+            OpUpdateAppointment (fresh reference) title link
+
+        OpScheduleNext reference count ->
+            OpScheduleNext (fresh reference) count
+
+        OpUnplan reference ->
+            OpUnplan (fresh reference)
+
+
+applyOperation : Context -> Operation -> Model -> Result String Model
+applyOperation context op model =
+    case op of
+        OpEdit edit ->
+            applyEdit context edit model
+
+        OpCreateAppointment fields start ->
+            createWork context fields.title (AppointmentRelation fields.link) fields.count start model
+
+        OpUpdate reference title link ->
+            changeWork context.actor
+                reference
+                (\work ->
+                    if isAppointment work then
+                        rename title (AppointmentRelation link) work
+
+                    else
+                        case link of
+                            Just rel ->
+                                rename title (WorkRelation rel) work
+
+                            Nothing ->
+                                Err "Un trabajo requiere una relación."
+                )
+                model
+
+        OpUpdateAppointment reference title link ->
+            changeWork context.actor
+                reference
+                (\work ->
+                    if isAppointment work then
+                        rename title (AppointmentRelation link) work
+
+                    else
+                        Err "La actividad no es una cita."
+                )
+                model
+
+        OpScheduleNext reference count ->
+            scheduleNext context Nothing reference count model
+
+        OpUnplan reference ->
+            changeWork context.actor reference (returnToQueue >> Ok) model
 
 
 isCreate : Edit -> Bool
@@ -894,7 +1022,8 @@ applyEdit context edit model =
             createWork context fields.title (WorkRelation fields.link) fields.count (Just start) model
 
         Update reference title link ->
-            changeWork reference
+            changeWork context.actor
+                reference
                 (\work ->
                     if isAppointment work then
                         Err "Edita la cita desde su formulario."
@@ -905,11 +1034,11 @@ applyEdit context edit model =
                 model
 
         Schedule reference start ->
-            changeWork reference (scheduleWork context model start) model
+            changeWork context.actor reference (scheduleWork context model start) model
 
         Move reference blockId slot ->
             if validSlot slot then
-                changeWork reference (changeBlock blockId (moveState slot)) model
+                changeWork context.actor reference (changeBlock blockId (moveState slot)) model
 
             else
                 Err "Horario no válido."
@@ -929,10 +1058,11 @@ applyEdit context edit model =
                     Err "La fecha está llena. El bloque conserva su horario."
 
                 Just slot ->
-                    changeWork reference (changeBlock blockId (moveState slot)) model
+                    changeWork context.actor reference (changeBlock blockId (moveState slot)) model
 
         Unschedule reference blockId ->
-            changeWork reference
+            changeWork context.actor
+                reference
                 (changeBlock blockId
                     (\state ->
                         case state of
@@ -962,6 +1092,7 @@ applyEdit context edit model =
                                         { work
                                             | status = Deleted
                                             , version = work.version + 1
+                                            , notice = noticeFor context.actor
                                             , blocks =
                                                 List.filter
                                                     (\block ->
@@ -1008,7 +1139,7 @@ createWork context title relation count start model =
                 (\blocks ->
                     let
                         work =
-                            Work id (String.trim title) relation Open blocks 1
+                            Work id (String.trim title) relation Open blocks 1 (noticeFor context.actor)
                     in
                     case start of
                         Nothing ->
@@ -1022,7 +1153,7 @@ createWork context title relation count start model =
 
 
 scheduleWork : Context -> Model -> Slot -> Work -> Result String Work
-scheduleWork context model start work =
+scheduleWork _ model start work =
     let
         step block ( index, stopped, accumulated ) =
             if block.state /= Unscheduled || stopped then
@@ -1032,15 +1163,8 @@ scheduleWork context model start work =
                 let
                     slot =
                         { start | index = index }
-
-                    available =
-                        if context.actor == Dot then
-                            validSlot slot && not (List.member slot.index (blocked model slot.day))
-
-                        else
-                            isFree model slot
                 in
-                if available then
+                if isFree model slot then
                     ( index + 1, False, accumulated ++ [ { block | state = Scheduled slot } ] )
 
                 else
@@ -1117,167 +1241,6 @@ validateFinal context model =
 
 
 
--- A stable seed reserves identifiers when Dot submits new work. Rolo can move
--- its preview blocks during the same atomic acceptance, without inventing ids.
-
-
-preview : Proposal -> Model -> Result String Model
-preview proposal model =
-    case WorkDate.parse "2000-01-01" of
-        Nothing ->
-            Err "Fecha interna inválida."
-
-        Just day ->
-            applyEdits
-                { actor = Dot, links = [], day = day, minute = 0, revision = proposal.revision }
-                proposal.edits
-                { model | proposals = Dict.empty, nextId = proposal.nextId }
-
-
-applyResolutions : Context -> Model -> Model -> List Edit -> Result String Model
-applyResolutions context original projected edits =
-    let
-        check edit =
-            case editRef edit of
-                Nothing ->
-                    Ok ()
-
-                Just reference ->
-                    let
-                        matches model =
-                            Dict.get reference.id model.works |> Maybe.map (\work -> work.version == reference.version) |> Maybe.withDefault False
-                    in
-                    if matches original || matches projected then
-                        Ok ()
-
-                    else
-                        Err "Un trabajo de la resolución cambió."
-    in
-    List.foldl (\edit result -> result |> Result.andThen (\_ -> check edit)) (Ok ()) edits
-        |> Result.andThen (\_ -> List.foldl (\edit result -> result |> Result.andThen (\current -> applyEdit context (refreshRef current edit) current)) (Ok projected) edits)
-
-
-proposalTargets : Model -> Proposal -> List ( String, String, Slot )
-proposalTargets model proposal =
-    preview proposal model
-        |> Result.toMaybe
-        |> Maybe.map
-            (\projected ->
-                Dict.values projected.works
-                    |> List.concatMap
-                        (\work ->
-                            let
-                                before =
-                                    Dict.get work.id model.works |> Maybe.map .blocks |> Maybe.withDefault []
-                            in
-                            work.blocks
-                                |> List.filter (\block -> not (List.member block before))
-                                |> List.filterMap
-                                    (\block ->
-                                        case block.state of
-                                            Scheduled slot ->
-                                                Just ( proposal.id, work.title, slot )
-
-                                            _ ->
-                                                Nothing
-                                    )
-                        )
-            )
-        |> Maybe.withDefault []
-
-
-proposalOrigins : Model -> Proposal -> List ( String, String, Slot )
-proposalOrigins model proposal =
-    let
-        annotate label reference selected =
-            Dict.get reference.id model.works
-                |> Maybe.map
-                    (\work ->
-                        work.blocks
-                            |> List.filter (\block -> selected == Nothing || selected == Just block.id)
-                            |> List.filterMap
-                                (\block ->
-                                    case block.state of
-                                        Scheduled slot ->
-                                            Just ( proposal.id, label ++ work.title, slot )
-
-                                        _ ->
-                                            Nothing
-                                )
-                    )
-                |> Maybe.withDefault []
-
-        origin edit =
-            case edit of
-                Update reference _ _ ->
-                    annotate "Cambiar · " reference Nothing
-
-                Unschedule reference block ->
-                    annotate "Retirar · " reference (Just block)
-
-                Delete reference ->
-                    annotate "Borrar · " reference Nothing
-
-                Move reference block _ ->
-                    annotate "Mover · " reference (Just block)
-
-                MoveToDate reference block _ ->
-                    annotate "Mover · " reference (Just block)
-
-                _ ->
-                    []
-    in
-    List.concatMap origin proposal.edits
-
-
-proposalSlots : Model -> List ( String, String, Slot )
-proposalSlots model =
-    let
-        add ( id, title, slot ) grouped =
-            Dict.update (id ++ ":" ++ slotKey slot)
-                (\previous ->
-                    case previous of
-                        Nothing ->
-                            Just ( id, title, slot )
-
-                        Just ( _, previousTitle, _ ) ->
-                            Just
-                                ( id
-                                , if previousTitle == title then
-                                    title
-
-                                  else
-                                    previousTitle ++ " / " ++ title
-                                , slot
-                                )
-                )
-                grouped
-
-        project proposal =
-            proposalTargets model proposal ++ proposalOrigins model proposal
-    in
-    Dict.values model.proposals
-        |> List.concatMap project
-        |> List.foldl add Dict.empty
-        |> Dict.values
-
-
-validatePreview : Model -> Model -> Result String Model
-validatePreview _ proposed =
-    let
-        keys =
-            proposalSlots proposed |> List.map (\( _, _, slot ) -> slotKey slot)
-
-        targets =
-            Dict.values proposed.proposals |> List.concatMap (proposalTargets proposed) |> List.map (\( _, _, slot ) -> slotKey slot)
-    in
-    if Set.size (Set.fromList keys) /= List.length keys || Set.size (Set.fromList targets) /= List.length targets then
-        Err "Ese horario ya tiene una propuesta visible. Revisa la propuesta anterior."
-
-    else
-        Ok proposed
-
-
 scheduledSlots : Model -> List Slot
 scheduledSlots model =
     Dict.values model.works
@@ -1299,9 +1262,6 @@ validate context model =
         workIds =
             Dict.keys model.works
 
-        proposalIds =
-            Dict.keys model.proposals
-
         blockIds =
             Dict.values model.works |> List.concatMap (.blocks >> List.map .id)
 
@@ -1315,24 +1275,8 @@ validate context model =
             else
                 0
 
-        reserved proposal =
-            proposal.nextId
-                + List.length (List.filter isCreate proposal.edits)
-                - 1
-
-        reservedIds proposal =
-            List.range proposal.nextId (reserved proposal) |> List.map (\index -> "work-" ++ String.fromInt index)
-
-        reservations =
-            Dict.values model.proposals |> List.concatMap reservedIds
-
-        validReservations =
-            unique reservations
-                && not (List.any (\id -> Dict.member id model.works) reservations)
-                && List.all (\proposal -> proposal.nextId > 0 && proposal.revision >= 0 && not (List.isEmpty proposal.edits) && List.length proposal.edits <= 100) (Dict.values model.proposals)
-
         maxSequence =
-            List.maximum (List.map (sequence "work-") workIds ++ List.map (sequence "proposal-") proposalIds ++ List.map reserved (Dict.values model.proposals)) |> Maybe.withDefault 0
+            List.maximum (List.map (sequence "work-") workIds) |> Maybe.withDefault 0
 
         nextFree =
             model.nextId > maxSequence
@@ -1368,7 +1312,7 @@ validate context model =
         validDays =
             (Dict.toList model.unavailable ++ Dict.toList model.lunch) |> List.all (\( day, indices ) -> WorkDate.parse day /= Nothing && List.all (\index -> index >= 0 && index < 32) indices && unique indices)
     in
-    if model.nextId < 1 || not nextFree || not validReservations || not (unique blockIds) || not validDays || not (List.all validWork (Dict.values model.works)) then
+    if model.nextId < 1 || not nextFree || not (unique blockIds) || not validDays || not (List.all validWork (Dict.values model.works)) then
         Err "El respaldo contiene datos de Trabajo Profundo no válidos."
 
     else

@@ -1,4 +1,4 @@
-module ActivityUi exposing (Model, Msg(..), action, blockedTip, init, isModal, review, update, view, zones)
+module ActivityUi exposing (Model, Msg(..), action, activityTip, blockedTip, init, isModal, review, update, view, zones)
 
 import Activity
 import Dict
@@ -303,6 +303,40 @@ blockedTip board ref =
 
         missing ->
             "Bloqueado por: " ++ String.join ", " (List.map (Activity.title board) missing)
+
+
+activityTip : Board -> ActivityRef -> String
+activityTip board ref =
+    let
+        relationLine =
+            case relation board ref of
+                Just (W.OpportunityLink id) ->
+                    case Dict.get id board.opportunities of
+                        Just opp ->
+                            Domain.kindLabel opp.fields.kind ++ ": " ++ opp.fields.title
+
+                        Nothing ->
+                            "Sin relación"
+
+                Just (W.ProcessLink id) ->
+                    case Dict.get id board.processes of
+                        Just proc ->
+                            "Proceso: " ++ proc.fields.client
+
+                        Nothing ->
+                            "Sin relación"
+
+                Nothing ->
+                    "Sin relación"
+
+        blocked =
+            blockedTip board ref
+    in
+    if String.isEmpty blocked then
+        relationLine
+
+    else
+        relationLine ++ "\n" ++ blocked
 
 
 zones : User -> Html Msg
