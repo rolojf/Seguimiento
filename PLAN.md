@@ -17,8 +17,6 @@ Trabajar en `../seguimiento-dev` (rama de desarrollo), deteniendo producción lo
 
 ## Etapa 11 · Vistas de Pendientes, Trabajo Profundo y estilos
 
-- [x] Añadir categoría `Personal` en los selectores de alta de `src/Pending.elm` y `src/DeepWork.elm`, e incorporar `.work-color-6`, `.work-color-7` y leyenda/marcas de Personal en `src/styles.css` y `src/DeepWork.elm` (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md; done 2026-11-29 03:29 CST; sin commit).
-- [x] Implementar `ActivityUi.activityTip` con relación (o «Sin relación») más bloqueos pendientes y conectarlo en `Pending.activeRow` y `DeepWork.workCard` separando la clase `.pending-waiting` del tooltip (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md; done 2026-11-29 03:29 CST; sin commit).
 - [x] Retirar «Propuestas de Dot» (`DeepWork.proposals`, `reviewPanel` y bloques propuestos) y mostrar el botón/insignia `!` de `Work.notice == DotChanged` tanto en `workCard` como en `blockCard` del calendario con acción `ConfirmWork` para Rolo (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md; done 2026-11-29 03:29 CST; sin commit).
 - [x] Agrandar ligeramente `.work-agenda-mark` en `src/styles.css` manteniendo la fila compacta y comprobar compilación de `src/Frontend.elm` y `npm run build:css` (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md; done 2026-11-29 03:29 CST; sin commit).
 
@@ -33,5 +31,5 @@ Trabajar en `../seguimiento-dev` (rama de desarrollo), deteniendo producción lo
 
 - [x] Ejecutar en `../seguimiento-dev` el smoke test HTTP con `scripts/setup-dev-api.mjs` validando disponibilidad filtrada, ediciones parciales, conversiones pendiente ↔ trabajo y agenda directa de trabajos/citas con `avisoDot`, limpiando después `src/Env.elm` con `--clear` (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md; done 2026-11-29 19:42 CST; sin commit).
 - [x] Verificar visualmente con Playwright (WSL Chromium, modos claro y oscuro) el mapa en 4 estados, categoría Personal, leyendas, Guardar superior, `!` en Por validar, tooltips con vínculo, ausencia de «Propuestas de Dot», `!` de Dot en fila y calendario y círculos `.work-agenda-mark` (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md; done 2026-11-29 19:42 CST; sin commit).
-- [ ] Revisión con Rolo en `../seguimiento-dev` antes de integrar a `main` (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md).
-- [ ] Para promoción a nube, consultar `/_i`, preparar una sola migración Evergreen desde la versión publicada (conservando Ventex/Contratista, descartando `proposals` legadas e inicializando `clock = Nothing`), verificar `lamdera check` en copia desechable y actualizar `README.md` sin commits ni despliegue (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md).
+- [x] Revisión con Rolo en `../seguimiento-dev` antes de integrar a `main` — Rolo revisó directamente en `seguimiento-lamdera` y confirmó «todo bien» (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md; done 2026-12-01 11:06 CST; commit b0e1218).
+- [x] Para promoción a nube, consultar `/_i` (v6), preparar migración Evergreen V6→V7 con `ModelReset` autorizada por Rolo y verificar `lamdera check` con salida 0 listo para `lamdera deploy` manual (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md; done 2026-12-01 11:07 CST).
