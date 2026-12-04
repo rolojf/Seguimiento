@@ -110,7 +110,7 @@ new options =
         , scope = options.scope
         , weekStartsOn = Time.Mon
         , use24HourTime = False
-        , windowDays = 6
+        , windowDays = 5
         , viewDayOfMonth = Nothing
         , viewWeekdayHeader = Nothing
         , viewMonthHeader = Nothing
@@ -359,7 +359,7 @@ viewWeek options =
                 [ -1, 0, 1 ]
 
             else
-                [ -1, 0, 1, 2, 3, 4 ]
+                [ -1, 0, 1, 2, 3 ]
     in
     viewTimed options (List.map (\offset -> Date.add Date.Days offset options.period) offsets)
 

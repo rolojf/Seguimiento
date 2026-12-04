@@ -1,4 +1,4 @@
-module Pending exposing (ItemFilter(..), Model, Msg(..), add, columnIds, completeById, edit, init, isAdd, isEditing, isLocal, isReview, isWaiting, settle, subscriptions, update, view)
+module Pending exposing (ItemFilter(..), Model, Msg(..), add, columnIds, completeById, edit, init, isAdd, isEditing, isLocal, isReview, isWaiting, reconcile, settle, subscriptions, update, view)
 
 import Activity
 import ActivityUi
@@ -14,6 +14,7 @@ import Html.Events as E
 import Html.Keyed as Keyed
 import Json.Decode as Decode
 import Process
+import RelationSelect
 import Task
 import WorkPlan
 
@@ -32,6 +33,8 @@ type alias Model =
 type Ui
     = Browsing
     | Editing Draft
+    | EditingWork WorkDraft
+    | ConfirmingPurgeAll Owner (List Ref)
     | Dragging Drag
     | Reviewing ReviewWait
 
@@ -50,6 +53,7 @@ type ItemFilter
 type Submission
     = Idle
     | SaveChange
+    | ParentChange
     | StatusChange
 
 
@@ -85,6 +89,23 @@ type alias Draft =
     , completion : CompletionEdit
     , origin : PendingOrigin
     , relation : Relation
+    , relationSelect : RelationSelect.Model
+    }
+
+
+type WorkKind
+    = InlineWork
+    | InlineAppointment
+
+
+type alias WorkDraft =
+    { kind : WorkKind
+    , title : String
+    , relation : Relation
+    , count : String
+    , relationSelect : RelationSelect.Model
+    , error : Maybe String
+    , parentBefore : Maybe (List String)
     }
 
 
@@ -104,15 +125,23 @@ type alias Drag =
 type Msg
     = AddTask
     | AddSeparator
+    | AddWork
     | BoxAction Box.Msg
     | Edit String
     | ContentChanged String
     | KindChanged String
     | OwnerChanged Owner
     | ShiftChanged String
-    | RelationChanged String
+    | RelationSelectMsg RelationSelect.Msg
+    | WorkRelationSelectMsg RelationSelect.Msg
+    | WorkKindChanged String
+    | WorkTitleChanged String
+    | WorkCountChanged String
+    | SaveWork
+    | CreateWorkParent
     | RelatedTitle String
     | RelatedCategory Domain.Category
+    | RelatedKind Domain.Kind
     | CompletionChanged String
     | Save
     | Retry
@@ -127,7 +156,10 @@ type Msg
     | ReviewElapsed ReviewWait
     | Confirm Ref
     | DiscardRow Ref
-    | PurgeLast Owner Ref
+    | AskPurgeAll Owner (List Ref)
+    | ConfirmPurgeAll
+    | CancelPurgeAll
+    | PurgeOne Owner Ref
     | DeleteSeparator Ref
     | Filter ItemFilter
     | BeginDrag Drag
@@ -156,7 +188,7 @@ edit =
 
 isAdd : Msg -> Bool
 isAdd msg =
-    msg == AddTask || msg == AddSeparator
+    msg == AddTask || msg == AddSeparator || msg == AddWork
 
 
 isEditing : Model -> Bool
@@ -165,13 +197,20 @@ isEditing model =
         Editing _ ->
             True
 
+        EditingWork _ ->
+            True
+
+        ConfirmingPurgeAll _ _ ->
+            True
+
         _ ->
             False
 
 
 isWaitingTask : Board -> Domain.Pending -> Bool
 isWaitingTask board item =
-    Domain.pendingCompletion item.fields.content /= Nothing
+    Domain.pendingCompletion item.fields.content
+        /= Nothing
         && not (List.isEmpty (Activity.unfinished (Domain.ActivityRef item.id) board))
 
 
@@ -265,11 +304,22 @@ primaryMask =
 
 subscriptions : Model -> Sub Msg
 subscriptions model =
-    if model.focusNext then
-        Browser.Events.onAnimationFrame (\_ -> FocusNextFrame)
+    Sub.batch
+        [ if model.focusNext then
+            Browser.Events.onAnimationFrame (\_ -> FocusNextFrame)
 
-    else
-        dragSubscriptions model
+          else
+            dragSubscriptions model
+        , case model.ui of
+            Editing draft ->
+                Sub.map RelationSelectMsg (RelationSelect.subscriptions draft.relationSelect)
+
+            EditingWork draft ->
+                Sub.map WorkRelationSelectMsg (RelationSelect.subscriptions draft.relationSelect)
+
+            _ ->
+                Sub.none
+        ]
 
 
 dragSubscriptions : Model -> Sub Msg
@@ -308,6 +358,12 @@ isLocal msg =
         FocusedInput ->
             True
 
+        RelationSelectMsg _ ->
+            True
+
+        WorkRelationSelectMsg _ ->
+            True
+
         _ ->
             False
 
@@ -321,6 +377,74 @@ update user selected msg board model =
                     newDraft (TaskDraft "" Approved) board model
             in
             ( preselect selected { updated | focusNext = True }, Cmd.none, change )
+
+        ( AddWork, Browsing ) ->
+            ( { model
+                | ui =
+                    EditingWork
+                        { kind = InlineWork
+                        , title = ""
+                        , relation = relationFromFilter selected
+                        , count = "1"
+                        , relationSelect = RelationSelect.init
+                        , error = Nothing
+                        , parentBefore = Nothing
+                        }
+                , filter = ActiveItems
+                , error = Nothing
+                , submitting = Idle
+                , focusNext = True
+              }
+            , Cmd.none
+            , Nothing
+            )
+
+        ( RelationSelectMsg action, Editing draft ) ->
+            if draft.origin == Standalone && not (isReadOnly draft) && contentKind draft.content == "task" then
+                let
+                    ( picker, cmd, value ) =
+                        RelationSelect.update (pendingRelationSpecials ++ relationOptions board draft.relation) action draft.relationSelect
+                in
+                ( { model
+                    | ui =
+                        Editing
+                            { draft
+                                | relationSelect = picker
+                                , relation = Maybe.map (selectRelation user) value |> Maybe.withDefault draft.relation
+                            }
+                  }
+                , Cmd.map RelationSelectMsg cmd
+                , Nothing
+                )
+
+            else
+                ( model, Cmd.none, Nothing )
+
+        ( WorkRelationSelectMsg action, EditingWork draft ) ->
+            let
+                ( picker, cmd, value ) =
+                    RelationSelect.update (workRelationSpecials draft.kind ++ relationOptions board draft.relation) action draft.relationSelect
+            in
+            ( { model
+                | ui =
+                    EditingWork
+                        { draft
+                            | relationSelect = picker
+                            , relation = Maybe.map (selectRelation user) value |> Maybe.withDefault draft.relation
+                            , error =
+                                if value == Nothing then
+                                    draft.error
+
+                                else
+                                    Nothing
+                        }
+              }
+            , Cmd.map WorkRelationSelectMsg cmd
+            , Nothing
+            )
+
+        ( FocusNextFrame, EditingWork _ ) ->
+            ( { model | focusNext = False }, Task.attempt (\_ -> FocusedInput) (Browser.Dom.focus "pending-work-title"), Nothing )
 
         ( FocusNextFrame, Editing _ ) ->
             ( { model | focusNext = False }, Task.attempt (\_ -> FocusedInput) (Browser.Dom.focus "pending-content"), Nothing )
@@ -397,15 +521,25 @@ isOrderDrag msg =
 
 preselect : Domain.ActivityFilter -> Model -> Model
 preselect selected model =
-    case ( selected, model.ui ) of
-        ( Domain.OpportunityFilter id, Editing draft ) ->
-            { model | ui = Editing { draft | relation = ExistingRelation (WorkPlan.OpportunityLink id) } }
-
-        ( Domain.ProcessFilter id, Editing draft ) ->
-            { model | ui = Editing { draft | relation = ExistingRelation (WorkPlan.ProcessLink id) } }
+    case model.ui of
+        Editing draft ->
+            { model | ui = Editing { draft | relation = relationFromFilter selected } }
 
         _ ->
             model
+
+
+relationFromFilter : Domain.ActivityFilter -> Relation
+relationFromFilter selected =
+    case selected of
+        Domain.OpportunityFilter id ->
+            ExistingRelation (WorkPlan.OpportunityLink id)
+
+        Domain.ProcessFilter id ->
+            ExistingRelation (WorkPlan.ProcessLink id)
+
+        _ ->
+            NoRelation
 
 
 withoutShift : Domain.ActivityFilter -> Model -> Model
@@ -490,18 +624,56 @@ updateReady user msg board model =
         ( ShiftChanged shift, Editing draft ) ->
             editDraft { draft | shift = shift } model
 
-        ( RelationChanged value, Editing draft ) ->
-            if draft.origin == Standalone then
-                editDraft { draft | relation = selectRelation user value } model
-
-            else
-                ( model, Nothing )
-
         ( RelatedTitle title, Editing draft ) ->
             relatedEdit (\fields -> { fields | title = title }) draft model
 
         ( RelatedCategory category, Editing draft ) ->
             relatedEdit (\fields -> { fields | category = category }) draft model
+
+        ( RelatedTitle title, EditingWork draft ) ->
+            editWorkParent (\fields -> { fields | title = title }) draft model
+
+        ( RelatedCategory category, EditingWork draft ) ->
+            editWorkParent (\fields -> { fields | category = category }) draft model
+
+        ( RelatedKind kind, EditingWork draft ) ->
+            editWorkParent (\fields -> { fields | kind = kind }) draft model
+
+        ( WorkKindChanged value, EditingWork draft ) ->
+            editWork { draft | kind = workKind value, relationSelect = RelationSelect.close draft.relationSelect } model
+
+        ( WorkTitleChanged title, EditingWork draft ) ->
+            editWork { draft | title = title } model
+
+        ( WorkCountChanged count, EditingWork draft ) ->
+            editWork { draft | count = count } model
+
+        ( SaveWork, EditingWork draft ) ->
+            saveWork draft model
+
+        ( CreateWorkParent, EditingWork draft ) ->
+            case draft.relation of
+                NewRelation fields ->
+                    let
+                        title =
+                            String.trim fields.title
+                    in
+                    if String.isEmpty title then
+                        workError "Escribe el título de la relación nueva." draft model
+
+                    else
+                        ( { model
+                            | ui = EditingWork { draft | parentBefore = Just (Dict.keys board.opportunities), error = Nothing }
+                            , submitting = ParentChange
+                          }
+                        , Just (SaveOpportunity New { fields | title = title })
+                        )
+
+                _ ->
+                    ( model, Nothing )
+
+        ( Cancel, EditingWork _ ) ->
+            ( { model | ui = Browsing, submitting = Idle }, Nothing )
 
         ( CompletionChanged value, Editing draft ) ->
             editDraft { draft | completion = selectedCompletion value draft, shift = "0" } model
@@ -559,8 +731,17 @@ updateReady user msg board model =
         ( DiscardRow reference, Browsing ) ->
             ( model, Just (RemovePending reference) )
 
-        ( PurgeLast owner reference, Browsing ) ->
+        ( PurgeOne owner reference, Browsing ) ->
             ( model, Just (PurgeCompleted owner reference) )
+
+        ( AskPurgeAll owner references, Browsing ) ->
+            ( { model | ui = ConfirmingPurgeAll owner references }, Nothing )
+
+        ( ConfirmPurgeAll, ConfirmingPurgeAll owner references ) ->
+            ( { model | ui = Browsing }, Just (PurgeAllCompleted owner references) )
+
+        ( CancelPurgeAll, ConfirmingPurgeAll _ _ ) ->
+            ( { model | ui = Browsing }, Nothing )
 
         ( DeleteSeparator reference, Browsing ) ->
             ( model, Just (PurgeSeparator reference) )
@@ -618,7 +799,7 @@ updateReady user msg board model =
 newDraft : DraftContent -> Board -> Model -> ( Model, Maybe Change )
 newDraft content board model =
     ( { model
-        | ui = Editing { target = Adding, content = content, owner = Rolando, shift = "0", orderRevision = board.pendingOrderRevision, completion = KeepCompletion, origin = Standalone, relation = NoRelation }
+        | ui = Editing { target = Adding, content = content, owner = Rolando, shift = "0", orderRevision = board.pendingOrderRevision, completion = KeepCompletion, origin = Standalone, relation = NoRelation, relationSelect = RelationSelect.init }
         , filter = ActiveItems
         , error = Nothing
         , submitting = Idle
@@ -647,6 +828,7 @@ draftFrom board item =
     , completion = KeepCompletion
     , origin = item.origin
     , relation = Domain.pendingLink board item |> Maybe.map ExistingRelation |> Maybe.withDefault NoRelation
+    , relationSelect = RelationSelect.init
     }
 
 
@@ -657,6 +839,85 @@ editDraft draft model =
 
     else
         ( { model | ui = Editing draft }, Nothing )
+
+
+workKind : String -> WorkKind
+workKind value =
+    if value == "appointment" then
+        InlineAppointment
+
+    else
+        InlineWork
+
+
+editWork : WorkDraft -> Model -> ( Model, Maybe Change )
+editWork draft model =
+    ( { model | ui = EditingWork { draft | error = Nothing } }, Nothing )
+
+
+editWorkParent : (Domain.OpportunityFields -> Domain.OpportunityFields) -> WorkDraft -> Model -> ( Model, Maybe Change )
+editWorkParent transform draft model =
+    case draft.relation of
+        NewRelation fields ->
+            editWork { draft | relation = NewRelation (transform fields) } model
+
+        _ ->
+            ( model, Nothing )
+
+
+workError : String -> WorkDraft -> Model -> ( Model, Maybe Change )
+workError error draft model =
+    ( { model | ui = EditingWork { draft | error = Just error } }, Nothing )
+
+
+saveWork : WorkDraft -> Model -> ( Model, Maybe Change )
+saveWork draft model =
+    let
+        cleanTitle =
+            String.trim draft.title
+
+        send command =
+            ( { model
+                | ui = EditingWork { draft | relationSelect = RelationSelect.close draft.relationSelect, error = Nothing }
+                , submitting = SaveChange
+              }
+            , Just (WorkChange command)
+            )
+    in
+    if String.isEmpty cleanTitle || String.length cleanTitle > WorkPlan.maxTitleLength then
+        workError ("Escribe un título de hasta " ++ String.fromInt WorkPlan.maxTitleLength ++ " caracteres.") draft model
+
+    else
+        case
+            String.toInt draft.count
+                |> Maybe.andThen
+                    (\count ->
+                        if count >= 1 && count <= 1000 then
+                            Just count
+
+                        else
+                            Nothing
+                    )
+        of
+            Nothing ->
+                workError "Indica entre 1 y 1000 bloques previstos." draft model
+
+            Just count ->
+                case ( draft.kind, draft.relation ) of
+                    ( _, NewRelation _ ) ->
+                        workError "Crea y selecciona la relación antes de guardar." draft model
+
+                    ( InlineWork, NoRelation ) ->
+                        workError "Selecciona una relación para el trabajo." draft model
+
+                    ( InlineWork, ExistingRelation link ) ->
+                        send (WorkPlan.Apply (WorkPlan.Create { title = cleanTitle, link = link, count = count }))
+
+                    ( InlineAppointment, NoRelation ) ->
+                        send (WorkPlan.CreateAppointment { title = cleanTitle, link = Nothing, count = count } Nothing)
+
+                    ( InlineAppointment, ExistingRelation link ) ->
+                        send (WorkPlan.CreateAppointment { title = cleanTitle, link = Just link, count = count } Nothing)
 
 
 changeContent : String -> DraftContent -> DraftContent
@@ -913,8 +1174,26 @@ failure error model =
 
 settle : Result String () -> Model -> Model
 settle result model =
-    case result of
-        Ok _ ->
+    case ( result, model.ui ) of
+        ( Ok _, EditingWork _ ) ->
+            { model
+                | ui =
+                    if model.submitting == SaveChange then
+                        Browsing
+
+                    else
+                        model.ui
+                , submitting = Idle
+                , error = Nothing
+            }
+
+        ( Err error, EditingWork draft ) ->
+            { model
+                | ui = EditingWork { draft | error = Just error, parentBefore = Nothing }
+                , submitting = Idle
+            }
+
+        ( Ok _, _ ) ->
             { model
                 | ui =
                     if model.submitting /= Idle then
@@ -926,9 +1205,44 @@ settle result model =
                 , error = Nothing
             }
 
-        Err error ->
+        ( Err error, _ ) ->
             -- Retain which editor action failed; restoring must never retry as a save.
             { model | error = Just error }
+
+
+reconcile : Board -> Model -> Model
+reconcile board model =
+    case ( model.ui, model.submitting ) of
+        ( EditingWork draft, Idle ) ->
+            case ( draft.relation, draft.parentBefore ) of
+                ( NewRelation fields, Just before ) ->
+                    let
+                        created =
+                            Dict.values board.opportunities
+                                |> List.filter
+                                    (\item ->
+                                        not (List.member item.id before)
+                                            && item.fields.title
+                                            == String.trim fields.title
+                                            && item.fields.category
+                                            == fields.category
+                                            && item.fields.kind
+                                            == fields.kind
+                                    )
+                                |> List.head
+                    in
+                    case created of
+                        Just item ->
+                            { model | ui = EditingWork { draft | relation = ExistingRelation (WorkPlan.OpportunityLink item.id), parentBefore = Nothing } }
+
+                        Nothing ->
+                            { model | ui = EditingWork { draft | parentBefore = Nothing, error = Just "La relación creada ya no está disponible." } }
+
+                _ ->
+                    model
+
+        _ ->
+            model
 
 
 releaseDrag : Board -> Drag -> Model -> ( Model, Maybe Change )
@@ -997,8 +1311,8 @@ escapeKey =
             )
 
 
-view : SaveState -> User -> Board -> Domain.ActivityFilter -> Maybe Owner -> Maybe String -> Model -> Html msg -> Html msg -> (Msg -> msg) -> Html msg
-view state user board selected focusedOwner focusedItem model newWork central toMsg =
+view : SaveState -> User -> Board -> Domain.ActivityFilter -> Maybe Owner -> Maybe String -> Model -> Html msg -> (Msg -> msg) -> Html msg
+view state user board selected focusedOwner focusedItem model central toMsg =
     let
         locked =
             if model.ui == Browsing then
@@ -1039,7 +1353,7 @@ view state user board selected focusedOwner focusedItem model newWork central to
                       else
                         rightOwnerSelect locked model.rightOwner
                     , if model.filter == CompletedItems then
-                        purgeLastButton locked board selected owner
+                        purgeAllButton locked board selected owner
 
                       else
                         Html.text ""
@@ -1051,40 +1365,60 @@ view state user board selected focusedOwner focusedItem model newWork central to
         (Html.div [ A.class "activity-toolbar" ]
             [ Html.map toMsg (filterView locked model.filter)
             , Html.div [ A.class "activity-tools" ]
-                [ newWork
+                [ Html.map toMsg (button locked AddWork "Nuevo trabajo")
                 , Html.map toMsg (button locked AddTask "Añadir pendiente")
                 , Html.map toMsg (button locked AddSeparator "Añadir separador")
                 ]
             ]
             :: List.map (Html.map toMsg)
-            [ if model.filter == BoxItems && selected == Domain.AllActivities && List.any (\item -> item.location == Domain.InBox) (Dict.values (Domain.pendings board)) then
-                Html.div [ A.class "mb-2" ] [ button locked (BoxAction (Box.All Box.PendingBox board.revision)) "Reactivar todos" ]
+                [ if model.filter == BoxItems && selected == Domain.AllActivities && List.any (\item -> item.location == Domain.InBox) (Dict.values (Domain.pendings board)) then
+                    Html.div [ A.class "mb-2" ] [ button locked (BoxAction (Box.All Box.PendingBox board.revision)) "Reactivar todos" ]
 
-              else
-                Html.text ""
-            , case model.error of
-                Just error ->
-                    Html.p [ A.class "mb-2 rounded-sm border border-red-200 bg-red-50 p-2 text-sm text-red-800", A.attribute "role" "alert" ] [ Html.text error ]
-
-                Nothing ->
+                  else
                     Html.text ""
-            , case model.ui of
-                Editing draft ->
-                    editorView state user board selected model.error model.submitting draft
+                , case model.error of
+                    Just error ->
+                        Html.p [ A.class "mb-2 rounded-sm border border-red-200 bg-red-50 p-2 text-sm text-red-800", A.attribute "role" "alert" ] [ Html.text error ]
 
-                Dragging _ ->
-                    Html.div [ A.class "mb-2 flex flex-wrap items-center gap-2 text-xs", A.attribute "role" "status" ]
-                        [ Html.text "Suelta sobre otro elemento del mismo responsable. Fuera del grupo o Escape cancela."
-                        , button Ready CancelDrag "Cancelar arrastre"
-                        ]
+                    Nothing ->
+                        Html.text ""
+                , case model.ui of
+                    Editing draft ->
+                        editorView state user board selected model.error model.submitting draft
 
-                Reviewing _ ->
-                    Html.span [ A.class "sr-only", A.attribute "role" "status" ]
-                        [ Html.text "Esperando tres segundos. Otro clic deja la tarea pendiente; sin otro clic confirma el cumplimiento." ]
+                    EditingWork draft ->
+                        workEditorView state board draft
 
-                Browsing ->
-                    Html.text ""
-            ]
+                    ConfirmingPurgeAll owner references ->
+                        Html.div [ A.class "mb-3 space-y-2 rounded-sm border border-red-200 bg-red-50 p-2.5 text-sm text-red-800" ]
+                            [ Html.p [ A.attribute "role" "alert" ]
+                                [ Html.text
+                                    ("¿Borrar definitivamente los "
+                                        ++ String.fromInt (List.length references)
+                                        ++ " completados de "
+                                        ++ Domain.ownerLabel owner
+                                        ++ "? Esta acción no se puede deshacer."
+                                    )
+                                ]
+                            , Html.div [ A.class "flex gap-2" ]
+                                [ button state ConfirmPurgeAll "Confirmar"
+                                , button state CancelPurgeAll "Cancelar"
+                                ]
+                            ]
+
+                    Dragging _ ->
+                        Html.div [ A.class "mb-2 flex flex-wrap items-center gap-2 text-xs", A.attribute "role" "status" ]
+                            [ Html.text "Suelta sobre otro elemento del mismo responsable. Fuera del grupo o Escape cancela."
+                            , button Ready CancelDrag "Cancelar arrastre"
+                            ]
+
+                    Reviewing _ ->
+                        Html.span [ A.class "sr-only", A.attribute "role" "status" ]
+                            [ Html.text "Esperando tres segundos. Otro clic deja la tarea pendiente; sin otro clic confirma el cumplimiento." ]
+
+                    Browsing ->
+                        Html.text ""
+                ]
             ++ [ Html.div [ A.class "activity-columns" ]
                     [ Html.map toMsg (column Rolando)
                     , central
@@ -1225,7 +1559,7 @@ completedGroup : SaveState -> User -> Board -> Domain.ActivityFilter -> Maybe St
 completedGroup state user board selected focusedItem owner =
     let
         items =
-            Domain.completedPending owner board |> List.filter (matchesRelation board selected)
+            visibleCompleted board selected owner
     in
     Html.div []
         [ if List.isEmpty items then
@@ -1242,10 +1576,7 @@ completedGroup state user board selected focusedItem owner =
                             , A.tabindex -1
                             , A.classList [ ( "space-y-0.5 rounded-sm px-1 py-0.5", True ), ( "kbd-item-focused", focusedItem == Just item.id ) ]
                             ]
-                            [ Html.div [ A.class "flex items-start gap-1.5" ]
-                                [ Html.div [ A.class "min-w-0 flex-1" ] [ contentView state user Browsing [] item ]
-                                , editButton state item
-                                ]
+                            [ contentView state user Browsing [] (Just owner) item
                             , Html.time [ A.datetime item.updatedAt, A.class "block text-[0.65rem] leading-tight text-slate-600" ]
                                 [ Html.text ((String.left 19 item.updatedAt |> String.replace "T" " ") ++ " UTC") ]
                             ]
@@ -1256,21 +1587,22 @@ completedGroup state user board selected focusedItem owner =
         ]
 
 
-purgeLastButton : SaveState -> Board -> Domain.ActivityFilter -> Owner -> Html Msg
-purgeLastButton state board selected owner =
-    case List.reverse (Domain.completedPending owner board) |> List.head of
-        Just item ->
-            if matchesRelation board selected item then
-                reviewButton state
-                    (PurgeLast owner (Domain.ref item))
-                    ("Borrar definitivamente el completado más antiguo de " ++ Domain.ownerLabel owner ++ ": " ++ itemLabel item)
-                    "✕"
+visibleCompleted : Board -> Domain.ActivityFilter -> Owner -> List Domain.Pending
+visibleCompleted board selected owner =
+    Domain.completedPending owner board |> List.filter (matchesRelation board selected)
 
-            else
-                Html.text ""
 
-        Nothing ->
+purgeAllButton : SaveState -> Board -> Domain.ActivityFilter -> Owner -> Html Msg
+purgeAllButton state board selected owner =
+    case visibleCompleted board selected owner of
+        [] ->
             Html.text ""
+
+        items ->
+            reviewButton state
+                (AskPurgeAll owner (List.map Domain.ref items))
+                ("Borrar todos los completados de " ++ Domain.ownerLabel owner)
+                "✕"
 
 
 activeRow : SaveState -> User -> Board -> Int -> List String -> Ui -> Bool -> Domain.Pending -> Html Msg
@@ -1356,7 +1688,7 @@ activeRow state user board revision ids ui isFocused item =
                     ids
                     item
             , Html.div [ A.class "min-w-0 flex-1" ]
-                [ contentView checkboxState user ui (List.map (Activity.title board) missing) item ]
+                [ contentView checkboxState user ui (List.map (Activity.title board) missing) Nothing item ]
             , if item.location == Domain.OnBoard && not item.deleted && Domain.pendingApproval item.fields.content == Just user then
                 Html.div [ A.class "flex shrink-0 items-center gap-1" ]
                     [ reviewButton locked (Confirm (Domain.ref item)) "Confirmar pendiente" "✓"
@@ -1378,12 +1710,17 @@ activeRow state user board revision ids ui isFocused item =
 
               else
                 Html.text ""
+            , if item.location == Domain.InBox || (not item.deleted && not (Domain.pendingIsComplete item.fields.content)) then
+                locationButton locked item
+
+              else
+                Html.text ""
             ]
         ]
 
 
-contentView : SaveState -> User -> Ui -> List String -> Domain.Pending -> Html Msg
-contentView state user ui missingTitles item =
+contentView : SaveState -> User -> Ui -> List String -> Maybe Owner -> Domain.Pending -> Html Msg
+contentView state user ui missingTitles purgeOwner item =
     case item.fields.content of
         PendingTask title _ ->
             let
@@ -1422,7 +1759,6 @@ contentView state user ui missingTitles item =
                     else
                         title
             in
-            -- The text labels completion while Box remains an independent action.
             Html.div [ A.class "flex min-w-0 items-start gap-1.5 text-sm leading-snug" ]
                 [ Html.span [ A.class "mt-0.5 inline-flex shrink-0 flex-nowrap items-center gap-1" ]
                     [ Html.input
@@ -1445,21 +1781,20 @@ contentView state user ui missingTitles item =
                         , interaction
                         ]
                         []
-                    , if item.location == Domain.InBox || (not item.deleted && not (Domain.pendingIsComplete item.fields.content)) then
-                        locationButton state ui item
+                    , case purgeOwner of
+                        Just owner ->
+                            reviewButton state (PurgeOne owner (Domain.ref item)) ("Borrar definitivamente: " ++ itemLabel item) "✕"
 
-                      else
-                        Html.text ""
+                        Nothing ->
+                            Html.text ""
                     , if reviewNeeded then
                         Html.span [ A.class "text-sm font-bold leading-none text-amber-700", A.attribute "aria-hidden" "true" ] [ Html.text "!" ]
 
                       else
                         Html.text ""
                     ]
-                , Html.label
-                    [ A.for ("pending-complete-" ++ item.id)
-                    , A.classList [ ( "activity-title", True ), ( "text-slate-400 line-through", complete ) ]
-                    ]
+                , Html.span
+                    [ A.classList [ ( "activity-title", True ), ( "text-slate-400 line-through", complete ) ] ]
                     [ Html.text title ]
                 ]
 
@@ -1475,19 +1810,11 @@ contentView state user ui missingTitles item =
                         "Separador: " ++ content
                     )
                 ]
-                [ if item.location == Domain.InBox then
-                    Html.div [ A.class "flex items-start gap-1.5" ]
-                        [ locationButton state ui item
-                        , Html.span [ A.class "min-w-0 flex-1" ] [ Html.text content ]
-                        ]
-
-                  else
-                    Html.text content
-                ]
+                [ Html.text content ]
 
 
-locationButton : SaveState -> Ui -> Domain.Pending -> Html Msg
-locationButton state ui item =
+locationButton : SaveState -> Domain.Pending -> Html Msg
+locationButton state item =
     let
         ( action, title ) =
             if item.location == Domain.InBox then
@@ -1499,10 +1826,10 @@ locationButton state ui item =
     Html.button
         [ A.type_ "button"
         , E.onClick action
-        , A.disabled (state == Saving || ui /= Browsing)
+        , A.disabled (state == Saving)
         , A.title title
         , A.attribute "aria-label" title
-        , A.class "h-3.5 w-3.5 shrink-0 rounded-sm border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50"
+        , A.classList [ ( "box-toggle-btn", True ), ( "box-toggle-btn-in-box", item.location == Domain.InBox ) ]
         ]
         []
 
@@ -1936,14 +2263,36 @@ relationValue relation =
         NoRelation ->
             ""
 
-        ExistingRelation (WorkPlan.OpportunityLink itemId) ->
-            "opportunity:" ++ itemId
-
-        ExistingRelation (WorkPlan.ProcessLink itemId) ->
-            "process:" ++ itemId
+        ExistingRelation link ->
+            WorkPlan.linkId link
 
         NewRelation _ ->
             "new"
+
+
+relationOptions : Board -> Relation -> List RelationSelect.Option
+relationOptions board relation =
+    RelationSelect.optionsFromBoard board (Just (relationValue relation))
+
+
+createRelationOption : RelationSelect.Option
+createRelationOption =
+    { value = "new", label = "Crear nueva…", sortKey = "" }
+
+
+pendingRelationSpecials : List RelationSelect.Option
+pendingRelationSpecials =
+    [ { value = "", label = "Sin relación", sortKey = "" }, createRelationOption ]
+
+
+workRelationSpecials : WorkKind -> List RelationSelect.Option
+workRelationSpecials kind =
+    case kind of
+        InlineWork ->
+            [ createRelationOption ]
+
+        InlineAppointment ->
+            [ { value = "", label = "Sin vínculo", sortKey = "" }, createRelationOption ]
 
 
 relationField : SaveState -> Board -> Draft -> Html Msg
@@ -1952,71 +2301,166 @@ relationField state board draft =
         Html.text ""
 
     else
-        let
-            selected =
-                relationValue draft.relation
-
-            option value label =
-                Html.option [ A.value value, A.selected (value == selected) ] [ Html.text label ]
-
-            opportunities =
-                Dict.values board.opportunities
-                    |> List.filter (\item -> Domain.opportunityActive item || selected == "opportunity:" ++ item.id)
-                    |> List.sortBy .createdAt
-                    |> List.map (\item -> option ("opportunity:" ++ item.id) (Domain.kindLabel item.fields.kind ++ " · " ++ item.fields.title))
-
-            processes =
-                Dict.values board.processes
-                    |> List.filter (\item -> item.status == Domain.ActiveProcess || selected == "process:" ++ item.id)
-                    |> List.sortBy (.fields >> .client)
-                    |> List.map (\item -> option ("process:" ++ item.id) ("Proceso · " ++ item.fields.client))
-        in
         Html.div [ A.class "space-y-3" ]
             [ field "pending-relation"
                 "Relación"
-                (Html.select
-                    [ A.id "pending-relation"
-                    , A.class inputClass
-                    , A.value selected
-                    , A.disabled (state == Saving || draft.origin /= Standalone)
-                    , E.onInput RelationChanged
-                    ]
-                    (option "" "Sin relación" :: option "new" "Crear oportunidad relacionada…" :: (opportunities ++ processes))
+                (RelationSelect.view
+                    { id = "pending-relation"
+                    , toMsg = RelationSelectMsg
+                    , selected = relationValue draft.relation
+                    , placeholder = "Sin relación"
+                    , disabled = state == Saving || draft.origin /= Standalone
+                    , options = relationOptions board draft.relation
+                    , specialOptions = pendingRelationSpecials
+                    }
+                    draft.relationSelect
                 )
             , case draft.relation of
                 NewRelation fields ->
                     Html.div [ A.class "space-y-3 rounded border border-emerald-200 p-3" ]
-                        [ field "pending-related-title"
-                            "Nueva oportunidad"
-                            (Html.input [ A.id "pending-related-title", A.class inputClass, A.value fields.title, A.required True, A.disabled (state == Saving), E.onInput RelatedTitle ] [])
-                        , field "pending-related-category"
-                            "Categoría"
-                            (Html.select
-                                [ A.id "pending-related-category"
-                                , A.class inputClass
-                                , A.disabled (state == Saving)
-                                , E.onInput
-                                    (\value ->
-                                        RelatedCategory
-                                            (if value == "ventex" then
-                                                Domain.Ventex
-
-                                             else if value == "personal" then
-                                                Domain.Personal
-
-                                             else
-                                                Domain.Contractor
-                                            )
-                                    )
-                                ]
-                                [ Html.option [ A.value "ventex", A.selected (fields.category == Domain.Ventex) ] [ Html.text "Ventex" ]
-                                , Html.option [ A.value "contractor", A.selected (fields.category == Domain.Contractor) ] [ Html.text "Contratista" ]
-                                , Html.option [ A.value "personal", A.selected (fields.category == Domain.Personal) ] [ Html.text "Personal" ]
-                                ]
-                            )
-                        , Html.p [ A.class "text-sm text-slate-600" ] [ Html.text "Se creará y vinculará al guardar el pendiente, con revisión del otro usuario." ]
-                        ]
+                        (relatedFields "pending-related" "Nueva oportunidad" state fields
+                            ++ [ Html.p [ A.class "text-sm text-slate-600" ] [ Html.text "Se creará y vinculará al guardar el pendiente, con revisión del otro usuario." ] ]
+                        )
 
                 _ ->
                     Html.text ""
             ]
+
+
+relatedFields : String -> String -> SaveState -> Domain.OpportunityFields -> List (Html Msg)
+relatedFields prefix title state fields =
+    let
+        titleId =
+            prefix ++ "-title"
+
+        categoryId =
+            prefix ++ "-category"
+
+        categories =
+            [ ( "ventex", Domain.Ventex ), ( "contractor", Domain.Contractor ), ( "personal", Domain.Personal ) ]
+    in
+    [ field titleId
+        title
+        (Html.input [ A.id titleId, A.class inputClass, A.value fields.title, A.required True, A.disabled (state == Saving), E.onInput RelatedTitle ] [])
+    , field categoryId
+        "Categoría"
+        (Html.select
+            [ A.id categoryId
+            , A.class inputClass
+            , A.disabled (state == Saving)
+            , E.onInput
+                (\value ->
+                    categories
+                        |> List.filter (Tuple.first >> (==) value)
+                        |> List.head
+                        |> Maybe.map Tuple.second
+                        |> Maybe.withDefault Domain.Ventex
+                        |> RelatedCategory
+                )
+            ]
+            (List.map
+                (\( value, category ) ->
+                    Html.option [ A.value value, A.selected (fields.category == category) ]
+                        [ Html.text (Domain.categoryLabel category) ]
+                )
+                categories
+            )
+        )
+    ]
+
+
+workEditorView : SaveState -> Board -> WorkDraft -> Html Msg
+workEditorView state board draft =
+    Html.form [ E.onSubmit SaveWork, A.class "mb-3 space-y-2.5 rounded-sm border border-slate-200 p-2.5" ]
+        [ Html.h3 [ A.class "text-sm font-semibold" ] [ Html.text "Nuevo trabajo o cita" ]
+        , field "pending-work-title"
+            "Título"
+            (Html.input
+                [ A.id "pending-work-title"
+                , A.class inputClass
+                , A.value draft.title
+                , A.maxlength WorkPlan.maxTitleLength
+                , A.required True
+                , A.disabled (state == Saving)
+                , E.onInput WorkTitleChanged
+                ]
+                []
+            )
+        , field "pending-work-kind"
+            "Modalidad"
+            (Html.select [ A.id "pending-work-kind", A.class inputClass, A.disabled (state == Saving), E.onInput WorkKindChanged ]
+                [ Html.option [ A.value "work", A.selected (draft.kind == InlineWork) ] [ Html.text "Trabajo" ]
+                , Html.option [ A.value "appointment", A.selected (draft.kind == InlineAppointment) ] [ Html.text "Cita" ]
+                ]
+            )
+        , field "pending-work-relation"
+            "Relación"
+            (RelationSelect.view
+                { id = "pending-work-relation"
+                , toMsg = WorkRelationSelectMsg
+                , selected = relationValue draft.relation
+                , placeholder = "Selecciona una relación obligatoria"
+                , disabled = state == Saving
+                , options = relationOptions board draft.relation
+                , specialOptions = workRelationSpecials draft.kind
+                }
+                draft.relationSelect
+            )
+        , case draft.relation of
+            NewRelation fields ->
+                Html.div [ A.class "space-y-3 rounded border border-emerald-200 p-3" ]
+                    (relatedFields "pending-work-parent" "Título de la relación nueva" state fields
+                        ++ [ field "pending-work-parent-kind"
+                                "Tipo"
+                                (Html.select
+                                    [ A.id "pending-work-parent-kind"
+                                    , A.class inputClass
+                                    , A.disabled (state == Saving)
+                                    , E.onInput
+                                        (\value ->
+                                            RelatedKind
+                                                (if value == "responsibility" then
+                                                    Domain.Responsibility
+
+                                                 else
+                                                    Domain.OpportunityKind
+                                                )
+                                        )
+                                    ]
+                                    [ Html.option [ A.value "opportunity", A.selected (fields.kind == Domain.OpportunityKind) ] [ Html.text "Oportunidad" ]
+                                    , Html.option [ A.value "responsibility", A.selected (fields.kind == Domain.Responsibility) ] [ Html.text "Responsabilidad" ]
+                                    ]
+                                )
+                           , button state CreateWorkParent "Crear y seleccionar relación"
+                           ]
+                    )
+
+            _ ->
+                Html.text ""
+        , field "pending-work-count"
+            "Bloques previstos"
+            (Html.input
+                [ A.id "pending-work-count"
+                , A.class inputClass
+                , A.type_ "number"
+                , A.min "1"
+                , A.max "1000"
+                , A.step "1"
+                , A.required True
+                , A.value draft.count
+                , A.disabled (state == Saving)
+                , E.onInput WorkCountChanged
+                ]
+                []
+            )
+        , case draft.error of
+            Just error ->
+                Html.p [ A.class "text-sm text-red-800", A.attribute "role" "alert" ] [ Html.text error ]
+
+            Nothing ->
+                Html.text ""
+        , Html.div [ A.class "flex flex-wrap gap-2" ]
+            [ Html.button [ A.type_ "submit", A.disabled (state == Saving), A.class "rounded bg-slate-900 px-4 py-2 text-base font-medium text-white disabled:opacity-50" ] [ Html.text "Guardar" ]
+            , button state Cancel "Cerrar"
+            ]
+        ]

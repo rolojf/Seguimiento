@@ -1,35 +1,33 @@
 # PLAN
 
-Archivos relacionados: [Intención](INTENT.md) · [Historial del plan](docs/PLAN_LOG.md) · [Guía técnica Ronda 3](docs/plan_context/ronda-3-mapa-personal-dot-api.md) · [Instructivo de Dot](docs/DOT_INSTRUCTIVO.md)
-Trabajar en `../seguimiento-dev` (rama de desarrollo), deteniendo producción local antes de arrancar `lamdera live` por el puerto fijo `8001`, sin commitear `src/Env.elm` ni `seguimiento-data.json` y sin crear suites de pruebas automatizadas.
+Archivos relacionados: [Intención](INTENT.md) · [Historial del plan](docs/PLAN_LOG.md) · [Guía técnica Ronda 4](docs/plan_context/ronda-4-ux-calendario-pendientes.md) · [Instructivo de Dot](docs/DOT_INSTRUCTIVO.md)
+Trabajar en `../seguimiento-dev` (rama nueva desde `main`), deteniendo producción local antes de arrancar `lamdera live` por el puerto fijo `8001`, sin commitear `src/Env.elm` ni `seguimiento-data*.json` y sin crear suites de pruebas automatizadas.
 
-## Decisión cerrada sobre Box
-
-
-## Etapa 8 · Credenciales API separadas para desarrollo local
+## Etapa 14 · Dominio y reglas puras (sin cambios destructivos en BackendModel)
 
 
-## Etapa 9 · Modelo de dominio, agenda directa de Dot, reloj y respaldo v10
+## Etapa 15 · Componente reutilizable de selector filtrable de relaciones
 
 
-## Etapa 10 · Refactorización única de Oportunidades y responsabilidades
+## Etapa 16 · Notificaciones temporales globales (toast)
 
+- [x] Implementar en `src/Dashboard.elm` y `src/styles.css` notificaciones temporales flotantes (toast con cierre automático en pocos segundos y botón `✕`) con mensajes descriptivos por acción (`changeLabel`), reutilizando `settle`, `notice` y `Time.every` sin alterar firmas de `Frontend.elm` (context: docs/plan_context/ronda-4-ux-calendario-pendientes.md). (done 2026-12-03 21:32 CST)
 
-## Etapa 11 · Vistas de Pendientes, Trabajo Profundo y estilos
+## Etapa 17 · Mejoras integrales en Pendientes y conversión/requisitos
 
-- [x] Retirar «Propuestas de Dot» (`DeepWork.proposals`, `reviewPanel` y bloques propuestos) y mostrar el botón/insignia `!` de `Work.notice == DotChanged` tanto en `workCard` como en `blockCard` del calendario con acción `ConfirmWork` para Rolo (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md; done 2026-11-29 03:29 CST; sin commit).
-- [x] Agrandar ligeramente `.work-agenda-mark` en `src/styles.css` manteniendo la fila compacta y comprobar compilación de `src/Frontend.elm` y `npm run build:css` (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md; done 2026-11-29 03:29 CST; sin commit).
+- [x] Cambiar en `Pending.contentView` el `<label for=...>` del título por `<span>` para que un pendiente solo se complete al hacer clic en su casilla de verificación (context: docs/plan_context/ronda-4-ux-calendario-pendientes.md). (done 2026-12-03 21:34 CST)
+- [x] Reubicar `locationButton` (Box) al lado derecho de cada fila en `Pending.activeRow` junto al botón `R/C` con estilo `.box-toggle-btn` de doble línea exterior en `src/styles.css` (context: docs/plan_context/ronda-4-ux-calendario-pendientes.md). (done 2026-12-03 21:34 CST)
+- [x] Actualizar la vista «Completados» en `src/Pending.elm`: retirar el botón «Editar», añadir una `✕` rápida junto a la palomita para borrar una línea y sustituir el borrado del más antiguo por «Borrar todos los completados» con confirmación explícita vía `PurgeAllCompleted` (context: docs/plan_context/ronda-4-ux-calendario-pendientes.md). (done 2026-12-03 21:34 CST)
+- [x] Implementar el formulario de «Nuevo trabajo» en línea dentro de `src/Pending.elm` (con modalidad, título, `RelationSelect` y bloques previstos, retirando el salto a Trabajo Profundo en `src/Dashboard.elm`) e integrar `RelationSelect` en `Pending.relationField` y `ActivityUi` (context: docs/plan_context/ronda-4-ux-calendario-pendientes.md). (done 2026-12-03 21:34 CST)
 
-## Etapa 12 · API HTTP completa para Dot y documentación
+## Etapa 18 · Mejoras integrales en Trabajo Profundo y calendario
 
-- [x] Actualizar `src/RPC.elm`, `src/BoardApi.elm`, `src/WorkApi.elm` y `src/WorkCodec.elm` para aceptar `categoria: "personal"`, exponer `avisoDot`, retirar `propuestas` y filtrar en `disponibilidad[].libres` las horas ya pasadas del día actual (UTC−06:00) usando `BackendModel.clock` (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md; done 2026-11-29 03:32 CST; sin commit).
-- [x] Sustituir `POST /_r/proponer-trabajo` por `POST /_r/gestionar-agenda` con operaciones directas atómicas sobre trabajos y citas (`crear-trabajo`, `crear-cita`, `editar`, `agendar`, `agendar-siguientes`, `mover`, `mover-fecha`, `desagendar`, `desagendar-todo`, `borrar`) con marca `!` (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md; done 2026-11-29 03:32 CST; sin commit).
-- [x] Añadir las rutas de escritura `POST /_r/editar-oportunidad`, `POST /_r/editar-pendiente`, `POST /_r/convertir-a-trabajo` y `POST /_r/convertir-a-pendiente` conservando IDs, versiones y campos omitidos con aviso `!` para Rolo (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md; done 2026-11-29 03:32 CST; sin commit).
-- [x] Actualizar `docs/API_LLM.md` y alinear `docs/DOT_INSTRUCTIVO.md` con las rutas y verificaciones finales, y comprobar compilación completa de `Frontend`, `Backend` y `RPC` (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md; done 2026-11-29 03:32 CST; sin commit).
+- [x] Ajustar la vista semanal del calendario a 5 días (`ayer`, `hoy` y 3 siguientes) en `src/Calendar.elm` y `src/DeepWork.elm`, aumentar ~20% la altura/separación vertical de celdas y bloques en `src/styles.css`, y retirar de `src/DeepWork.elm` las leyendas de «◷ sin marcar» / «Bloque empezado sin marcar realizado» (context: docs/plan_context/ronda-4-ux-calendario-pendientes.md). (done 2026-12-03 21:36 CST)
+- [x] Añadir la opción «Editar trabajo»/«Editar cita» en `DeepWork.blockMenu` e impedir que un clic fuera del menú abierto dispare «Nueva actividad» mediante backdrop `.work-menu-backdrop` y guarda en `ClickSlot` (context: docs/plan_context/ronda-4-ux-calendario-pendientes.md). (done 2026-12-03 21:36 CST)
+- [x] Dividir la cabecera superior de Trabajo Profundo en dos mitades (`.work-top-panels`): «Nuevo trabajo o cita» a la izquierda (integrando `RelationSelect` ahí y en `cellEditor`) y nuevo desplegable «Trabajos no agendados» a la derecha con arrastre al calendario reutilizando `StartDrag (WholeWork ...)` y `Drop slot`, comprobando compilación completa y `npm run build:css` (context: docs/plan_context/ronda-4-ux-calendario-pendientes.md). (done 2026-12-03 21:36 CST)
 
-## Etapa 13 · Verificación integral en desarrollo, Evergreen único y revisión
+## Etapa 19 · Verificación integral en desarrollo, revisión con Rolo y Evergreen
 
-- [x] Ejecutar en `../seguimiento-dev` el smoke test HTTP con `scripts/setup-dev-api.mjs` validando disponibilidad filtrada, ediciones parciales, conversiones pendiente ↔ trabajo y agenda directa de trabajos/citas con `avisoDot`, limpiando después `src/Env.elm` con `--clear` (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md; done 2026-11-29 19:42 CST; sin commit).
-- [x] Verificar visualmente con Playwright (WSL Chromium, modos claro y oscuro) el mapa en 4 estados, categoría Personal, leyendas, Guardar superior, `!` en Por validar, tooltips con vínculo, ausencia de «Propuestas de Dot», `!` de Dot en fila y calendario y círculos `.work-agenda-mark` (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md; done 2026-11-29 19:42 CST; sin commit).
-- [x] Revisión con Rolo en `../seguimiento-dev` antes de integrar a `main` — Rolo revisó directamente en `seguimiento-lamdera` y confirmó «todo bien» (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md; done 2026-12-01 11:06 CST; commit b0e1218).
-- [x] Para promoción a nube, consultar `/_i` (v6), preparar migración Evergreen V6→V7 con `ModelReset` autorizada por Rolo y verificar `lamdera check` con salida 0 listo para `lamdera deploy` manual (context: docs/plan_context/ronda-3-mapa-personal-dot-api.md; done 2026-12-01 11:07 CST).
+- [x] Verificar visual e interactivamente en `../seguimiento-dev` con Playwright CLI (WSL Chromium, modos claro y oscuro) las 10 mejoras de la Ronda 4: selector filtrable por teclado (incluyendo foco diferido con `onAnimationFrame`), Completados y toasts, `Finish` marcando `Realized`, clic en texto sin completar, botón Box derecho de doble borde, calendario de 5 días +20% altura, Editar y cierre limpio del menú de bloque, Nuevo trabajo en línea en Pendientes y arrastre desde Trabajos no agendados (context: docs/plan_context/ronda-4-ux-calendario-pendientes.md; done 2026-12-04 00:00 CST).
+- [x] Revisión con Rolo en `../seguimiento-dev` antes de integrar a `main` — Rolo autorizó corregir el foco de `RelationSelect` e integrar a `seguimiento-lamdera` (context: docs/plan_context/ronda-4-ux-calendario-pendientes.md; done 2026-12-04 00:00 CST).
+- [ ] Para promoción a nube, consultar `/_i`, preparar migración Evergreen desde la versión publicada (`BackendModel` sin cambios destructivos), comprobar `lamdera check` con salida 0 en copia desechable y actualizar `README.md` sin commits ni despliegue (context: docs/plan_context/ronda-4-ux-calendario-pendientes.md).

@@ -1,4 +1,4 @@
-module WorkPlan exposing (Actor(..), Agenda, AppointmentFields, Block, BlockState(..), Color(..), Command(..), Context, Edit(..), Fields, History, Link(..), Model, Notice(..), Operation(..), Ref, Relation(..), Slot, Snapshot, Status(..), Work, apply, blocked, canExtend, empty, emptyAgenda, history, initBlocks, isAppointment, isFree, linkId, lunch, maxTitleLength, realized, remaining, scheduleNext, slotKey, slotLabel, started, stateSlot, toAgenda, validate, withWorks, workLink)
+module WorkPlan exposing (Actor(..), Agenda, AppointmentFields, Block, BlockState(..), Color(..), Command(..), Context, Edit(..), Fields, History, Link(..), Model, Notice(..), Operation(..), Ref, Relation(..), Slot, Snapshot, Status(..), Work, apply, blocked, canExtend, empty, emptyAgenda, history, initBlocks, isAppointment, isFree, linkId, lunch, maxTitleLength, realized, remaining, scheduleNext, slotKey, slotLabel, stateSlot, toAgenda, validate, withWorks, workLink)
 
 import Dict exposing (Dict)
 import Set
@@ -213,21 +213,6 @@ realized work =
                 Realized slot snapshot ->
                     Just ( slot, snapshot )
 
-                _ ->
-                    Nothing
-        )
-        work.blocks
-
-
-
--- Finishing records that a slot started, never that Rolo marked it realized.
-
-
-started : Work -> List ( Slot, History )
-started work =
-    List.filterMap
-        (\block ->
-            case block.state of
                 Started slot snapshot ->
                     Just ( slot, snapshot )
 
@@ -465,10 +450,10 @@ applyRolo context command model =
                                                             Nothing
 
                                                         else
-                                                            Just { block | state = Started slot snapshot }
+                                                            Just { block | state = Realized slot snapshot }
 
-                                                    Started _ _ ->
-                                                        Just block
+                                                    Started slot existingHistory ->
+                                                        Just { block | state = Realized slot existingHistory }
 
                                                     Realized _ _ ->
                                                         Just block

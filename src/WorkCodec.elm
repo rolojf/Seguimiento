@@ -137,7 +137,7 @@ block value =
                     [ ( "estado", E.string "agendado" ), ( "horario", slot time ) ]
 
                 W.Started time history ->
-                    [ ( "estado", E.string "iniciado" ), ( "horario", slot time ), ( "historial", historyValue history ) ]
+                    [ ( "estado", E.string "realizado" ), ( "horario", slot time ), ( "historial", historyValue history ) ]
 
                 W.Realized time history ->
                     [ ( "estado", E.string "realizado" ), ( "horario", slot time ), ( "historial", historyValue history ) ]
@@ -160,7 +160,7 @@ blockDecoder =
                             D.map W.Scheduled (D.field "horario" slotDecoder)
 
                         "iniciado" ->
-                            D.map2 W.Started (D.field "horario" slotDecoder) (D.field "historial" historyDecoder)
+                            D.map2 W.Realized (D.field "horario" slotDecoder) (D.field "historial" historyDecoder)
 
                         "realizado" ->
                             D.map2 W.Realized (D.field "horario" slotDecoder) (D.field "historial" historyDecoder)

@@ -1,4 +1,4 @@
-module ActivityUi exposing (Model, Msg(..), action, activityTip, blockedTip, init, isModal, review, update, view, zones)
+module ActivityUi exposing (Model, Msg(..), action, activityTip, blockedTip, init, isModal, review, subscriptions, update, view, zones)
 
 import Activity
 import Dict
@@ -7,11 +7,12 @@ import Html exposing (Html)
 import Html.Attributes as A
 import Html.Events as E
 import Json.Decode as Decode
+import RelationSelect
 import WorkPlan as W
 
 
 type alias Model =
-    { dialog : Dialog, drag : Maybe ( ActivityRef, Int ), error : Maybe String }
+    { dialog : Dialog, drag : Maybe ( ActivityRef, Int ), error : Maybe String, relationSelect : RelationSelect.Model }
 
 
 type Dialog
@@ -30,7 +31,7 @@ type Msg
     | DropOn ActivityRef
     | ToWork
     | ToPending
-    | Relation String
+    | RelationSelectMsg RelationSelect.Msg
     | Count String
     | Confirm
     | Cancel
@@ -40,7 +41,12 @@ type Msg
 
 init : Model
 init =
-    { dialog = Closed, drag = Nothing, error = Nothing }
+    { dialog = Closed, drag = Nothing, error = Nothing, relationSelect = RelationSelect.init }
+
+
+subscriptions : Model -> Sub Msg
+subscriptions model =
+    Sub.map RelationSelectMsg (RelationSelect.subscriptions model.relationSelect)
 
 
 isModal : Model -> Bool
@@ -88,17 +94,17 @@ relation board (ActivityRef id) =
     Dict.get id board.activities |> Maybe.andThen Domain.activityLink
 
 
-update : User -> Domain.ActivityFilter -> Msg -> Board -> Model -> ( Model, Maybe Change )
+update : User -> Domain.ActivityFilter -> Msg -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
 update user selected msg board model =
     let
         local updated =
-            ( updated, Nothing )
+            ( updated, Cmd.none, Nothing )
 
         send change =
-            ( init, Just change )
+            ( init, Cmd.none, Just change )
 
         toWork reference =
-            local { model | dialog = Conversion reference (relation board (ActivityRef reference.id) |> Maybe.map W.linkId |> Maybe.withDefault "") "1", drag = Nothing }
+            local { model | dialog = Conversion reference (relation board (ActivityRef reference.id) |> Maybe.map W.linkId |> Maybe.withDefault "") "1", drag = Nothing, relationSelect = RelationSelect.init }
 
         dropped accept =
             case model.drag of
@@ -236,10 +242,17 @@ update user selected msg board model =
                                     local init
                         )
 
-        Relation value ->
+        RelationSelectMsg pickerMsg ->
             case model.dialog of
-                Conversion ref _ count ->
-                    local { model | dialog = Conversion ref value count }
+                Conversion ref link count ->
+                    let
+                        ( picker, cmd, value ) =
+                            RelationSelect.update (RelationSelect.optionsFromBoard board (Just link)) pickerMsg model.relationSelect
+                    in
+                    ( { model | dialog = Conversion ref (Maybe.withDefault link value) count, relationSelect = picker }
+                    , Cmd.map RelationSelectMsg cmd
+                    , Nothing
+                    )
 
                 _ ->
                     local model
@@ -415,7 +428,19 @@ view user board model =
                 Conversion ref link count ->
                     [ Html.h3 [ A.id "activity-title", A.class "text-lg font-semibold" ] [ Html.text "Convertir en trabajo sin agendar" ]
                     , Html.p [] [ Html.text (Activity.title board (ActivityRef ref.id)) ]
-                    , Html.label [ A.class "block" ] [ Html.text "Relación", Html.select [ A.class "block w-full rounded border p-2", A.value link, E.onInput Relation ] (Html.option [ A.value "" ] [ Html.text "Selecciona…" ] :: List.map (\item -> Html.option [ A.value (W.linkId item.link), A.selected (W.linkId item.link == link) ] [ Html.text item.title ]) (Domain.workLinks board)) ]
+                    , Html.div []
+                        [ Html.label [ A.for "activity-relation" ] [ Html.text "Relación" ]
+                        , RelationSelect.view
+                            { id = "activity-relation"
+                            , toMsg = RelationSelectMsg
+                            , selected = link
+                            , placeholder = "Selecciona…"
+                            , disabled = False
+                            , options = RelationSelect.optionsFromBoard board (Just link)
+                            , specialOptions = []
+                            }
+                            model.relationSelect
+                        ]
                     , Html.label [ A.class "block" ] [ Html.text "Bloques previstos", Html.input [ A.class "block rounded border p-2", A.type_ "number", A.min "1", A.max "1000", A.value count, E.onInput Count ] [] ]
                     , button Save "Convertir"
                     ]
@@ -439,7 +464,7 @@ view user board model =
     else
         Html.div [ A.class "fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-3" ]
             [ Html.div
-                [ A.class "max-h-[90vh] w-full max-w-lg space-y-2.5 overflow-auto rounded-sm border border-slate-300 bg-white p-3.5 text-sm text-slate-900 shadow-lg"
+                [ A.class "activity-dialog max-h-[90vh] w-full max-w-lg space-y-2.5 overflow-auto rounded-sm border border-slate-300 bg-white p-3.5 text-sm text-slate-900 shadow-lg"
                 , A.attribute "role" "dialog"
                 , A.attribute "aria-modal" "true"
                 , A.attribute "aria-labelledby" "activity-title"

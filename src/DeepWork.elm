@@ -1,4 +1,4 @@
-module DeepWork exposing (Model, Msg(..), finishWork, init, initCmd, isEditingOpen, isLocal, isModal, listView, newWork, openWorkIds, workIds, scheduleView, settle, subscriptions, update, view)
+module DeepWork exposing (Model, Msg(..), finishWork, init, initCmd, isEditingOpen, isLocal, isModal, listView, openWorkIds, scheduleView, settle, subscriptions, update, view, workIds)
 
 import Activity
 import ActivityUi
@@ -14,6 +14,7 @@ import Html.Events as E
 import Json.Decode as Decode
 import Json.Encode as Encode
 import Pending exposing (ItemFilter(..))
+import RelationSelect
 import Task
 import Time
 import WorkDate exposing (Day)
@@ -31,6 +32,8 @@ type alias Model =
     , title : String
     , link : String
     , count : String
+    , unscheduledOpen : Bool
+    , relationSelect : RelationSelect.Model
     , editor : DraftMode
     , draftKind : DraftKind
     , viewport : { width : Int, height : Int }
@@ -105,7 +108,6 @@ type alias HistoryMark =
 type HistoryKind
     = ScheduledMark
     | RealizedMark
-    | StartedMark
 
 
 type Msg
@@ -116,7 +118,8 @@ type Msg
     | Scope Calendar.Scope
     | Title String
     | SetDraftKind DraftKind
-    | Link String
+    | RelationSelectMsg RelationSelect.Msg
+    | ToggleUnscheduled
     | Count String
     | Save
     | Resize Int Int
@@ -170,6 +173,8 @@ init =
     , title = ""
     , link = ""
     , count = "1"
+    , unscheduledOpen = False
+    , relationSelect = RelationSelect.init
     , editor = ClosedEditor
     , draftKind = WorkDraft
     , viewport = { width = 1280, height = 800 }
@@ -200,7 +205,7 @@ initCmd =
 
 
 subscriptions : Model -> Sub Msg
-subscriptions _ =
+subscriptions model =
     Sub.batch
         [ Time.every 1000 Tick
         , Browser.Events.onResize Resize
@@ -215,6 +220,7 @@ subscriptions _ =
                             Decode.fail "Not Escape"
                     )
             )
+        , Sub.map RelationSelectMsg (RelationSelect.subscriptions model.relationSelect)
         ]
 
 
@@ -245,6 +251,9 @@ isLocal msg =
         Ignore ->
             True
 
+        RelationSelectMsg _ ->
+            True
+
         _ ->
             False
 
@@ -265,7 +274,7 @@ settle result model =
                 { model | error = Nothing, request = Idle }
 
             else
-                { model | title = "", editor = ClosedEditor, chosen = Nothing, drag = Nothing, menu = Nothing, error = Nothing, lunchEditing = False, request = Idle }
+                { model | title = "", editor = ClosedEditor, relationSelect = RelationSelect.close model.relationSelect, chosen = Nothing, drag = Nothing, menu = Nothing, error = Nothing, lunchEditing = False, request = Idle }
 
 
 update : User -> Maybe W.Link -> Msg -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
@@ -275,7 +284,7 @@ update user selectedLink msg board model =
             ( next, Cmd.none, Nothing )
 
         send command =
-            ( { model | error = Nothing, drag = Nothing, menu = Nothing, request = SavingWork }
+            ( { model | error = Nothing, drag = Nothing, menu = Nothing, relationSelect = RelationSelect.close model.relationSelect, request = SavingWork }
             , if model.listing /= NoListing then
                 Task.attempt Focused (Browser.Dom.focus "work-list-dialog")
 
@@ -359,7 +368,7 @@ update user selectedLink msg board model =
                     { model
                         | clock = Just millis
                         , day = selected
-                        , link = newParent |> Maybe.map (\id -> "o:" ++ id) |> Maybe.withDefault model.link
+                        , link = newParent |> Maybe.map (W.OpportunityLink >> W.linkId) |> Maybe.withDefault model.link
                         , parentBefore =
                             if newParent /= Nothing then
                                 Nothing
@@ -401,7 +410,7 @@ update user selectedLink msg board model =
 
         SetDraftKind kind ->
             if not (isEditing model.editor) then
-                local { model | draftKind = kind }
+                local { model | draftKind = kind, relationSelect = RelationSelect.close model.relationSelect }
 
             else
                 local model
@@ -409,8 +418,18 @@ update user selectedLink msg board model =
         Title title ->
             local { model | title = title }
 
-        Link link ->
-            local { model | link = link }
+        RelationSelectMsg pickerMsg ->
+            let
+                ( picker, cmd, selected ) =
+                    RelationSelect.update (relationSpecials model.draftKind ++ relationOptions board model.link) pickerMsg model.relationSelect
+            in
+            ( { model | relationSelect = picker, link = Maybe.withDefault model.link selected }
+            , Cmd.map RelationSelectMsg cmd
+            , Nothing
+            )
+
+        ToggleUnscheduled ->
+            local { model | unscheduledOpen = not model.unscheduledOpen }
 
         Count count ->
             local { model | count = count }
@@ -425,9 +444,10 @@ update user selectedLink msg board model =
             local
                 { model
                     | draftKind = WorkDraft
+                    , relationSelect = RelationSelect.close model.relationSelect
                     , link =
                         if model.editor == ClosedEditor then
-                            selectedLink |> Maybe.map linkValue |> Maybe.withDefault ""
+                            selectedLink |> Maybe.map W.linkId |> Maybe.withDefault ""
 
                         else
                             model.link
@@ -452,20 +472,27 @@ update user selectedLink msg board model =
             local { model | menu = Just { work = work, block = block, selected = firstPending board work block, anchor = anchor } }
 
         CloseOverlay ->
-            let
-                next =
-                    { model | menu = Nothing, error = Nothing, listing = NoListing, scheduling = Nothing }
-            in
-            case model.editor of
-                AtSlot slot _ ->
-                    ( { next | editor = ClosedEditor, title = "", link = "" }, Task.attempt Focused (Browser.Dom.focus (cellId slot)), Nothing )
+            if model.menu /= Nothing then
+                local { model | menu = Nothing }
 
-                _ ->
-                    if model.listing /= NoListing then
-                        ( next, Task.attempt Focused (Browser.Dom.focus (listingTrigger model.listing)), Nothing )
+            else
+                let
+                    next =
+                        { model | error = Nothing, listing = NoListing, scheduling = Nothing }
+                in
+                case model.editor of
+                    AtSlot slot _ ->
+                        ( { next | editor = ClosedEditor, relationSelect = RelationSelect.close model.relationSelect, title = "", link = "" }
+                        , Task.attempt Focused (Browser.Dom.focus (cellId slot))
+                        , Nothing
+                        )
 
-                    else
-                        local next
+                    _ ->
+                        if model.listing /= NoListing then
+                            ( next, Task.attempt Focused (Browser.Dom.focus (listingTrigger model.listing)), Nothing )
+
+                        else
+                            local next
 
         Focused _ ->
             local model
@@ -486,13 +513,16 @@ update user selectedLink msg board model =
 
         ToggleBlocking ->
             if user == UserOne then
-                local { model | blocking = not model.blocking, chosen = Nothing, editor = ClosedEditor, menu = Nothing }
+                local { model | blocking = not model.blocking, chosen = Nothing, editor = ClosedEditor, relationSelect = RelationSelect.close model.relationSelect, menu = Nothing }
 
             else
                 local model
 
         ClickSlot slot anchor ->
-            if model.chosen /= Nothing then
+            if model.menu /= Nothing then
+                local { model | menu = Nothing }
+
+            else if model.chosen /= Nothing then
                 update user selectedLink (Drop slot) board model
 
             else if List.member slot.index (W.blocked (Domain.agenda board) slot.day) then
@@ -506,7 +536,7 @@ update user selectedLink msg board model =
                 update user selectedLink (ToggleSlot slot) board model
 
             else
-                ( { model | editor = AtSlot slot anchor, draftKind = WorkDraft, title = "", link = selectedLink |> Maybe.map linkValue |> Maybe.withDefault "", count = "1", error = Nothing, menu = Nothing }, Task.attempt Focused (Browser.Dom.focus "work-cell-title"), Nothing )
+                ( { model | editor = AtSlot slot anchor, relationSelect = RelationSelect.close model.relationSelect, draftKind = WorkDraft, title = "", link = selectedLink |> Maybe.map W.linkId |> Maybe.withDefault "", count = "1", error = Nothing, menu = Nothing }, Task.attempt Focused (Browser.Dom.focus "work-cell-title"), Nothing )
 
         Save ->
             let
@@ -566,9 +596,15 @@ update user selectedLink msg board model =
                     else
                         ( { model
                             | title = work.title
-                            , link = W.workLink work |> Maybe.map linkValue |> Maybe.withDefault ""
+                            , link = W.workLink work |> Maybe.map W.linkId |> Maybe.withDefault ""
                             , editor = EditWork (refOf work)
-                            , draftKind = if W.isAppointment work then AppointmentDraft else WorkDraft
+                            , relationSelect = RelationSelect.close model.relationSelect
+                            , draftKind =
+                                if W.isAppointment work then
+                                    AppointmentDraft
+
+                                else
+                                    WorkDraft
                             , listing = NoListing
                             , error = Nothing
                             , menu = Nothing
@@ -583,7 +619,7 @@ update user selectedLink msg board model =
         Cancel ->
             let
                 next =
-                    { model | title = "", link = "", editor = ClosedEditor, chosen = Nothing, menu = Nothing, error = Nothing }
+                    { model | title = "", link = "", editor = ClosedEditor, relationSelect = RelationSelect.close model.relationSelect, chosen = Nothing, menu = Nothing, error = Nothing }
             in
             case model.editor of
                 AtSlot slot _ ->
@@ -604,13 +640,13 @@ update user selectedLink msg board model =
                     fail "El trabajo ya no existe."
 
         Choose drag ->
-            ( { model | chosen = Just drag, scheduling = Nothing, blocking = False, editor = ClosedEditor, listing = NoListing, menu = Nothing, moveDate = WorkDate.iso model.day, moveTime = "first" }
+            ( { model | chosen = Just drag, scheduling = Nothing, blocking = False, editor = ClosedEditor, relationSelect = RelationSelect.close model.relationSelect, listing = NoListing, menu = Nothing, moveDate = WorkDate.iso model.day, moveTime = "first" }
             , Task.attempt Focused (Browser.Dom.focus "work-placement")
             , Nothing
             )
 
         StartDrag drag ->
-            local { model | drag = Just drag, blocking = False, editor = ClosedEditor, menu = Nothing }
+            local { model | drag = Just drag, chosen = Nothing, blocking = False, editor = ClosedEditor, relationSelect = RelationSelect.close model.relationSelect, menu = Nothing }
 
         EndDrag ->
             local { model | drag = Nothing }
@@ -809,23 +845,13 @@ placement board drag slot =
             Dict.get id (Domain.works board) |> Maybe.map (\work -> W.Move (refOf work) block slot)
 
 
-linkValue : W.Link -> String
-linkValue link =
-    case link of
-        W.OpportunityLink id ->
-            "o:" ++ id
-
-        W.ProcessLink id ->
-            "p:" ++ id
-
-
 parseLink : String -> Maybe W.Link
 parseLink value =
-    if String.startsWith "o:" value && String.length value > 2 then
-        Just (W.OpportunityLink (String.dropLeft 2 value))
+    if String.startsWith "opportunity:" value && String.length value > 12 then
+        Just (W.OpportunityLink (String.dropLeft 12 value))
 
-    else if String.startsWith "p:" value && String.length value > 2 then
-        Just (W.ProcessLink (String.dropLeft 2 value))
+    else if String.startsWith "process:" value && String.length value > 8 then
+        Just (W.ProcessLink (String.dropLeft 8 value))
 
     else
         Nothing
@@ -921,11 +947,6 @@ finishWork user board id =
                 )
 
 
-newWork : SaveState -> Html Msg
-newWork state =
-    Html.button [ A.type_ "button", A.class "rounded-sm border border-slate-300 px-2 py-0.5 text-xs font-medium hover:bg-slate-50 disabled:opacity-50", A.disabled (state == Saving), E.onClick ToggleEditor ] [ Html.text "Nuevo trabajo" ]
-
-
 listView : SaveState -> User -> Board -> Domain.ActivityFilter -> ItemFilter -> Bool -> Maybe String -> Html Msg
 listView state user board filter itemState focusedCol focusedItem =
     let
@@ -995,7 +1016,10 @@ view state user board selected model =
                 Nothing ->
                     Html.text ""
             , Html.fieldset [ A.disabled busy, A.class "work-fieldset" ]
-                [ editor user board model
+                [ Html.div [ A.class "work-top-panels" ]
+                    [ editor user board model
+                    , unscheduledDrawer busy user board selected model
+                    ]
                 , Html.div [ A.class "work-layout" ]
                     [ Html.div [ A.class "work-calendar" ]
                         [ manualPlacement user board model
@@ -1014,6 +1038,15 @@ view state user board selected model =
                         ]
                     ]
                 , cellEditor user board model
+                , if model.menu /= Nothing then
+                    Html.div
+                        [ A.class "work-menu-backdrop"
+                        , E.stopPropagationOn "click" (Decode.succeed ( CloseOverlay, True ))
+                        ]
+                        []
+
+                  else
+                    Html.text ""
                 ]
             ]
         , Html.fieldset [ A.disabled busy, A.class "work-fieldset" ] [ listModal busy user board selected model ]
@@ -1049,6 +1082,69 @@ editor user board model =
                     _ ->
                         Html.text ""
                 ]
+
+
+unscheduledDrawer : Bool -> User -> Board -> Domain.ActivityFilter -> Model -> Html Msg
+unscheduledDrawer busy user board selected model =
+    let
+        rows =
+            Activity.orderedWorks board
+                |> List.filter (\work -> work.status == W.Open && W.remaining work > 0)
+
+        row work =
+            let
+                remaining =
+                    W.remaining work
+
+                draggable =
+                    not busy
+            in
+            Html.li
+                [ A.classList [ ( "work-list-card work-unscheduled-row", True ), ( "work-unrelated", unrelated selected (W.workLink work) ) ]
+                , A.draggable
+                    (if draggable then
+                        "true"
+
+                     else
+                        "false"
+                    )
+                , E.on "dragstart" (Decode.succeed (StartDrag (WholeWork work.id)))
+                , E.on "dragend" (Decode.succeed EndDrag)
+                , A.title (ActivityUi.activityTip board (Domain.ActivityRef work.id))
+                ]
+                [ Html.strong [] [ Html.text work.title ]
+                , if W.isAppointment work then
+                    Html.span [ A.class "work-unscheduled-badge" ] [ Html.text "Cita" ]
+
+                  else
+                    Html.text ""
+                , Html.span [ A.class "work-muted" ]
+                    [ Html.text
+                        (String.fromInt remaining
+                            ++ (if remaining == 1 then
+                                    " bloque"
+
+                                else
+                                    " bloques"
+                               )
+                        )
+                    ]
+                , if user == UserOne then
+                    icon (Choose (WholeWork work.id)) ("Elegir horario para " ++ work.title) "▦"
+
+                  else
+                    Html.text ""
+                ]
+    in
+    Html.details [ A.class "work-unscheduled", A.property "open" (Encode.bool model.unscheduledOpen) ]
+        [ Html.summary [ A.class "font-semibold", E.preventDefaultOn "click" (Decode.succeed ( ToggleUnscheduled, True )) ]
+            [ Html.text ("Trabajos no agendados (" ++ String.fromInt (List.length rows) ++ ")") ]
+        , if List.isEmpty rows then
+            Html.p [ A.class "work-empty" ] [ Html.text "Todos los trabajos están agendados." ]
+
+          else
+            Html.ul [ A.class "work-unscheduled-list" ] (List.map row rows)
+        ]
 
 
 isCellEditor : DraftMode -> Bool
@@ -1103,7 +1199,7 @@ draftFields user board model =
                     ]
                     []
                 )
-            , field "Oportunidad, responsabilidad o proceso" (linkSelect board model.draftKind model.link Link)
+            , linkSelect board model
             , case model.editor of
                 NewWork ->
                     field "Bloques previstos (30 min cada uno)" (Html.input [ A.type_ "number", A.min "1", A.max "1000", A.value model.count, E.onInput Count ] [])
@@ -1191,23 +1287,54 @@ parentForm model =
         ]
 
 
-linkSelect : Board -> DraftKind -> String -> (String -> Msg) -> Html Msg
-linkSelect board kind value toMsg =
+relationOptions : Board -> String -> List RelationSelect.Option
+relationOptions board value =
+    RelationSelect.optionsFromBoard board (parseLink value |> Maybe.map W.linkId)
+
+
+relationSpecials : DraftKind -> List RelationSelect.Option
+relationSpecials kind =
     let
-        required =
-            kind == WorkDraft
+        create =
+            { value = "new", label = "Crear nueva…", sortKey = "" }
     in
-    Html.select [ A.value value, A.required required, E.onInput toMsg ]
-        (Html.option [ A.value "", A.selected (value == ""), A.disabled required, A.hidden required ]
-            [ Html.text (if required then "Selecciona una relación obligatoria" else "Sin vínculo") ]
-            :: option "new" (value == "new") "Crear nueva…"
-            :: List.map (\snapshot -> option (linkValue snapshot.link) (value == linkValue snapshot.link) (colorLabel snapshot.color ++ " · " ++ snapshot.title)) (links board)
-        )
+    case kind of
+        WorkDraft ->
+            [ create ]
+
+        AppointmentDraft ->
+            [ { value = "", label = "Sin vínculo", sortKey = "" }, create ]
 
 
-windowDays : Model -> Int
-windowDays model =
-    6
+linkSelect : Board -> Model -> Html Msg
+linkSelect board model =
+    let
+        id =
+            if isCellEditor model.editor then
+                "work-cell-relation"
+
+            else
+                "work-draft-relation"
+    in
+    Html.div [ A.class "work-field work-relation-field" ]
+        [ Html.label [ A.for id, A.class "work-muted" ]
+            [ Html.text "Oportunidad, responsabilidad o proceso" ]
+        , RelationSelect.view
+            { id = id
+            , toMsg = RelationSelectMsg
+            , selected = model.link
+            , placeholder = "Selecciona una relación obligatoria"
+            , disabled = False
+            , options = relationOptions board model.link
+            , specialOptions = relationSpecials model.draftKind
+            }
+            model.relationSelect
+        ]
+
+
+windowDays : Int
+windowDays =
+    5
 
 
 cellEditor : User -> Board -> Model -> Html Msg
@@ -1435,9 +1562,7 @@ rowActions user board work =
 historySummary : W.Work -> String
 historySummary work =
     String.fromInt (List.length (W.realized work))
-        ++ " realizados · "
-        ++ String.fromInt (List.length (W.started work))
-        ++ " empezados sin marcar"
+        ++ " realizados"
 
 
 listModal : Bool -> User -> Board -> Domain.ActivityFilter -> Model -> Html Msg
@@ -1670,7 +1795,7 @@ toolbar user model =
                         ]
                         [ Html.text label ]
                 )
-                [ ( Calendar.Week, "Semana · 6 días" ), ( Calendar.Month, "Mes" ) ]
+                [ ( Calendar.Week, "Semana · 5 días" ), ( Calendar.Month, "Mes" ) ]
             )
         ]
 
@@ -1709,7 +1834,7 @@ calendarView user board selected model =
     in
     Calendar.new { period = period, scope = model.scope }
         |> Calendar.with24HourTime
-        |> Calendar.withWindowDays (windowDays model)
+        |> Calendar.withWindowDays windowDays
         |> Calendar.withViewSlot (\date index -> slotView user board selected model data { day = toDay date, index = index })
         |> Calendar.withViewDayOfWeekHeader (dayHeader model)
         |> Calendar.withViewWeekdayHeader (\_ weekday -> Html.div [ A.class "work-weekday" ] [ Html.text (weekdayLabel weekday) ])
@@ -1769,14 +1894,19 @@ gridData board =
                 snapshot kind info =
                     ( slot
                     , HistoryMark
-                        (if W.isAppointment work then { info | color = W.AppointmentColor } else info)
+                        (if W.isAppointment work then
+                            { info | color = W.AppointmentColor }
+
+                         else
+                            info
+                        )
                         work.status
                         kind
                     )
             in
             case block.state of
                 W.Started _ info ->
-                    Just (snapshot StartedMark info)
+                    Just (snapshot RealizedMark info)
 
                 W.Realized _ info ->
                     Just (snapshot RealizedMark info)
@@ -1897,18 +2027,7 @@ menuPosition model =
 
 blockSlot : W.Block -> Maybe W.Slot
 blockSlot block =
-    case block.state of
-        W.Unscheduled ->
-            Nothing
-
-        W.Scheduled slot ->
-            Just slot
-
-        W.Started slot _ ->
-            Just slot
-
-        W.Realized slot _ ->
-            Just slot
+    W.stateSlot block.state
 
 
 
@@ -1945,23 +2064,11 @@ isRealized block =
         W.Realized _ _ ->
             True
 
-        _ ->
-            False
-
-
-isStarted : W.Block -> Bool
-isStarted block =
-    case block.state of
         W.Started _ _ ->
             True
 
         _ ->
             False
-
-
-isHistorical : W.Block -> Bool
-isHistorical block =
-    isRealized block || isStarted block
 
 
 firstPending : Board -> String -> String -> String
@@ -1975,7 +2082,7 @@ firstPending board workId blockId =
             )
         |> Maybe.map
             (\blocks ->
-                List.filter (not << isHistorical) blocks
+                List.filter (not << isRealized) blocks
                     |> List.head
                     |> Maybe.map .id
                     |> Maybe.withDefault (List.head blocks |> Maybe.map .id |> Maybe.withDefault blockId)
@@ -2026,9 +2133,6 @@ blockCard user board selected model work block =
                 ++ (if done then
                         " · Realizado"
 
-                    else if isStarted block then
-                        " · Empezado sin marcar realizado"
-
                     else
                         " · Pendiente"
                    )
@@ -2053,7 +2157,7 @@ blockCard user board selected model work block =
         , A.title label
         , A.attribute "aria-label" label
         , A.draggable
-            (if isHistorical block || work.status /= W.Open then
+            (if isRealized block || work.status /= W.Open then
                 "false"
 
              else
@@ -2096,9 +2200,6 @@ blockCard user board selected model work block =
                     )
                 ]
 
-          else if isStarted block then
-            Html.span [ A.class "work-done-mark", A.attribute "aria-label" "Empezado sin marcar realizado" ] [ Html.text "◷ sin marcar" ]
-
           else
             Html.text ""
         , if last then
@@ -2137,15 +2238,12 @@ blockMenu user model work lastBlock run =
                 |> Maybe.withDefault lastBlock
 
         historical =
-            isHistorical selected
+            isRealized selected
 
         blockLabel block =
             (blockSlot block |> Maybe.map (\slot -> W.slotLabel slot.index) |> Maybe.withDefault "Por agendar")
                 ++ (if isRealized block then
                         " · Realizado"
-
-                    else if isStarted block then
-                        " · Empezado sin marcar realizado"
 
                     else
                         " · Pendiente"
@@ -2156,6 +2254,18 @@ blockMenu user model work lastBlock run =
             (Html.select [ E.onInput MenuBlock ] (List.map (\block -> option block.id (block.id == selected.id) (blockLabel block)) run))
         , if not historical && work.status == W.Open then
             button (Choose (OneBlock work.id selected.id)) "work-link" "Mover bloque"
+
+          else
+            Html.text ""
+        , if work.status == W.Open then
+            button (Edit work.id)
+                "work-link"
+                (if W.isAppointment work then
+                    "Editar cita"
+
+                 else
+                    "Editar trabajo"
+                )
 
           else
             Html.text ""
@@ -2172,9 +2282,6 @@ blockMenu user model work lastBlock run =
             Html.text ""
         , if isRealized selected then
             Html.span [ A.class "work-muted" ] [ Html.text "Bloque realizado" ]
-
-          else if isStarted selected then
-            Html.span [ A.class "work-muted" ] [ Html.text "Bloque empezado sin marcar realizado" ]
 
           else
             Html.text ""
@@ -2249,9 +2356,6 @@ activityDay activity selected model date =
         realizedCount =
             List.filter (\mark -> mark.kind == RealizedMark) marks |> List.length
 
-        startedCount =
-            List.filter (\mark -> mark.kind == StartedMark) marks |> List.length
-
         classes =
             [ W.AppointmentColor, W.VentexOpportunity, W.VentexResponsibility, W.ContractorOpportunity, W.ContractorResponsibility, W.PersonalOpportunity, W.PersonalResponsibility, W.ProcessColor ] |> List.filter (\color -> List.any (\snapshot -> snapshot.color == color) colors)
     in
@@ -2273,11 +2377,6 @@ activityDay activity selected model date =
                 Html.text ""
             , if realizedCount > 0 then
                 Html.span [ A.class "work-done-mark", A.title "Bloques realizados", A.attribute "aria-label" (String.fromInt realizedCount ++ " bloques realizados") ] [ Html.text ("✓" ++ String.fromInt realizedCount) ]
-
-              else
-                Html.text ""
-            , if startedCount > 0 then
-                Html.span [ A.class "work-done-mark", A.title "Bloques empezados sin marcar realizado", A.attribute "aria-label" (String.fromInt startedCount ++ " bloques empezados sin marcar realizado") ] [ Html.text ("◷" ++ String.fromInt startedCount) ]
 
               else
                 Html.text ""

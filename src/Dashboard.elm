@@ -6,7 +6,7 @@ import Browser.Dom
 import Browser.Events
 import DeepWork
 import Dict
-import Domain exposing (ActivityFilter(..), Board, Change, Owner(..), SaveState(..), User)
+import Domain exposing (ActivityFilter(..), Board, Change(..), Owner(..), SaveState(..), Target(..), User)
 import Html exposing (Html)
 import Html.Attributes as A
 import Html.Events as E
@@ -50,12 +50,20 @@ type alias KeyEvent =
     }
 
 
+type alias Toast =
+    { result : Result String String
+    , ticks : Int
+    }
+
+
 type alias Model =
     { opportunities : Opportunities.Model
     , processes : Processes.Model
     , pending : Pending.Model
     , active : Maybe Section
     , message : Maybe (Result String String)
+    , pendingAction : Maybe String
+    , toast : Maybe Toast
     , openSection : Maybe Section
     , deepWork : DeepWork.Model
     , opportunityFilter : ActivityFilter
@@ -79,6 +87,8 @@ type Msg
     | ActivityMsg ActivityUi.Msg
     | KeyDown KeyEvent
     | FocusedDom
+    | ToastTick
+    | DismissToast
 
 
 open : Section -> Msg
@@ -93,6 +103,8 @@ init =
     , pending = Pending.init
     , active = Nothing
     , message = Nothing
+    , pendingAction = Nothing
+    , toast = Nothing
     , openSection = Nothing
     , deepWork = DeepWork.init
     , opportunityFilter = AllActivities
@@ -162,10 +174,19 @@ isLocal msg =
         ActivityMsg (ActivityUi.Focus _) ->
             True
 
+        ActivityMsg (ActivityUi.RelationSelectMsg _) ->
+            True
+
         KeyDown _ ->
             True
 
         FocusedDom ->
+            True
+
+        ToastTick ->
+            True
+
+        DismissToast ->
             True
 
         _ ->
@@ -178,7 +199,13 @@ subscriptions model =
         [ Sub.map ProcessMsg (Processes.subscriptions model.processes)
         , Sub.map PendingMsg (Pending.subscriptions model.pending)
         , Sub.map WorkMsg (DeepWork.subscriptions model.deepWork)
+        , Sub.map ActivityMsg (ActivityUi.subscriptions model.activity)
         , Browser.Events.onKeyDown keyEventDecoder
+        , if model.toast /= Nothing then
+            Time.every 1000 (\_ -> ToastTick)
+
+          else
+            Sub.none
         ]
 
 
@@ -225,18 +252,21 @@ update user msg board model =
     let
         ( updated, cmd, change ) =
             updateRaw user msg board model
+
+        send proposed =
+            ( { updated | pendingAction = Just (changeLabel proposed), message = Just (Ok "Guardando…") }, cmd, Just proposed )
     in
     case change of
         Nothing ->
             ( updated, cmd, Nothing )
 
-        Just (Domain.ConfirmImpact _ _ _) ->
-            ( updated, cmd, change )
+        Just ((ConfirmImpact _ _ _) as proposed) ->
+            send proposed
 
         Just proposed ->
             case model.deepWork.clock of
                 Nothing ->
-                    ( updated, cmd, change )
+                    send proposed
 
                 Just clock ->
                     case BoardStore.preview user (BoardStore.timestamp (Time.millisToPosix clock)) proposed board of
@@ -245,10 +275,10 @@ update user msg board model =
 
                         Ok ( _, impact ) ->
                             if impact == { releases = [], removed = [] } then
-                                ( updated, cmd, change )
+                                send proposed
 
                             else
-                                ( { updated | activity = ActivityUi.review board.revision proposed impact updated.activity }
+                                ( { updated | activity = ActivityUi.review board.revision proposed impact updated.activity, message = Nothing }
                                 , Cmd.batch [ cmd, Task.attempt (\_ -> ActivityMsg ActivityUi.Noop) (Browser.Dom.focus "activity-cancel") ]
                                 , Nothing
                                 )
@@ -268,7 +298,7 @@ updateRaw user msg board model =
 
         ActivityMsg action ->
             let
-                ( activity, change ) =
+                ( activity, cmd, change ) =
                     ActivityUi.update user model.opportunityFilter action board model.activity
 
                 updated =
@@ -283,7 +313,7 @@ updateRaw user msg board model =
                 Task.attempt (\_ -> ActivityMsg ActivityUi.Noop) (Browser.Dom.focus "activity-cancel")
 
               else
-                Cmd.none
+                Cmd.map ActivityMsg cmd
             , change
             )
 
@@ -322,6 +352,24 @@ updateRaw user msg board model =
 
         FocusedDom ->
             ( model, Cmd.none, Nothing )
+
+        ToastTick ->
+            let
+                toast =
+                    model.toast
+                        |> Maybe.andThen
+                            (\current ->
+                                if current.ticks <= 1 then
+                                    Nothing
+
+                                else
+                                    Just { current | ticks = current.ticks - 1 }
+                            )
+            in
+            ( { model | toast = toast }, Cmd.none, Nothing )
+
+        DismissToast ->
+            ( { model | toast = Nothing }, Cmd.none, Nothing )
 
         KeyDown event ->
             handleKey user event board model
@@ -726,23 +774,27 @@ completeFocused user board model =
 
 reconcile : Board -> Model -> Model
 reconcile board model =
-    case model.opportunityFilter of
-        OpportunityFilter id ->
-            if Dict.member id board.opportunities then
-                model
+    let
+        filter =
+            case model.opportunityFilter of
+                OpportunityFilter id ->
+                    if Dict.member id board.opportunities then
+                        model.opportunityFilter
 
-            else
-                { model | opportunityFilter = AllActivities }
+                    else
+                        AllActivities
 
-        ProcessFilter id ->
-            if Dict.member id board.processes then
-                model
+                ProcessFilter id ->
+                    if Dict.member id board.processes then
+                        model.opportunityFilter
 
-            else
-                { model | opportunityFilter = AllActivities }
+                    else
+                        AllActivities
 
-        _ ->
-            model
+                _ ->
+                    model.opportunityFilter
+    in
+    { model | pending = Pending.reconcile board model.pending, opportunityFilter = filter }
 
 
 opensWork : DeepWork.Msg -> Bool
@@ -813,6 +865,219 @@ markActive section change model =
             model
 
 
+changeLabel : Change -> String
+changeLabel change =
+    case change of
+        SaveOpportunity New _ ->
+            "Elemento creado"
+
+        SaveOpportunity (Existing _) _ ->
+            "Elemento actualizado"
+
+        MoveOpportunity _ _ ->
+            "Posición actualizada"
+
+        ValidateOpportunity _ ->
+            "Elemento validado"
+
+        ConfirmOpportunity _ ->
+            "Elemento confirmado"
+
+        RemoveOpportunity _ ->
+            "Elemento descartado"
+
+        RestoreOpportunity _ ->
+            "Elemento reactivado"
+
+        SuggestCompletion _ _ ->
+            "Sugerencia actualizada"
+
+        CompleteOpportunity _ ->
+            "Elemento completado"
+
+        PurgeOpportunity _ ->
+            "Elemento borrado definitivamente"
+
+        BoxOpportunity _ ->
+            "Elemento movido a Box"
+
+        ReactivateOpportunity _ ->
+            "Elemento reactivado desde Box"
+
+        ReactivateOpportunityBox _ ->
+            "Elementos de Box reactivados"
+
+        SavePending target _ _ _ ->
+            pendingSaveLabel target
+
+        SaveLinkedPending target _ _ _ _ ->
+            pendingSaveLabel target
+
+        SaveRelatedPending target _ _ _ _ ->
+            pendingSaveLabel target
+
+        MovePending _ _ ->
+            "Orden de pendientes actualizado"
+
+        TogglePending _ ->
+            "Estado del pendiente actualizado"
+
+        RejectPendingCompletion _ ->
+            "Pendiente devuelto a activos"
+
+        ConfirmPending _ ->
+            "Pendiente confirmado"
+
+        RemovePending _ ->
+            "Pendiente descartado"
+
+        RestorePending _ ->
+            "Pendiente reactivado"
+
+        PurgePending _ ->
+            "Eliminado definitivamente"
+
+        PurgeCompleted _ _ ->
+            "Eliminado definitivamente"
+
+        PurgeSeparator _ ->
+            "Eliminado definitivamente"
+
+        PurgeAllCompleted _ _ ->
+            "Completados eliminados definitivamente"
+
+        BoxPending _ ->
+            "Pendiente movido a Box"
+
+        ReactivatePending _ ->
+            "Pendiente reactivado desde Box"
+
+        ReactivatePendingBox _ ->
+            "Elementos de Box reactivados"
+
+        ReactivateAll _ ->
+            "Elementos de Box reactivados"
+
+        CreateProcess _ ->
+            "Proceso creado"
+
+        CompleteProcess _ ->
+            "Proceso completado"
+
+        PurgeProcess _ ->
+            "Proceso eliminado definitivamente"
+
+        SaveProcessTemplate _ _ ->
+            "Plantilla guardada"
+
+        DeleteProcessTemplate _ ->
+            "Plantilla eliminada"
+
+        SetPendingLink _ _ ->
+            "Relación actualizada"
+
+        SetRequirements _ _ _ ->
+            "Requisitos actualizados"
+
+        ConvertToWork _ _ _ _ ->
+            "Convertido a trabajo"
+
+        ConvertToPending _ _ ->
+            "Convertido a pendiente"
+
+        MoveWork _ _ _ ->
+            "Orden de trabajos actualizado"
+
+        ConfirmImpact _ _ inner ->
+            changeLabel inner
+
+        WorkChange command ->
+            workChangeLabel command
+
+
+pendingSaveLabel : Target -> String
+pendingSaveLabel target =
+    case target of
+        New ->
+            "Pendiente creado"
+
+        Existing _ ->
+            "Pendiente guardado"
+
+
+workChangeLabel : WorkPlan.Command -> String
+workChangeLabel command =
+    case command of
+        WorkPlan.Apply (WorkPlan.Create _) ->
+            "Trabajo creado"
+
+        WorkPlan.Apply (WorkPlan.CreateAt _ _) ->
+            "Trabajo creado"
+
+        WorkPlan.CreateAppointment _ _ ->
+            "Cita creada"
+
+        WorkPlan.Apply (WorkPlan.Update _ _ _) ->
+            "Actividad actualizada"
+
+        WorkPlan.UpdateAppointment _ _ _ ->
+            "Actividad actualizada"
+
+        WorkPlan.Apply (WorkPlan.Schedule _ _) ->
+            "Trabajo agendado"
+
+        WorkPlan.ScheduleNext _ _ ->
+            "Trabajo agendado"
+
+        WorkPlan.Apply (WorkPlan.Move _ _ _) ->
+            "Bloque movido"
+
+        WorkPlan.Apply (WorkPlan.MoveToDate _ _ _) ->
+            "Bloque movido"
+
+        WorkPlan.Apply (WorkPlan.Unschedule _ _) ->
+            "Regresado a Por agendar"
+
+        WorkPlan.Unplan _ ->
+            "Regresado a Por agendar"
+
+        WorkPlan.Apply (WorkPlan.Delete _) ->
+            "Actividad descartada"
+
+        WorkPlan.Realize _ _ ->
+            "Bloque marcado realizado"
+
+        WorkPlan.Finish _ ->
+            "Trabajo terminado"
+
+        WorkPlan.DeleteBlock _ _ ->
+            "Bloque eliminado"
+
+        WorkPlan.Reactivate _ ->
+            "Actividad reactivada"
+
+        WorkPlan.Purge _ ->
+            "Eliminado definitivamente"
+
+        WorkPlan.Extend _ _ ->
+            "Bloque añadido"
+
+        WorkPlan.ConfirmWork _ ->
+            "Cambio de Dot confirmado"
+
+        WorkPlan.SetUnavailable _ _ ->
+            "Disponibilidad actualizada"
+
+        WorkPlan.SetAvailability _ _ _ ->
+            "Disponibilidad actualizada"
+
+        WorkPlan.SetLunch _ _ _ ->
+            "Disponibilidad actualizada"
+
+        _ ->
+            "Agenda actualizada"
+
+
 settle : Result String () -> Model -> Model
 settle result model =
     let
@@ -833,12 +1098,54 @@ settle result model =
                 Nothing ->
                     model
     in
-    { updated | active = Nothing, message = Just (Result.map (\_ -> "Cambio guardado") result) }
+    notice (Result.map (\_ -> Maybe.withDefault "Cambio guardado" model.pendingAction) result)
+        { updated | active = Nothing, pendingAction = Nothing }
 
 
 notice : Result String String -> Model -> Model
 notice message model =
-    { model | message = Just message }
+    { model
+        | toast =
+            Just
+                { result = message
+                , ticks =
+                    case message of
+                        Ok _ ->
+                            4
+
+                        Err _ ->
+                            6
+                }
+        , message = Nothing
+    }
+
+
+toastView : Maybe Toast -> Html Msg
+toastView toast =
+    case toast of
+        Nothing ->
+            Html.text ""
+
+        Just current ->
+            let
+                ( style, role, text ) =
+                    case current.result of
+                        Ok message ->
+                            ( "app-toast-ok", "status", message )
+
+                        Err error ->
+                            ( "app-toast-err", "alert", error )
+            in
+            Html.div [ A.class ("app-toast " ++ style) ]
+                [ Html.p [ A.attribute "role" role ] [ Html.text text ]
+                , Html.button
+                    [ A.type_ "button"
+                    , A.class "app-toast-close"
+                    , A.attribute "aria-label" "Cerrar aviso"
+                    , E.onClick DismissToast
+                    ]
+                    [ Html.text "✕" ]
+                ]
 
 
 view : SaveState -> User -> Board -> Model -> Html Msg
@@ -868,14 +1175,12 @@ view state user board model =
             ]
         ]
         [ case model.message of
-            Just (Err error) ->
-                Html.p [ A.attribute "role" "alert", A.class "rounded-sm border border-red-200 bg-red-50 px-2.5 py-1.5 text-sm text-red-800" ] [ Html.text error ]
-
             Just (Ok message) ->
                 Html.p [ A.attribute "role" "status", A.class "text-xs text-slate-600" ] [ Html.text message ]
 
-            Nothing ->
+            _ ->
                 Html.text ""
+        , toastView model.toast
         , if model.keyPrefix == CtrlCPrefix then
             Html.p [ A.attribute "role" "status", A.class "kbd-minibuffer" ]
                 [ Html.text "C-c — pulsa Ctrl+c otra vez para completar el elemento enfocado, o Esc para cancelar." ]
@@ -989,7 +1294,6 @@ view state user board model =
                 pendingFocusedOwner
                 pendingFocusedItem
                 model.pending
-                (Html.map WorkMsg (DeepWork.newWork (if Pending.isEditing model.pending then Saving else sectionState)))
                 (Html.map WorkMsg (DeepWork.listView sectionState user board activeFilter model.pending.filter middleFocused workFocusedItem))
                 PendingMsg
             )

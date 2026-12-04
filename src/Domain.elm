@@ -307,6 +307,7 @@ type Change
     | RestorePending Ref
     | PurgePending Ref
     | PurgeCompleted Owner Ref
+    | PurgeAllCompleted Owner (List Ref)
     | PurgeSeparator Ref
     | CreateProcess ProcessFields
     | CompleteProcess Ref

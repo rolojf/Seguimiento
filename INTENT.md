@@ -1,103 +1,70 @@
-## Guardar desde la cabecera de «Editar elemento»
+## Selector de relación alfabético, compacto y filtrable por teclado
 
-Al editar una oportunidad o una responsabilidad, añadir un segundo botón «Guardar» junto a «Cerrar» para poder guardar sin desplazarse hasta el pie del formulario. Conservar el botón «Guardar» inferior.
+Al elegir una relación (en Pendientes, Trabajo Profundo o conversión/requisitos), presentar las opciones **ordenadas alfabéticamente por el nombre del proyecto/elemento** y con etiquetas cortas en el orden: **nombre · tipo abreviado (`Op` o `Resp`) · categoría abreviada (`Vtx`, `Cont` o `Pers`)** (y una etiqueta corta equivalente para procesos, p. ej. `Proc`). Por ejemplo: `VentZoltec · Op · Vtx` o `Administración · Resp · Cont`.
 
-En `src/Opportunities.elm`, ajustar `viewPanel` para ofrecer el botón superior solo al editar un elemento existente y `panelFrame` para mostrarlo junto a «Cerrar». Asociar ese botón al formulario de `viewEditor` para que ambos envíen el mismo mensaje `Save` mediante el envío normal del formulario, con las mismas validaciones y el mismo estado «Guardando…».
+Sustituir el `<select>` simple por un desplegable filtrable en Elm puro (conservando las opciones especiales «Sin vínculo» o «Crear nueva…» donde aplique):
 
-## Un solo mapa para oportunidades y responsabilidades en todos los estados
+- Al desplegarlo y escribir letras, filtrar automáticamente las opciones que contengan esas letras **en ese orden** (búsqueda ordenada / subsecuencia, insensible a mayúsculas y acentos).
+- `Esc` borra el texto de filtro escrito y vuelve a mostrar todas las opciones (o cierra si no hay filtro activo).
+- Si queda una opción (o sobre la opción resaltada), `Enter` la selecciona de inmediato.
+- Con las flechas `↑` y `↓` se puede elegir la segunda, tercera u otra coincidencia filtrada y confirmarla con `Enter`.
 
-Usar el mapa de Vigentes en los cuatro estados de «Oportunidades y responsabilidades». Al elegir Vigentes, Box, Descartados o Completados, mostrar los elementos de ese estado en el mismo cuadrante 5×5, con sus coordenadas y desplazamientos guardados. Mantener la misma información, colores, selección, detalle y controles de acomodo que en Vigentes. En los cuatro estados se deben poder combinar los filtros de categoría (Ventex, Contratista, Personal o Todas) y tipo (oportunidades, responsabilidades o ambas).
+Abarca un selector reutilizable en Elm integrado en `src/DeepWork.elm` (`linkSelect`), `src/Pending.elm` y `src/ActivityUi.elm`.
 
-Las acciones del elemento dependen de su estado:
+## Limpieza de «Completados» en Pendientes y notificaciones temporales de acción
 
-- **Box.** Ofrecer «Volver a vigentes» y «Borrar definitivamente» (con los permisos de Rolo, confirmación y validación actual de que no tenga pendientes ni trabajos vinculados sin terminar).
-- **Completados.** Ofrecer «Borrar definitivamente» con los permisos y la confirmación actuales.
-- **Descartados.** Conservar «Volver a vigentes» y «Borrar definitivamente» desde el mismo mapa.
+Mejorar la gestión de la vista «Completados» en `src/Pending.elm` y añadir retroalimentación breve tras acciones en el tablero:
 
-En `src/Opportunities.elm`, unificar la selección de elementos de `view` y `visibleIds` para que el mapa y la navegación por teclado respeten los mismos filtros. Reutilizar `viewMap`, `viewCell`, `viewLabel` y `viewPanel` en lugar de las listas de `viewCompleted`, `viewDiscarded` y `Box.view OpportunityBox`. Adaptar `detailActions` y revisar las restricciones de movimiento en `update`, `startDrag` y `src/BoardStore.elm`: hoy el acomodo está limitado a elementos vigentes. El alcance es la sección de oportunidades y responsabilidades.
+- **Borrar todos los completados con confirmación:** sustituir la acción actual de `purgeLastButton` (`PurgeCompleted`, que hoy solo elimina el registro más antiguo de la columna) por una acción que elimine **todos los completados** de esa columna/filtro únicamente tras mostrar una confirmación explícita.
+- **Borrado rápido por fila:** junto a la casilla/palomita de cada pendiente completado, añadir un botón compacto `✕` para eliminar definitivamente esa línea en un clic.
+- **Quitar el botón «Editar» en Completados:** retirar `editButton` de `completedGroup` (`src/Pending.elm`), ya que no tiene sentido editar pendientes ya completados.
+- **Notificaciones temporales (toast):** al ejecutar una acción (borrar, borrar todos, reactivar, mover a Box, completar, confirmar, guardar, etc.), mostrar durante unos segundos un aviso breve informando la acción realizada y desaparecer automáticamente.
 
-## Etiqueta de «+ Añadir» según el tipo seleccionado
+## Marcar bloques actuales y anteriores como «Realizado» al terminar un trabajo
 
-En la cabecera de «Oportunidades y responsabilidades», actualizar el texto del botón al cambiar el filtro «Tipo».
+Al ejecutar «Terminar trabajo completo» (`WorkPlan.Finish`), cada bloque agendado **actual o anterior** (`not (future context slot)`) debe marcarse directamente como **`Realized`** (conservando su historial), mientras que los bloques **futuros** (`future context slot`) y los `Unscheduled` se eliminan como hoy.
 
-- **Oportunidades** → «+ Añadir oportunidad».
-- **Responsabilidades** → «+ Añadir responsabilidad».
-- **Ambas** → «+ Añadir oportunidad o responsabilidad».
+Retirar del comportamiento y de la interfaz la distinción confusa de «◷ sin marcar» / «Bloque empezado sin marcar realizado» (`Started`): si hubiera bloques legados ya guardados en estado `Started` (en datos locales, respaldos o migración), convertirlos o presentarlos como `Realized` sin perder su horario ni su historial. Abarca `src/WorkPlan.elm`, `src/DeepWork.elm` y, si se simplifica o convierte el estado persistido, `src/Backup.elm` / `src/WorkCodec.elm` y `docs/API_LLM.md`.
 
-Permitir que el botón se ensanche para mostrar la etiqueta completa. En `view` de `src/Opportunities.elm`, usar el filtro `model.kind` para obtener tanto el texto visible como el título del botón (`Attr.title`).
+## Completar pendientes únicamente desde la casilla de verificación
 
-## Categoría «Personal» para oportunidades y responsabilidades
+En la lista de pendientes (`contentView` en `src/Pending.elm`), actualmente el texto del pendiente está envuelto en `Html.label [ A.for ("pending-complete-" ++ item.id) ]`, por lo que hacer clic sobre el texto activa la casilla y completa el pendiente por accidente.
 
-Añadir «Personal» junto a Ventex y Contratista al crear o editar una oportunidad o responsabilidad, también cuando se crea desde Pendientes o Trabajo Profundo. Los elementos personales seguirán las mismas reglas de permisos, vínculos, calificación, acomodo en el mapa y cambios de estado. Al filtrar por Personal, el alta debe ofrecer esa categoría preseleccionada, como ocurre con las otras dos.
+Cambiar ese contenedor de texto a un elemento que no active la casilla (p. ej. `Html.span`, conservando `aria-label` en el `<input type="checkbox">`), de modo que el pendiente **solo** se complete o reabra al hacer clic directamente en su casilla de verificación.
 
-En el filtro de categoría, «Todas» incluirá las tres categorías. El filtro de tipo conservará «Ambas» para ver oportunidades y responsabilidades juntas.
+## Reubicar el control de Box a la derecha con estilo de doble borde
 
-Ampliar `Category` en `src/Domain.elm` y los selectores de `Opportunities`, `Pending` y `DeepWork`. Incluir Personal en la identificación visual de las relaciones del calendario, en las consultas y altas de la API y en la exportación e importación de respaldos. Al migrar el modelo persistido, conservar los registros existentes con sus categorías Ventex o Contratista.
+Actualmente, en `Pending.contentView`, el recuadro de «Mover a Box» / «Reactivar» (`locationButton`) aparece a la izquierda, pegado a la casilla de completar y con una apariencia muy similar.
 
-## Ajustar las leyendas del mapa de oportunidades y responsabilidades
+Mover ese control hacia el lado derecho de la fila en `Pending.activeRow`, junto al botón `R/C`, y darle una apariencia distintiva de **recuadro con doble línea exterior** (legible en modo claro y oscuro) para diferenciarlo claramente de la casilla de completar.
 
-Arriba de los filtros, retirar el título interno «Oportunidades y responsabilidades» y la frase «Más fácil y mayor potencial hacia arriba a la derecha.» de `view` en `src/Opportunities.elm`. El título del acordeón en `src/Dashboard.elm` sigue identificando la sección.
+## Calendario más holgado: mayor separación vertical y vista de 5 días
 
-Debajo de los filtros, quitar de `view` el renglón que muestra el número de elementos y explica los colores de cercanía y el borde punteado.
+Relajar la densidad visual de la vista semanal en Trabajo Profundo (`src/Calendar.elm`, `src/DeepWork.elm`, `src/styles.css`):
 
-Arriba del cuadrante, conservar la leyenda del eje vertical en `viewMap` y añadir «/beneficio» al final para que diga «Beneficio potencial ↑ · 5: mayor potencial/beneficio». Conservar también el número 5 que identifica la primera fila del cuadrante.
+- **Aumentar ~20% la altura/separación vertical** de cada renglón/bloque del calendario (`.work-slot`, `.work-hour`, `.work-block`).
+- **Reducir la vista semanal de 6 días a 5 días** (`offsets = [ -1, 0, 1, 2, 3 ]`: ayer, hoy y 3 días siguientes), actualizando `windowDays` en `src/DeepWork.elm`, `Calendar.viewWeek` en `src/Calendar.elm` y la etiqueta del botón selector («Semana · 5 días»).
 
-Al pie del mapa, retirar de `viewMap` el párrafo completo que comienza con «Selecciona un elemento para filtrar pendientes y resaltar sus trabajos» y termina con «cambia la cercanía en Editar».
+## Añadir «Editar» al menú del triangulito en bloques del calendario
 
-## Retirar «Fuente o enlace (opcional)»
+En `DeepWork.blockMenu` (`src/DeepWork.elm`), incorporar la opción **«Editar trabajo»** (o **«Editar cita»** cuando corresponda) dentro del submenú que se abre con el triángulo derecho de cada bloque en el calendario, disparando la edición existente (`Edit work.id`).
 
-Quitar el campo del formulario compartido para crear y editar oportunidades y responsabilidades (`viewEditor` en `src/Opportunities.elm`). Retirar también el enlace de la vista de detalle (`viewDetail`). Al guardar otros cambios en un elemento existente, conservar cualquier fuente registrada previamente y mantener la compatibilidad con los respaldos y la API.
+## Cerrar el menú del triangulito al hacer clic fuera sin abrir «Nueva actividad»
 
-## Recuperar el signo de admiración al volver a «Por validar»
+Actualmente, cuando el submenú de un bloque (`model.menu`) está abierto en el calendario y se hace clic fuera sobre una celda libre, `ClickSlot` (`src/DeepWork.elm`) cierra el menú pero al mismo tiempo abre inmediatamente el formulario emergente de crear un nuevo trabajo agendado en esa celda.
 
-Al editar una oportunidad o responsabilidad validada, marcar «Por validar» y guardar, el panel derecho vuelve a ofrecer «Validar elemento», pero en el cuadrante falta el botón circular «!». Para Rolo, el botón debe reaparecer al guardar y ejecutar la misma acción que ofrece el panel. Al validar o confirmar el elemento, debe desaparecer y el panel debe indicar «Validado».
+Cambiar ese comportamiento para que, cuando el submenú del bloque esté abierto, un clic fuera de él **solo cierre el submenú** (`CloseOverlay` / `menu = Nothing`) sin disparar la creación de una actividad ni ninguna otra acción sobre la celda clickeada.
 
-En `src/Opportunities.elm`, alinear `confirmControl` con `viewReview`: si hay una revisión pendiente, ofrecer `Confirm`; si la revisión ya está hecha pero `fields.proposed` está activo, ofrecer `Validate`. Hoy el mapa solo comprueba `item.review` y omite ese segundo caso.
+## Formulario de «Nuevo trabajo» en línea dentro de la sección Pendientes
 
-## Mostrar el vínculo en el tooltip de pendientes y trabajos
+Actualmente, al pulsar «Nuevo trabajo» desde la cabecera de la sección Pendientes (`src/Dashboard.elm` / `src/DeepWork.elm`), `opensWork` salta y despliega el formulario en la sección Trabajo Profundo.
 
-Al pasar el cursor sobre un pendiente o un trabajo del tablero, mostrar el tipo y el nombre del elemento vinculado, por ejemplo «Responsabilidad: Administración». Si el vínculo es con un proceso, mostrar su nombre. Para un pendiente sin vínculo, indicar «Sin relación». Cuando haya requisitos sin completar, añadir en otra línea «Bloqueado por: …» con sus títulos, de modo que se vean tanto la relación como el motivo del bloqueo.
+Permitir crear un trabajo directamente **en línea dentro de la sección Pendientes**, reutilizando el mismo estilo de formulario que «Añadir pendiente» en el propio listado, agregando únicamente los campos propios de un trabajo (relación y bloques previstos, además de modalidad si aplica), sin saltar a Trabajo Profundo.
 
-En `src/Pending.elm` (`activeRow`) y `src/DeepWork.elm` (`workCard`), componer el tooltip con la relación y el detalle que ya aporta `ActivityUi.blockedTip`. En `workCard`, determinar el estilo de bloqueo por los requisitos pendientes, independientemente de que el tooltip contenga una relación.
+## Desplegable «Trabajos no agendados» en Trabajo Profundo con arrastre al calendario
 
-## Administración directa de agenda por Dot con aviso «!» y retiro de «Propuestas de Dot»
+En la cabecera superior de Trabajo Profundo (`src/DeepWork.elm`), dividir el área en dos mitades horizontales (en escritorio):
 
-Dot debe poder administrar directamente la agenda de Rolo mediante la API —en lugar de dejar cambios congelados en la lista separada «Propuestas de Dot»— marcando cada cambio reciente con un signo de admiración (`!`) para avisar y permitir su confirmación en el tablero.
-
-Operaciones que Dot debe poder aplicar directamente por API sobre la agenda confirmada (siempre con `revisionEsperada`, ID y versión vigentes, rechazando choques con bloques ocupados, bloqueos o comida, y sin alterar bloques `realizado` o `iniciado`):
-
-- **Convertir pendiente ↔ trabajo:** tomar un pendiente aprobado de Rolo y convertirlo en trabajo (conservando su ID estable, su vínculo si ya lo tenía y los bloques previstos), y convertir un trabajo abierto de vuelta en pendiente de Rolo (conservando ID estable y relación).
-- **Crear y editar trabajos y citas:** crear trabajos (con vínculo obligatorio) y citas (con vínculo opcional `null` o relación existente), con o sin horario inicial, y editar título/relación de trabajos y citas existentes.
-- **Agendar trabajos y citas:** colocar bloques por agendar en un horario específico o en los primeros huecos disponibles.
-- **Mover bloques agendados:** cambiar un bloque de trabajo o cita a otro horario o a otro día (primer hueco libre de esa fecha).
-- **Desagendar:** quitar de la agenda un bloque concreto o todos los bloques pendientes de un trabajo o cita y dejarlo abierto «por agendar».
-- **Borrar trabajos y citas:** marcar como borrado recuperable un trabajo o cita abiertos (conservando historial).
-
-En la interfaz:
-
-- **Retirar definitivamente la sección «Propuestas de Dot»** al pie de Trabajo Profundo (`DeepWork.proposals`).
-- En la sección «Pendientes», mostrar cada actividad creada o modificada por Dot en su propia columna (pendientes de Rolo en la primera columna, trabajos y citas en «Trabajos y citas» y otros responsables en su columna).
-- Mostrar el botón circular **`!`** junto a cada trabajo o cita creado, convertido, editado, agendado, movido o desagendado por Dot, y reflejar también la señal **`!`** en las celdas del calendario afectadas por ese cambio reciente. Al confirmar/dar por visto desde `!`, el aviso desaparece sin duplicar la fila. (Los pendientes simples de Dot conservan su botón `!` en su propia fila).
-- Al migrar desde `agenda.proposals` (si hubiera propuestas legadas en espera como `proposal-11` o `proposal-15`), definir en el plan su limpieza o transición limpia, y retirar la necesidad de mantener el flujo de propuestas separadas.
-
-Abarca `src/WorkPlan.elm` (añadir marca de revisión/aviso en `Work`, permitir comandos directos de `Dot` sobre trabajos y citas con validación de agenda libre, levantando la restricción actual sobre citas), `src/BoardStore.elm` (habilitar `convertToWork` y `convertToPending` para Dot), `src/RPC.elm`, `src/BoardApi.elm`, `src/WorkCodec.elm`, `src/DeepWork.elm`, `src/Pending.elm`, migración Evergreen/respaldos y `docs/API_LLM.md`.
-
-## Permitir que Dot edite registros existentes por la API
-
-Rolo quiere delegar a Dot la edición de responsabilidades, oportunidades, pendientes y trabajos mediante la API. Por ejemplo, si pide cambiar el nombre de la responsabilidad «DavidRefJessica» a «David Jessica», Dot debe poder localizarla, cambiar solo el nombre y comprobar el resultado. La responsabilidad debe conservar su ID y todos los pendientes y trabajos vinculados.
-
-Incorporar la edición de oportunidades, responsabilidades y pendientes al contrato de escritura, junto con la edición directa de trabajos integrada en el flujo de agenda con aviso `!`. En los cuatro casos, usar el ID y la versión consultados, conservar los campos ajenos al encargo y marcar la revisión/aviso correspondiente para Rolo. Documentar en `docs/API_LLM.md` cómo verificar el resultado por lectura.
-
-## Agrandar ligeramente los círculos de agendado en «Trabajos y citas»
-
-Conservar los símbolos actuales de estado de agenda (`●`, `◐`, `○`) en las filas de «Trabajos y citas», pero aumentar ligeramente su tamaño para que se distingan con facilidad a simple vista.
-
-En `src/styles.css`, ajustar `.work-agenda-mark` (usada en `workCard` de `src/DeepWork.elm`) para darle un tamaño de fuente algo mayor manteniendo la alineación compacta de una sola línea.
-
-## Excluir horas ya pasadas en la disponibilidad del día actual de la API
-
-Al consultar `POST /_r/trabajo-profundo` con rango de fechas que incluya el día actual (UTC−06:00), la lista `disponibilidad[].libres` devuelve hoy todos los horarios de `07:00` a `22:30` aunque ya hayan transcurrido. Filtrar en `src/WorkApi.elm` (recibiendo el reloj actual desde el backend/RPC) las celdas ya pasadas del día en curso para que Dot no proponga ni agende en horas vencidas.
-
-## Credenciales API locales separadas para el entorno de desarrollo
-
-Definir un mecanismo seguro y separado de producción para habilitar credenciales API locales (`apiReadKeyHash` / `apiWriteKeyHash`) en el worktree de desarrollo (`seguimiento-dev`) sin modificar ni commitear `src/Env.elm` en Git y sin reutilizar las credenciales de producción en desarrollo.
+- **Mitad izquierda:** el desplegable actual «Nuevo trabajo o cita».
+- **Mitad derecha:** un nuevo desplegable **«Trabajos no agendados»** que liste los trabajos y citas abiertos con bloques pendientes por agendar (`W.remaining work > 0`), mostrando cuántos bloques restan.
+- **Arrastrar al calendario:** habilitar arrastre con el mouse desde cada fila de «Trabajos no agendados» hacia cualquier celda del calendario para agendar el trabajo desde ese horario (reutilizando `StartDrag (WholeWork work.id)` y `Drop slot` existentes en `src/DeepWork.elm`).

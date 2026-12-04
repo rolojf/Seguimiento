@@ -386,9 +386,9 @@ la sugerencia en `false`.
 
 ## Trabajo Profundo: consulta y gestión directa de agenda
 
-El actor sigue siendo Dot y el responsable de todo trabajo o cita es Rolo. Dot administra directamente la agenda confirmada mediante `POST /_r/gestionar-agenda`, validando que no haya empalmes con bloques ocupados, horas bloqueadas o comida y sin alterar bloques `realizado` ni `iniciado`. Cada cambio aplicado por Dot deja `avisoDot: true` (`!` en la fila de «Trabajos y citas» y en la celda del calendario) para que Rolo lo confirme en el tablero. No hay operaciones API para realizar bloques, terminar trabajos, cambiar bloqueos o comida ni confirmar avisos (`!`). Solo Rolo hace esas acciones desde el tablero.
+El actor sigue siendo Dot y el responsable de todo trabajo o cita es Rolo. Dot administra directamente la agenda confirmada mediante `POST /_r/gestionar-agenda`, validando que no haya empalmes con bloques ocupados, horas bloqueadas o comida y sin alterar bloques `realizado`. Cada cambio aplicado por Dot deja `avisoDot: true` (`!` en la fila de «Trabajos y citas» y en la celda del calendario) para que Rolo lo confirme en el tablero. No hay operaciones API para realizar bloques, terminar trabajos, cambiar bloqueos o comida ni confirmar avisos (`!`). Solo Rolo hace esas acciones desde el tablero.
 
-Desde el tablero, Rolo también puede eliminar un bloque concreto (incluso realizado), regresar un trabajo a «Por agendar», reactivar trabajos terminados/borrados o borrarlos definitivamente. Eliminar el último bloque deja el trabajo como borrado recuperable. Desagendar y reactivar conservan los bloques realizados y sus historiales; si no quedan bloques pendientes, añaden uno por agendar. Reactivar exige que la relación siga disponible. Los bloques empezados sin marcar realizado se conservan al terminar un trabajo. El borrado normal del trabajo conserva ambos tipos de historial; el borrado definitivo elimina también ese historial y solo admite trabajos cerrados.
+Desde el tablero, Rolo también puede eliminar un bloque concreto (incluso realizado), regresar un trabajo a «Por agendar», reactivar trabajos terminados/borrados o borrarlos definitivamente. Eliminar el último bloque deja el trabajo como borrado recuperable. Desagendar y reactivar conservan los bloques realizados y sus historiales; si no quedan bloques pendientes, añaden uno por agendar. Reactivar exige que la relación siga disponible. Al terminar un trabajo, los bloques agendados actuales y anteriores pasan a `realizado` con su historial, y los futuros y por agendar se eliminan. El borrado normal del trabajo conserva ese historial; el borrado definitivo elimina también ese historial y solo admite trabajos cerrados.
 
 ### Consulta `POST /_r/trabajo-profundo`
 
@@ -422,13 +422,9 @@ Cada registro contiene `id`, `modalidad` (`trabajo` o `cita`), `titulo`, `relaci
 {"id":"work-demo-block-3","estado":"realizado","horario":{"fecha":"2026-10-28","hora":"09:30"},"historial":{"relacion":{"tipo":"oportunidad","id":"oportunidad-demo-1"},"titulo":"Padre ficticio al realizar","color":"ventex-oportunidad"}}
 ```
 
-```json
-{"id":"work-demo-block-4","estado":"iniciado","horario":{"fecha":"2026-10-28","hora":"10:00"},"historial":{"relacion":{"tipo":"oportunidad","id":"oportunidad-demo-1"},"titulo":"Padre ficticio al terminar","color":"ventex-oportunidad"}}
-```
+Los bloques `iniciado` de respaldos anteriores se interpretan y se devuelven como `realizado`, con el mismo horario e historial.
 
-`iniciado` no significa `realizado`; conserva la celda original y no incrementa el número de bloques realizados.
-
-Una relación es `{"tipo":"oportunidad","id":"…"}` (también para responsabilidades) o `{"tipo":"proceso","id":"…"}`. Un historial y cada elemento de `relaciones` contienen `relacion`, `titulo` y `color`: `ventex-oportunidad`, `ventex-responsabilidad`, `contratista-oportunidad`, `contratista-responsabilidad`, `personal-oportunidad`, `personal-responsabilidad`, `cita` o `proceso`. El historial fija esos datos al realizar el bloque o al conservarlo empezado cuando termina el trabajo. Se conserva en el borrado recuperable del trabajo o del padre; el borrado definitivo del trabajo elimina también ese historial.
+Una relación es `{"tipo":"oportunidad","id":"…"}` (también para responsabilidades) o `{"tipo":"proceso","id":"…"}`. Un historial y cada elemento de `relaciones` contienen `relacion`, `titulo` y `color`: `ventex-oportunidad`, `ventex-responsabilidad`, `contratista-oportunidad`, `contratista-responsabilidad`, `personal-oportunidad`, `personal-responsabilidad`, `cita` o `proceso`. El historial fija esos datos al realizar el bloque o al terminar el trabajo. Se conserva en el borrado recuperable del trabajo o del padre; el borrado definitivo del trabajo elimina también ese historial.
 
 Cada fecha de `disponibilidad` contiene `fecha`, `bloqueados` (lista de horas) y `libres` (lista de horas). Los horarios civiles válidos son `07:00`, `07:30`, …, `22:30`, en la referencia fija UTC−06:00 de Rolo, sin conversión por dispositivo. Comida, bloqueos, bloques confirmados y **las horas ya pasadas del día actual (o fechas pasadas)** en UTC−06:00 se excluyen de `libres`. Sin rango, `disponibilidad` es `[]`.
 
@@ -482,7 +478,7 @@ ubicación, orden, separadores, origen ni IDs de actividad.
 | `editar-pendiente` | `id`, `version` y al menos un campo editable. | `titulo`, `responsable` (`rolo`/`dot`/`otros`), `relacion` (`Link` o `null`). Conserva los campos omitidos y deja `estado.tipo: "pendiente-aprobacion"` (`!`) para Rolo. |
 | `completar-pendiente` | `id`: string no vacío ni solo espacios (coincidencia exacta, sin recortar); `version`: entero ≥ 0 del registro consultado. | Ninguno. |
 | `convertir-a-trabajo` | `id`, `version` (pendiente aprobado de Rolo), `relacion` (`Link`), `bloquesPrevistos` (entero 1–1000). | Ninguno. Conserva `id` estable y deja `avisoDot: true` (`!`). |
-| `convertir-a-pendiente` | `id`, `version` (trabajo abierto sin bloques iniciados ni realizados). | Ninguno. Conserva `id` estable y relación; deja `estado.tipo: "pendiente-aprobacion"` (`!`). |
+| `convertir-a-pendiente` | `id`, `version` (trabajo abierto sin bloques realizados). | Ninguno. Conserva `id` estable y relación; deja `estado.tipo: "pendiente-aprobacion"` (`!`). |
 | `crear-proceso` | `cliente`: string; `plantillaId` (ID de plantilla existente) o `tipo` (`nueva-oti` / `entregas` / ID de plantilla); `fechaInicio`: string de fecha real `AAAA-MM-DD`. | `contexto`: string, `""`. Genera automáticamente los pendientes vinculados de la plantilla (con flujo normal de aprobación y requisitos previos). |
 | `crear-oportunidad` | `titulo`: string; `categoria`: `ventex`, `contratista` o `personal`; `tipo`: `oportunidad` o `responsabilidad`; `facilidad`, `cercania`, `potencial`: enteros de 1 a 5. | `notas`, `fuente`: strings, `""`; `propuesta`: booleano, `true` (al crear como Dot se registra siempre por validar). |
 | `editar-oportunidad` | `id`, `version` y al menos un campo editable. | `titulo`, `categoria`, `tipo`, `facilidad`, `cercania`, `potencial`, `notas`, `fuente`. Conserva `id`, vínculos y campos omitidos; marca `revision: {"estado":"pendiente","usuario":"rolo"}` (`!`). |

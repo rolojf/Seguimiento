@@ -366,6 +366,9 @@ changeBoard actor now change board =
         PurgeCompleted owner reference ->
             purgeCompleted owner reference board
 
+        PurgeAllCompleted owner references ->
+            purgeAllCompleted owner references board
+
         PurgeSeparator reference ->
             purgeSeparator reference board
 
@@ -1064,12 +1067,21 @@ purgeCompleted owner reference board =
                 if item.fields.owner /= owner || not (pendingIsComplete item.fields.content) then
                     Err "El pendiente no pertenece a los completados de este responsable."
 
-                else if (completedPending owner board |> List.reverse |> List.head |> Maybe.map .id) /= Just item.id then
-                    Err "Solo se puede borrar el último pendiente de la lista de completados actual."
-
                 else
                     Ok (removePendingItem item board)
             )
+
+
+purgeAllCompleted : Owner -> List Ref -> Board -> Result String Board
+purgeAllCompleted owner references board =
+    if List.isEmpty references then
+        Err "No hay completados para borrar."
+
+    else
+        List.foldl
+            (\reference result -> Result.andThen (purgeCompleted owner reference) result)
+            (Ok board)
+            references
 
 
 purgeSeparator : Ref -> Board -> Result String Board
