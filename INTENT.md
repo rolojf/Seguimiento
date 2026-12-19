@@ -1,70 +1,85 @@
-## Selector de relación alfabético, compacto y filtrable por teclado
+## Unificar Pendientes con el calendario y columna horaria de pendientes de hoy
 
-Al elegir una relación (en Pendientes, Trabajo Profundo o conversión/requisitos), presentar las opciones **ordenadas alfabéticamente por el nombre del proyecto/elemento** y con etiquetas cortas en el orden: **nombre · tipo abreviado (`Op` o `Resp`) · categoría abreviada (`Vtx`, `Cont` o `Pers`)** (y una etiqueta corta equivalente para procesos, p. ej. `Proc`). Por ejemplo: `VentZoltec · Op · Vtx` o `Administración · Resp · Cont`.
+Eliminar la sección separada de **Pendientes** del acordeón (`src/Dashboard.elm`) y llevar su gestión directamente a la vista principal del calendario (`src/DeepWork.elm`, `src/Calendar.elm`, `src/Pending.elm`, `src/styles.css`) para trabajar bloques y pendientes cortos en una misma pantalla:
 
-Sustituir el `<select>` simple por un desplegable filtrable en Elm puro (conservando las opciones especiales «Sin vínculo» o «Crear nueva…» donde aplique):
+- **Distribución en escritorio:**
+  - **Panel lateral izquierdo de Pendientes**, pegado al calendario, con selector superior de responsable (**Rolo | Dot | Otros**) y filtros compactos de estado (**Activos | Box | Completados | Descartados**). Conservar ahí los controles actuales (`+ Pendiente`, `+ Separador`, `R/C` para requisitos y conversión a trabajo, botón de Box, edición, borrado y reordenamiento). Los trabajos y citas siguen gestionándose en el calendario, en «Trabajos no agendados» y en el modal de listado completo, sin duplicar la antigua columna central.
+  - **Calendario semanal de 4 días** (`hoy`, `mañana`, `+2`, `+3`) con una **columna vertical de pendientes de hoy** pegada a `hoy`.
+- **Columna de pendientes únicamente en «Hoy»:**
+  - Mostrar esta columna únicamente para el día actual (`hoy`, sin replicarla en días pasados al navegar con `<`).
+  - Dividirla por **bloques de 1 hora** alineados con la cuadrícula horaria del calendario, permitiendo visualizar **hasta 4 pendientes por hora** (creciendo la fila de esa hora cuando haya 3 o 4 elementos, sin perder la alineación horaria entre columnas).
+  - Permitir **arrastrar pendientes** desde el panel izquierdo hacia una hora de la columna de hoy para indicar qué sigue por trabajar (y poder quitarlos o moverlos de hora).
+- **Una sola forma de completar (registrando en hoy):**
+  - Palomear un pendiente siempre lo marca completado y lo deja anotado en la columna de pendientes de hoy como registro del día: si ya estaba colocado en una hora de la columna de hoy permanece ahí marcado; si se palomea directamente desde el panel izquierdo, se registra automáticamente en la **hora actual** de hoy.
+- **Cambio de día:**
+  - Al iniciar un nuevo día, los pendientes arrastrados a una hora del día anterior que no se completaron regresan automáticamente al listado general de pendientes activos (sin quedarse fijos en una hora del día nuevo), y los completados del día anterior salen de la columna de hoy conservándose en el filtro «Completados».
 
-- Al desplegarlo y escribir letras, filtrar automáticamente las opciones que contengan esas letras **en ese orden** (búsqueda ordenada / subsecuencia, insensible a mayúsculas y acentos).
-- `Esc` borra el texto de filtro escrito y vuelve a mostrar todas las opciones (o cierra si no hay filtro activo).
-- Si queda una opción (o sobre la opción resaltada), `Enter` la selecciona de inmediato.
-- Con las flechas `↑` y `↓` se puede elegir la segunda, tercera u otra coincidencia filtrada y confirmarla con `Enter`.
+## Conversión por arrastre entre Pendientes y «Trabajos no agendados»
 
-Abarca un selector reutilizable en Elm integrado en `src/DeepWork.elm` (`linkSelect`), `src/Pending.elm` y `src/ActivityUi.elm`.
+Permitir convertir actividades por arrastre en ambos sentidos directamente desde la vista unificada (`src/DeepWork.elm`, `src/Pending.elm`, `src/ActivityUi.elm`, `src/BoardStore.elm`), conservando `R/C` como alternativa sin arrastre:
 
-## Limpieza de «Completados» en Pendientes y notificaciones temporales de acción
+- **Pendiente → Trabajo:** al arrastrar un pendiente (desde el panel izquierdo o la columna de hoy) y soltarlo sobre el área de **«Trabajos no agendados»** —incluso cuando el desplegable esté cerrado—, si el pendiente **ya tiene relación** convertirlo de inmediato en trabajo no agendado con **1 bloque previsto** (conservando su ID estable, título, relación y requisitos); si **no tiene relación**, abrir el diálogo de conversión existente para seleccionar la relación obligatoria antes de guardar.
+- **Trabajo → Pendiente:** al arrastrar un trabajo desde **«Trabajos no agendados»** y soltarlo sobre el panel izquierdo de **Pendientes**, convertirlo de vuelta en pendiente de Rolo conservando su ID estable, relación y requisitos (siempre que no tenga bloques realizados, y aplicando las reglas y confirmaciones existentes si tuviera bloques agendados).
 
-Mejorar la gestión de la vista «Completados» en `src/Pending.elm` y añadir retroalimentación breve tras acciones en el tablero:
+## Filtrado rápido desde Oportunidades y cancelación con `Escape`
 
-- **Borrar todos los completados con confirmación:** sustituir la acción actual de `purgeLastButton` (`PurgeCompleted`, que hoy solo elimina el registro más antiguo de la columna) por una acción que elimine **todos los completados** de esa columna/filtro únicamente tras mostrar una confirmación explícita.
-- **Borrado rápido por fila:** junto a la casilla/palomita de cada pendiente completado, añadir un botón compacto `✕` para eliminar definitivamente esa línea en un clic.
-- **Quitar el botón «Editar» en Completados:** retirar `editButton` de `completedGroup` (`src/Pending.elm`), ya que no tiene sentido editar pendientes ya completados.
-- **Notificaciones temporales (toast):** al ejecutar una acción (borrar, borrar todos, reactivar, mover a Box, completar, confirmar, guardar, etc.), mostrar durante unos segundos un aviso breve informando la acción realizada y desaparecer automáticamente.
+Agilizar el salto desde el mapa de Oportunidades y responsabilidades hacia Trabajo Profundo (`src/Opportunities.elm`, `src/Dashboard.elm`):
 
-## Marcar bloques actuales y anteriores como «Realizado» al terminar un trabajo
+- **Clic simple:** al hacer clic en una tarjeta del mapa de Oportunidades y responsabilidades, activar el filtro por ese elemento, cerrar automáticamente esa sección y abrir la sección de Trabajo Profundo.
+- **Doble clic:** al hacer doble clic sobre una tarjeta del mapa, abrir el panel lateral de **Detalle** sin cerrar la sección (para revisar notas, editar, mover a Box, completar o descartar).
+- **Cancelar filtro con `Escape`:** cuando haya un filtro activo y no se esté editando ni llenando formularios, ni haya menús emergentes o modales abiertos, presionar `Esc` cancela el filtro activo.
 
-Al ejecutar «Terminar trabajo completo» (`WorkPlan.Finish`), cada bloque agendado **actual o anterior** (`not (future context slot)`) debe marcarse directamente como **`Realized`** (conservando su historial), mientras que los bloques **futuros** (`future context slot`) y los `Unscheduled` se eliminan como hoy.
+## Ajustes en el Detalle y etiquetas de Oportunidades y Responsabilidades
 
-Retirar del comportamiento y de la interfaz la distinción confusa de «◷ sin marcar» / «Bloque empezado sin marcar realizado» (`Started`): si hubiera bloques legados ya guardados en estado `Started` (en datos locales, respaldos o migración), convertirlos o presentarlos como `Realized` sin perder su horario ni su historial. Abarca `src/WorkPlan.elm`, `src/DeepWork.elm` y, si se simplifica o convierte el estado persistido, `src/Backup.elm` / `src/WorkCodec.elm` y `docs/API_LLM.md`.
+Mejorar la claridad visual y terminología en `src/Opportunities.elm`:
 
-## Completar pendientes únicamente desde la casilla de verificación
+- **Tres botones con recuadro en Detalle:** cambiar la acción «Descartar» (actualmente una liga roja subrayada) por un botón con recuadro coherente con los dos botones contiguos («Mover a Box» y «Completar»).
+- **Renombrar «Cercanía» a «Caliente»:** sustituir la etiqueta visible «Cercanía» por «Caliente» en editor, detalle y descripciones de la interfaz (conservando la clave JSON `cercania` en la API para compatibilidad con Dot).
 
-En la lista de pendientes (`contentView` en `src/Pending.elm`), actualmente el texto del pendiente está envuelto en `Html.label [ A.for ("pending-complete-" ++ item.id) ]`, por lo que hacer clic sobre el texto activa la casilla y completa el pendiente por accidente.
+## Cabecera de Trabajo Profundo con tres columnas y «Trabajos rezagados»
 
-Cambiar ese contenedor de texto a un elemento que no active la casilla (p. ej. `Html.span`, conservando `aria-label` en el `<input type="checkbox">`), de modo que el pendiente **solo** se complete o reabra al hacer clic directamente en su casilla de verificación.
+Ampliar la cabecera superior de Trabajo Profundo (`src/DeepWork.elm`, `src/styles.css`) de dos a tres columnas en escritorio:
 
-## Reubicar el control de Box a la derecha con estilo de doble borde
+1. **«Nuevo trabajo o cita»** (que cambia a edición al seleccionar un trabajo/cita).
+2. **«Trabajos no agendados»**.
+3. **«Trabajos rezagados»** (nueva columna): lista los trabajos y citas abiertos que tienen bloques agendados de **ayer o antes** sin completar ni marcar realizados. Al hacer clic en un elemento de esta lista, la agenda salta automáticamente al día del bloque rezagado más antiguo de ese trabajo y deja preseleccionado ese bloque en el calendario.
 
-Actualmente, en `Pending.contentView`, el recuadro de «Mover a Box» / «Reactivar» (`locationButton`) aparece a la izquierda, pegado a la casilla de completar y con una apariencia muy similar.
+## Edición y acciones rápidas al hacer clic en «Trabajos no agendados»
 
-Mover ese control hacia el lado derecho de la fila en `Pending.activeRow`, junto al botón `R/C`, y darle una apariencia distintiva de **recuadro con doble línea exterior** (legible en modo claro y oscuro) para diferenciarlo claramente de la casilla de completar.
+En la columna «Trabajos no agendados» (`src/DeepWork.elm`, `src/BoardStore.elm`):
 
-## Calendario más holgado: mayor separación vertical y vista de 5 días
+- Mantener el **arrastre hacia el calendario** para agendar bloques en un horario.
+- Al hacer **clic simple** sobre un trabajo no agendado, cargarlo en la columna izquierda («Nuevo trabajo o cita» / «Editar trabajo») permitiendo editarlo y cambiar su estado: **Completar**, **Mandar a Box** y **Descartar**.
 
-Relajar la densidad visual de la vista semanal en Trabajo Profundo (`src/Calendar.elm`, `src/DeepWork.elm`, `src/styles.css`):
+## Box para trabajos y reglas de bloques realizados
 
-- **Aumentar ~20% la altura/separación vertical** de cada renglón/bloque del calendario (`.work-slot`, `.work-hour`, `.work-block`).
-- **Reducir la vista semanal de 6 días a 5 días** (`offsets = [ -1, 0, 1, 2, 3 ]`: ayer, hoy y 3 días siguientes), actualizando `windowDays` en `src/DeepWork.elm`, `Calendar.viewWeek` en `src/Calendar.elm` y la etiqueta del botón selector («Semana · 5 días»).
+Extender el soporte de Box a trabajos y precisar las reglas cuando un trabajo ya tiene bloques realizados (`src/BoardStore.elm`, `src/WorkPlan.elm`, `src/DeepWork.elm`, `src/Pending.elm`, `src/ActivityUi.elm`):
 
-## Añadir «Editar» al menú del triangulito en bloques del calendario
+- **Mandar trabajos a Box:** los trabajos abiertos pueden enviarse a Box (además de oportunidades, responsabilidades y pendientes) para postergar la decisión de continuarlos. Si el trabajo ya tenía bloques realizados, esos bloques se conservan intactos en el calendario/historial y se liberan los bloques futuros que tuviera agendados. Los trabajos en Box se muestran y reactivan dentro del filtro **`Box` del panel lateral izquierdo** (junto con los pendientes en Box, identificados como trabajo); al salir de Box, el trabajo reaparece en **«Trabajos no agendados»** (conservando sus bloques realizados intactos).
+- **No convertir a pendiente si tiene bloques realizados:** un trabajo que ya tenga al menos un bloque realizado no puede convertirse en pendiente (regla aplicada a todos los usuarios en backend, `R/C`, arrastre y API).
+- **Bloques realizados y «Trabajos no agendados»:** un trabajo abierto puede tener bloques ya realizados (que permanecen fijos en sus fechas del calendario) y seguir apareciendo en «Trabajos no agendados» cuando aún requiere más bloques por trabajar sin fecha definida (incluyendo al regresar de Box).
 
-En `DeepWork.blockMenu` (`src/DeepWork.elm`), incorporar la opción **«Editar trabajo»** (o **«Editar cita»** cuando corresponda) dentro del submenú que se abre con el triángulo derecho de cada bloque en el calendario, disparando la edición existente (`Edit work.id`).
+## Datos completos al crear una oportunidad o responsabilidad desde un trabajo o pendiente
 
-## Cerrar el menú del triangulito al hacer clic fuera sin abrir «Nueva actividad»
+Al elegir «Crear nueva…» en el selector de relación al crear un trabajo o un pendiente (`src/DeepWork.elm`, `src/Pending.elm`), incorporar los campos adicionales que hoy solo existen en el editor de Oportunidades (`src/Opportunities.elm`): **Facilidad (1–5)**, **Caliente (1–5)**, **Potencial (1–5)**, **Por validar** y **Notas (opcional)**, manteniendo valores por defecto sensatos para no frenar el alta rápida.
 
-Actualmente, cuando el submenú de un bloque (`model.menu`) está abierto en el calendario y se hace clic fuera sobre una celda libre, `ClickSlot` (`src/DeepWork.elm`) cierra el menú pero al mismo tiempo abre inmediatamente el formulario emergente de crear un nuevo trabajo agendado en esa celda.
+## Purga de pendientes completados con más de un mes
 
-Cambiar ese comportamiento para que, cuando el submenú del bloque esté abierto, un clic fuera de él **solo cierre el submenú** (`CloseOverlay` / `menu = Nothing`) sin disparar la creación de una actividad ni ninguna otra acción sobre la celda clickeada.
+En la vista de pendientes completados (`src/Pending.elm`, `src/BoardStore.elm`), añadir un botón (con confirmación) que borre automáticamente todos los pendientes completados hace más de un mes (más de 30 días), sin afectar los completados recientes ni los bloques realizados de trabajos.
 
-## Formulario de «Nuevo trabajo» en línea dentro de la sección Pendientes
+## Corrección del completado de pendientes y completado de trabajos/citas por API
 
-Actualmente, al pulsar «Nuevo trabajo» desde la cabecera de la sección Pendientes (`src/Dashboard.elm` / `src/DeepWork.elm`), `opensWork` salta y despliega el formulario en la sección Trabajo Profundo.
+- **Corregir `POST /_r/completar-pendiente`:** corregir el fallo confirmado (`src/BoardApi.elm`, `src/BoardStore.elm`), donde actualmente la solicitud devuelve HTTP `202` pero el estatus del pendiente no cambia porque `saveExistingPending` pasa primero por `editPendingFields` (que regresa el pendiente a `AwaitingApproval UserOne` cuando actúa Dot) y luego `applyCompletionEdit` rechaza completarlo por no estar aprobado, descartándose el error en silencio.
+- **Completar trabajos y citas desde la API:** habilitar que Dot pueda completar/terminar un trabajo o cita abierto mediante la API (`src/WorkPlan.elm`, `src/BoardApi.elm`, `src/DeepWork.elm`, `docs/API_LLM.md`, `docs/DOT_INSTRUCTIVO.md`), conservando el historial de bloques realizados y dejando el trabajo/cita completado marcado con aviso **`!`** en Completados para confirmación de Rolo.
 
-Permitir crear un trabajo directamente **en línea dentro de la sección Pendientes**, reutilizando el mismo estilo de formulario que «Añadir pendiente» en el propio listado, agregando únicamente los campos propios de un trabajo (relación y bloques previstos, además de modalidad si aplica), sin saltar a Trabajo Profundo.
+## Posicionamiento y gestión completa de separadores por API
 
-## Desplegable «Trabajos no agendados» en Trabajo Profundo con arrastre al calendario
+Ampliar la API HTTP de pendientes (`src/BoardApi.elm`, `src/RPC.elm`, `src/BoardStore.elm`, `docs/API_LLM.md`, `docs/DOT_INSTRUCTIVO.md`) para que Dot pueda ordenar la lista y administrar separadores:
 
-En la cabecera superior de Trabajo Profundo (`src/DeepWork.elm`), dividir el área en dos mitades horizontales (en escritorio):
+- **Lectura con separadores:** exponer los separadores en `POST /_r/pendientes` (identificados con `tipo: "separador"`, su `id`, `version`, `titulo`, `responsable` y `posicion`) y exponer la revisión de orden vigente (`revisionOrden`).
+- **Mover posiciones:** permitir a Dot mover un pendiente activo o un separador a una posición objetivo dentro de su columna.
+- **CRUD de separadores:** permitir a Dot crear, editar y borrar separadores mediante la API (siempre con `revisionEsperada` y control de versión).
 
-- **Mitad izquierda:** el desplegable actual «Nuevo trabajo o cita».
-- **Mitad derecha:** un nuevo desplegable **«Trabajos no agendados»** que liste los trabajos y citas abiertos con bloques pendientes por agendar (`W.remaining work > 0`), mostrando cuántos bloques restan.
-- **Arrastrar al calendario:** habilitar arrastre con el mouse desde cada fila de «Trabajos no agendados» hacia cualquier celda del calendario para agendar el trabajo desde ese horario (reutilizando `StartDrag (WholeWork work.id)` y `Drop slot` existentes en `src/DeepWork.elm`).
+## Enviar y reactivar registros en Box por API
+
+Permitir que Dot, mediante la API HTTP (`src/BoardApi.elm`, `src/RPC.elm`, `src/BoardStore.elm`, `docs/API_LLM.md`, `docs/DOT_INSTRUCTIVO.md`), pueda **mover a Box** y **reactivar desde Box** pendientes, trabajos, oportunidades y responsabilidades (con `revisionEsperada`, `id` y `version` vigentes, aplicando las reglas del dominio; al enviar trabajos a Box se conservan los bloques realizados y se liberan los bloques futuros, y al reactivarlos reaparecen en «Trabajos no agendados»).
