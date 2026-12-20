@@ -180,6 +180,7 @@ work value =
         , ( "relacion", W.workLink value |> Maybe.map link |> Maybe.withDefault E.null )
         , ( "version", E.int value.version )
         , ( "estado", E.string (statusName value.status) )
+        , ( "ubicacion", E.string (if value.inBox then "box" else "tablero") )
         , ( "avisoDot", E.bool (value.notice == W.DotChanged) )
         , ( "bloques", E.list block value.blocks )
         , ( "porAgendar", E.int (W.remaining value) )
@@ -201,7 +202,7 @@ statusName value =
 
 workDecoder : Decoder W.Work
 workDecoder =
-    D.map6 (\id title relation status blocks version -> W.Work id title relation status blocks version W.Clear)
+    D.map6 (\id title relation status blocks version -> W.Work id title relation status blocks version W.Clear False)
         (D.field "id" identifier)
         (D.field "titulo" identifier)
         (D.field "relacion" (D.map W.WorkRelation linkDecoder))
@@ -405,6 +406,9 @@ operationDecoder =
 
                     "borrar" ->
                         withRef [] <| D.map (W.OpEdit << W.Delete) refDecoder
+
+                    "terminar" ->
+                        withRef [] <| D.map W.OpFinish refDecoder
 
                     _ ->
                         D.fail "Operación de agenda no permitida."

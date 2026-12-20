@@ -11,7 +11,21 @@ import WorkPlan as W
 
 
 type alias Query =
-    { id : Maybe String, modality : Maybe String, start : Maybe WorkDate.Day, end : Maybe WorkDate.Day, state : String, offset : Int, limit : Int, revision : Maybe Int }
+    { id : Maybe String
+    , modality : Maybe String
+    , start : Maybe WorkDate.Day
+    , end : Maybe WorkDate.Day
+    , state : String
+    , location : String
+    , offset : Int
+    , limit : Int
+    , revision : Maybe Int
+    }
+
+
+andMap : D.Decoder a -> D.Decoder (a -> b) -> D.Decoder b
+andMap =
+    D.map2 (|>)
 
 
 decoder : D.Decoder Query
@@ -19,16 +33,17 @@ decoder =
     D.keyValuePairs D.value
         |> D.andThen
             (\fields ->
-                if List.all (\( key, _ ) -> List.member key [ "id", "modalidad", "desde", "hasta", "estado", "desplazamiento", "limite", "revision" ]) fields then
-                    D.map8 Query
-                        (optional "id" Nothing (D.map Just D.string))
-                        (optional "modalidad" Nothing (D.map Just D.string))
-                        (optional "desde" Nothing (D.map Just WorkCodec.day))
-                        (optional "hasta" Nothing (D.map Just WorkCodec.day))
-                        (optional "estado" "abiertos" D.string)
-                        (optional "desplazamiento" 0 D.int)
-                        (optional "limite" 50 D.int)
-                        (optional "revision" Nothing (D.map Just D.int))
+                if List.all (\( key, _ ) -> List.member key [ "id", "modalidad", "desde", "hasta", "estado", "ubicacion", "desplazamiento", "limite", "revision" ]) fields then
+                    D.succeed Query
+                        |> andMap (optional "id" Nothing (D.map Just D.string))
+                        |> andMap (optional "modalidad" Nothing (D.map Just D.string))
+                        |> andMap (optional "desde" Nothing (D.map Just WorkCodec.day))
+                        |> andMap (optional "hasta" Nothing (D.map Just WorkCodec.day))
+                        |> andMap (optional "estado" "abiertos" D.string)
+                        |> andMap (optional "ubicacion" "tablero" D.string)
+                        |> andMap (optional "desplazamiento" 0 D.int)
+                        |> andMap (optional "limite" 50 D.int)
+                        |> andMap (optional "revision" Nothing (D.map Just D.int))
 
                 else
                     D.fail "Campos de consulta desconocidos."
@@ -52,6 +67,9 @@ run : Maybe Int -> Query -> Domain.Board -> Result String E.Value
 run clock query board =
     if not (List.member query.modality [ Nothing, Just "trabajo", Just "cita" ]) then
         Err "Modalidad inválida; usa trabajo o cita."
+
+    else if not (List.member query.location [ "tablero", "box", "todas" ]) then
+        Err "Ubicación inválida; usa tablero, box o todas."
 
     else if query.offset < 0 || query.limit < 1 || query.limit > 200 || not (List.member query.state [ "abiertos", "terminados", "borrados", "todos" ]) then
         Err "Filtros de trabajo inválidos."
@@ -88,6 +106,16 @@ run clock query board =
 
                                                     "borrados" ->
                                                         item.status == W.Deleted
+
+                                                    _ ->
+                                                        True
+                                               )
+                                            && (case query.location of
+                                                    "tablero" ->
+                                                        not item.inBox
+
+                                                    "box" ->
+                                                        item.inBox
 
                                                     _ ->
                                                         True
@@ -179,5 +207,5 @@ availability clock model day =
     E.object
         [ ( "fecha", E.string (WorkDate.iso day) )
         , ( "bloqueados", E.list (W.slotLabel >> E.string) (W.blocked model day) )
-        , ( "libres", E.list (W.slotLabel >> E.string) (List.range 0 31 |> List.filter free) )
+        , ( "libres", E.list (W.slotLabel >> E.string) (List.range 1 30 |> List.filter free) )
         ]

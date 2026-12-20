@@ -14,23 +14,31 @@ import Json.Decode as Decode
 import Json.Encode as Encode
 import Opportunities
 import Pending
+import Process
 import Processes
 import Task
 import Time
+import WorkDate
 import WorkPlan
 
 
 type Section
     = MapSection
     | ProcessSection
-    | PendingSection
     | WorkSection
 
 
-type PendingColumn
-    = LeftCol
-    | MiddleCol
-    | RightCol
+type ActiveTarget
+    = ActiveMap
+    | ActiveProcess
+    | ActivePending
+    | ActiveWork
+
+
+type CrossDrag
+    = NoCrossDrag
+    | DragPending Domain.Ref (Maybe WorkPlan.Link)
+    | DragWork Domain.Ref Bool
 
 
 type KeyPrefix
@@ -60,7 +68,7 @@ type alias Model =
     { opportunities : Opportunities.Model
     , processes : Processes.Model
     , pending : Pending.Model
-    , active : Maybe Section
+    , active : Maybe ActiveTarget
     , message : Maybe (Result String String)
     , pendingAction : Maybe String
     , toast : Maybe Toast
@@ -69,9 +77,11 @@ type alias Model =
     , opportunityFilter : ActivityFilter
     , activity : ActivityUi.Model
     , focusedSection : Section
-    , pendingColumn : PendingColumn
     , focusedItem : Maybe String
     , keyPrefix : KeyPrefix
+    , crossDrag : CrossDrag
+    , pendingJump : Maybe ( Int, String )
+    , jumpSeq : Int
     }
 
 
@@ -89,6 +99,17 @@ type Msg
     | FocusedDom
     | ToastTick
     | DismissToast
+    | DragPendingStart Domain.Ref (Maybe WorkPlan.Link)
+    | DragPendingFromTodayStart Domain.Ref (Maybe WorkPlan.Link)
+    | DragWorkStart Domain.Ref Bool
+    | DragEnd
+    | DropPendingToUnscheduled
+    | DropPendingToTodayHour WorkDate.Day Int
+    | DropWorkToPending
+    | ToggleTodayPending Domain.Ref
+    | ClearTodayPending Domain.Ref
+    | ReactivateWorkFromBox Domain.Ref
+    | CommitOpportunityJump Int String
 
 
 open : Section -> Msg
@@ -110,9 +131,11 @@ init =
     , opportunityFilter = AllActivities
     , activity = ActivityUi.init
     , focusedSection = WorkSection
-    , pendingColumn = LeftCol
     , focusedItem = Nothing
     , keyPrefix = NoPrefix
+    , crossDrag = NoCrossDrag
+    , pendingJump = Nothing
+    , jumpSeq = 0
     }
 
 
@@ -187,6 +210,21 @@ isLocal msg =
             True
 
         DismissToast ->
+            True
+
+        DragPendingStart _ _ ->
+            True
+
+        DragPendingFromTodayStart _ _ ->
+            True
+
+        DragWorkStart _ _ ->
+            True
+
+        DragEnd ->
+            True
+
+        CommitOpportunityJump _ _ ->
             True
 
         _ ->
@@ -288,10 +326,10 @@ updateRaw : User -> Msg -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
 updateRaw user msg board model =
     case msg of
         ClearFilters ->
-            ( { model | opportunityFilter = AllActivities }, Cmd.none, Nothing )
+            ( { model | opportunityFilter = AllActivities, pendingJump = Nothing }, Cmd.none, Nothing )
 
         UnlinkedFilter ->
-            ( { model | opportunityFilter = UnlinkedPending }, Cmd.none, Nothing )
+            ( { model | opportunityFilter = UnlinkedPending, pendingJump = Nothing }, Cmd.none, Nothing )
 
         ActivityMsg (ActivityUi.Focus id) ->
             ( model, Task.attempt (\_ -> ActivityMsg ActivityUi.Noop) (Browser.Dom.focus id), Nothing )
@@ -324,7 +362,7 @@ updateRaw user msg board model =
             updateRaw user (ActivityMsg action) board model
 
         OpenSection section ->
-            ( { model | openSection = Just section, focusedSection = section, keyPrefix = NoPrefix }, Cmd.none, Nothing )
+            ( { model | openSection = Just section, focusedSection = section, keyPrefix = NoPrefix, pendingJump = Nothing }, Cmd.none, Nothing )
 
         ToggleSection section ->
             let
@@ -345,6 +383,7 @@ updateRaw user msg board model =
                     else
                         model.focusedItem
                 , keyPrefix = NoPrefix
+                , pendingJump = Nothing
               }
             , Cmd.none
             , Nothing
@@ -378,21 +417,56 @@ updateRaw user msg board model =
             let
                 ( section, cmd, change ) =
                     DeepWork.update user (selectedLink model.opportunityFilter) action board model.deepWork
-            in
-            ( markActive WorkSection
-                change
-                { model
-                    | deepWork = section
-                    , openSection =
-                        if opensWork action then
-                            Just WorkSection
 
-                        else
-                            model.openSection
-                }
+                base =
+                    { model
+                        | deepWork = section
+                        , openSection =
+                            if opensWork action then
+                                Just WorkSection
+
+                            else
+                                model.openSection
+                    }
+
+                shouldClearDrag =
+                    change
+                        /= Nothing
+                        || (case action of
+                                DeepWork.Drop _ ->
+                                    True
+
+                                _ ->
+                                    False
+                           )
+
+                updated =
+                    if shouldClearDrag then
+                        clearDrags base
+
+                    else
+                        base
+            in
+            ( markActive ActiveWork change updated
             , Cmd.map WorkMsg cmd
             , change
             )
+
+        CommitOpportunityJump seq itemId ->
+            if model.pendingJump == Just ( seq, itemId ) && model.openSection == Just MapSection && Dict.member itemId board.opportunities then
+                ( { model
+                    | pendingJump = Nothing
+                    , opportunities = Opportunities.closePanel model.opportunities
+                    , opportunityFilter = OpportunityFilter itemId
+                    , openSection = Just WorkSection
+                    , focusedSection = WorkSection
+                  }
+                , Cmd.none
+                , Nothing
+                )
+
+            else
+                ( { model | pendingJump = Nothing }, Cmd.none, Nothing )
 
         OpportunityMsg action ->
             let
@@ -403,18 +477,58 @@ updateRaw user msg board model =
                     Opportunities.selection action model.opportunities
                         |> Maybe.andThen (\id -> Dict.get id board.opportunities)
 
-                opportunityFilter =
-                    case selected of
-                        Just item ->
-                            OpportunityFilter item.id
+                jumped =
+                    case ( Opportunities.jumpFilter action, selected ) of
+                        ( Just _, Just item ) ->
+                            Just item.id
 
-                        Nothing ->
-                            model.opportunityFilter
+                        _ ->
+                            Nothing
             in
-            ( markActive MapSection change (openFor MapSection (Opportunities.isAdd action) { model | opportunities = section, opportunityFilter = opportunityFilter })
-            , Cmd.map OpportunityMsg cmd
-            , change
-            )
+            case jumped of
+                Just itemId ->
+                    let
+                        nextSeq =
+                            model.jumpSeq + 1
+
+                        opened =
+                            openFor MapSection (Opportunities.isAdd action)
+                                { model
+                                    | opportunities = section
+                                    , pendingJump = Just ( nextSeq, itemId )
+                                    , jumpSeq = nextSeq
+                                }
+                    in
+                    ( markActive ActiveMap change opened
+                    , Cmd.batch
+                        [ Cmd.map OpportunityMsg cmd
+                        , Process.sleep 260 |> Task.perform (\_ -> CommitOpportunityJump nextSeq itemId)
+                        ]
+                    , change
+                    )
+
+                Nothing ->
+                    let
+                        opportunityFilter =
+                            case selected of
+                                Just item ->
+                                    OpportunityFilter item.id
+
+                                Nothing ->
+                                    model.opportunityFilter
+
+                        opened =
+                            openFor MapSection (Opportunities.isAdd action)
+                                { model
+                                    | opportunities = section
+                                    , opportunityFilter = opportunityFilter
+                                    , pendingJump = Nothing
+                                }
+                    in
+                    ( markActive ActiveMap change opened
+                    , Cmd.map OpportunityMsg cmd
+                    , change
+                    )
 
         ProcessMsg action ->
             let
@@ -436,7 +550,7 @@ updateRaw user msg board model =
                         Nothing ->
                             model.opportunityFilter
             in
-            ( markActive ProcessSection change (openFor ProcessSection (Processes.isAdd action) { model | processes = section, opportunityFilter = opportunityFilter })
+            ( markActive ActiveProcess change (openFor ProcessSection (Processes.isAdd action) { model | processes = section, opportunityFilter = opportunityFilter })
             , Cmd.map ProcessMsg cmd
             , change
             )
@@ -445,8 +559,113 @@ updateRaw user msg board model =
             let
                 ( section, cmd, change ) =
                     Pending.update user model.opportunityFilter action board model.pending
+
+                base =
+                    openFor WorkSection (Pending.isAdd action) { model | pending = section }
+
+                shouldClearDrag =
+                    change
+                        /= Nothing
+                        || (case action of
+                                Pending.DropOnRow _ ->
+                                    True
+
+                                _ ->
+                                    False
+                           )
+
+                updated =
+                    if shouldClearDrag then
+                        clearDrags base
+
+                    else
+                        base
             in
-            ( markActive PendingSection change (openFor PendingSection (Pending.isAdd action) { model | pending = section }), Cmd.map PendingMsg cmd, change )
+            ( markActive ActivePending change updated, Cmd.map PendingMsg cmd, change )
+
+        DragPendingStart ref maybeLink ->
+            ( { model
+                | crossDrag = DragPending ref maybeLink
+                , pending = Pending.startDrag ref.id model.pending
+              }
+            , Cmd.none
+            , Nothing
+            )
+
+        DragPendingFromTodayStart ref maybeLink ->
+            ( { model | crossDrag = DragPending ref maybeLink }
+            , Cmd.none
+            , Nothing
+            )
+
+        DragWorkStart ref hasRealized ->
+            ( { model
+                | crossDrag = DragWork ref hasRealized
+                , deepWork = DeepWork.startWorkDrag ref.id model.deepWork
+              }
+            , Cmd.none
+            , Nothing
+            )
+
+        DragEnd ->
+            ( clearDrags model, Cmd.none, Nothing )
+
+        DropPendingToUnscheduled ->
+            let
+                cleaned =
+                    clearDrags model
+            in
+            case model.crossDrag of
+                DragPending ref (Just link) ->
+                    ( cleaned, Cmd.none, Just (ConvertToWork board.revision ref link 1) )
+
+                DragPending ref Nothing ->
+                    ( { cleaned | activity = ActivityUi.openConversion ref "" cleaned.activity }
+                    , Task.attempt (\_ -> ActivityMsg ActivityUi.Noop) (Browser.Dom.focus "activity-cancel")
+                    , Nothing
+                    )
+
+                _ ->
+                    ( cleaned, Cmd.none, Nothing )
+
+        DropPendingToTodayHour day hour ->
+            let
+                cleaned =
+                    clearDrags model
+            in
+            case model.crossDrag of
+                DragPending ref _ ->
+                    ( cleaned, Cmd.none, Just (AssignDailySlot ref day hour) )
+
+                _ ->
+                    ( cleaned, Cmd.none, Nothing )
+
+        DropWorkToPending ->
+            let
+                cleaned =
+                    clearDrags model
+            in
+            case model.crossDrag of
+                DragWork _ True ->
+                    ( notice (Err "Un trabajo con bloques realizados no puede convertirse en pendiente.") cleaned
+                    , Cmd.none
+                    , Nothing
+                    )
+
+                DragWork ref False ->
+                    ( cleaned, Cmd.none, Just (ConvertToPending board.revision ref) )
+
+                _ ->
+                    ( cleaned, Cmd.none, Nothing )
+
+        ToggleTodayPending ref ->
+            ( model, Cmd.none, Just (TogglePending ref) )
+
+        ClearTodayPending ref ->
+            ( model, Cmd.none, Just (ClearDailySlot ref) )
+
+        ReactivateWorkFromBox ref ->
+            ( model, Cmd.none, Just (ReactivateWork ref) )
 
 
 
@@ -455,7 +674,7 @@ updateRaw user msg board model =
 
 sectionOrder : List Section
 sectionOrder =
-    [ WorkSection, ProcessSection, PendingSection, MapSection ]
+    [ WorkSection, MapSection, ProcessSection ]
 
 
 sectionHeadingId : Section -> String
@@ -466,9 +685,6 @@ sectionHeadingId section =
 
         ProcessSection ->
             "section-process-heading"
-
-        PendingSection ->
-            "section-pending-heading"
 
         MapSection ->
             "section-map-heading"
@@ -494,7 +710,26 @@ handleKey user event board model =
             String.toLower event.key
     in
     if event.key == "Escape" then
-        ( { model | keyPrefix = NoPrefix }, Cmd.none, Nothing )
+        let
+            clearedPrefix =
+                { model | keyPrefix = NoPrefix, pendingJump = Nothing }
+        in
+        if
+            not event.inField
+                && not (isModal model)
+                && not (isEditingAny model)
+                && not (isWaiting model)
+                && not (DeepWork.hasOpenOverlay model.deepWork)
+                && model.opportunityFilter
+                /= AllActivities
+        then
+            ( notice (Ok "Filtro cancelado.") { clearedPrefix | opportunityFilter = AllActivities }
+            , Cmd.none
+            , Nothing
+            )
+
+        else
+            ( clearedPrefix, Cmd.none, Nothing )
 
     else if event.inField || event.meta || isModal model || isEditingAny model || isWaiting model then
         ( model, Cmd.none, Nothing )
@@ -522,7 +757,7 @@ handleKey user event board model =
                 ( cleared, Cmd.none, Nothing )
 
             else
-                updateRaw user (PendingMsg Pending.add) board { cleared | openSection = Just PendingSection, focusedSection = PendingSection }
+                updateRaw user (PendingMsg Pending.add) board { cleared | openSection = Just WorkSection, focusedSection = WorkSection }
 
         else if event.key == "Tab" && not event.ctrl && not event.alt then
             if event.shift then
@@ -617,19 +852,9 @@ stepList delta current items =
 itemsInSection : Board -> Model -> List String
 itemsInSection board model =
     case model.openSection of
-        Just PendingSection ->
-            case model.pendingColumn of
-                LeftCol ->
-                    Pending.columnIds board model.opportunityFilter model.pending Rolando
-
-                MiddleCol ->
-                    DeepWork.workIds board model.opportunityFilter model.pending.filter
-
-                RightCol ->
-                    Pending.columnIds board model.opportunityFilter model.pending model.pending.rightOwner
-
         Just WorkSection ->
-            DeepWork.openWorkIds board model.opportunityFilter
+            Pending.columnIds board model.opportunityFilter model.pending model.pending.selectedOwner
+                ++ DeepWork.openWorkIds board model.opportunityFilter
 
         Just ProcessSection ->
             Processes.visibleIds board model.processes
@@ -671,27 +896,6 @@ moveItem delta board model =
 moveColumn : Int -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
 moveColumn delta board model =
     case model.openSection of
-        Just PendingSection ->
-            let
-                nextCol =
-                    stepList delta model.pendingColumn [ LeftCol, MiddleCol, RightCol ]
-
-                updated =
-                    { model | pendingColumn = nextCol }
-
-                firstId =
-                    List.head (itemsInSection board updated)
-            in
-            ( { updated | focusedItem = firstId }
-            , case firstId of
-                Just itemId ->
-                    focusDom ("kbd-item-" ++ itemId)
-
-                Nothing ->
-                    Cmd.none
-            , Nothing
-            )
-
         Just MapSection ->
             moveItem delta board model
 
@@ -702,16 +906,12 @@ moveColumn delta board model =
 editFocused : User -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
 editFocused user board model =
     case ( model.openSection, model.focusedItem ) of
-        ( Just PendingSection, Just itemId ) ->
-            case model.pendingColumn of
-                MiddleCol ->
-                    updateRaw user (WorkMsg (DeepWork.Edit itemId)) board model
-
-                _ ->
-                    updateRaw user (PendingMsg (Pending.edit itemId)) board model
-
         ( Just WorkSection, Just itemId ) ->
-            updateRaw user (WorkMsg (DeepWork.Edit itemId)) board model
+            if Dict.member itemId (Domain.pendings board) then
+                updateRaw user (PendingMsg (Pending.edit itemId)) board model
+
+            else
+                updateRaw user (WorkMsg (DeepWork.Edit itemId)) board model
 
         ( Just ProcessSection, Just itemId ) ->
             updateRaw user (ProcessMsg (Processes.select itemId)) board model
@@ -726,31 +926,22 @@ editFocused user board model =
 completeFocused : User -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
 completeFocused user board model =
     case ( model.openSection, model.focusedItem ) of
-        ( Just PendingSection, Just itemId ) ->
-            case model.pendingColumn of
-                MiddleCol ->
-                    case DeepWork.finishWork user board itemId of
-                        Just workMsg ->
-                            updateRaw user (WorkMsg workMsg) board model
-
-                        Nothing ->
-                            ( model, Cmd.none, Nothing )
-
-                _ ->
-                    case Pending.completeById user board itemId of
-                        Just pendingMsg ->
-                            updateRaw user (PendingMsg pendingMsg) board model
-
-                        Nothing ->
-                            ( model, Cmd.none, Nothing )
-
         ( Just WorkSection, Just itemId ) ->
-            case DeepWork.finishWork user board itemId of
-                Just workMsg ->
-                    updateRaw user (WorkMsg workMsg) board model
+            if Dict.member itemId (Domain.pendings board) then
+                case Pending.completeById user board itemId of
+                    Just pendingMsg ->
+                        updateRaw user (PendingMsg pendingMsg) board model
 
-                Nothing ->
-                    ( model, Cmd.none, Nothing )
+                    Nothing ->
+                        ( model, Cmd.none, Nothing )
+
+            else
+                case DeepWork.finishWork user board itemId of
+                    Just workMsg ->
+                        updateRaw user (WorkMsg workMsg) board model
+
+                    Nothing ->
+                        ( model, Cmd.none, Nothing )
 
         ( Just ProcessSection, Just itemId ) ->
             case Processes.askComplete user board itemId of
@@ -770,6 +961,15 @@ completeFocused user board model =
 
         _ ->
             ( model, Cmd.none, Nothing )
+
+
+clearDrags : Model -> Model
+clearDrags model =
+    { model
+        | crossDrag = NoCrossDrag
+        , pending = Pending.endDrag model.pending
+        , deepWork = DeepWork.endDrag model.deepWork
+    }
 
 
 reconcile : Board -> Model -> Model
@@ -855,7 +1055,7 @@ openFor section adding model =
         model
 
 
-markActive : Section -> Maybe Change -> Model -> Model
+markActive : ActiveTarget -> Maybe Change -> Model -> Model
 markActive section change model =
     case change of
         Just _ ->
@@ -988,6 +1188,24 @@ changeLabel change =
         MoveWork _ _ _ ->
             "Orden de trabajos actualizado"
 
+        AssignDailySlot _ _ _ ->
+            "Pendiente colocado en hoy"
+
+        ClearDailySlot _ ->
+            "Pendiente retirado de hoy"
+
+        PurgeOldCompleted _ ->
+            "Completados antiguos eliminados"
+
+        BoxWork _ ->
+            "Trabajo movido a Box"
+
+        ReactivateWork _ ->
+            "Trabajo reactivado desde Box"
+
+        MovePendingToPosition _ _ _ ->
+            "Orden de pendientes actualizado"
+
         ConfirmImpact _ _ inner ->
             changeLabel inner
 
@@ -1083,16 +1301,16 @@ settle result model =
     let
         updated =
             case model.active of
-                Just MapSection ->
+                Just ActiveMap ->
                     { model | opportunities = Opportunities.settle result model.opportunities }
 
-                Just ProcessSection ->
+                Just ActiveProcess ->
                     { model | processes = Processes.settle result model.processes }
 
-                Just PendingSection ->
+                Just ActivePending ->
                     { model | pending = Pending.settle result model.pending }
 
-                Just WorkSection ->
+                Just ActiveWork ->
                     { model | deepWork = DeepWork.settle result model.deepWork }
 
                 Nothing ->
@@ -1168,12 +1386,7 @@ view state user board model =
                 state
     in
     Html.main_
-        [ A.class "mx-auto space-y-2 py-2"
-        , A.classList
-            [ ( "max-w-[90rem] px-2 sm:px-3", model.openSection /= Just WorkSection )
-            , ( "px-1.5 sm:px-2.5", model.openSection == Just WorkSection )
-            ]
-        ]
+        [ A.class "mx-auto max-w-[90rem] space-y-2 px-2 py-2 sm:px-3" ]
         [ case model.message of
             Just (Ok message) ->
                 Html.p [ A.attribute "role" "status", A.class "text-xs text-slate-600" ] [ Html.text message ]
@@ -1224,78 +1437,62 @@ view state user board model =
         , accordion model
             WorkSection
             "work"
-            "Trabajo Profundo"
+            "Trabajo Profundo y Pendientes"
             "text-violet-700"
             (Processes.isModal model.processes)
-            (Html.map WorkMsg (DeepWork.view sectionState user board activeFilter model.deepWork))
-        , accordion model
-            ProcessSection
-            "process"
-            "Procesos"
-            "text-indigo-700"
-            (DeepWork.isModal model.deepWork)
-            (Html.map ProcessMsg
-                (Processes.view sectionState
-                    user
-                    board
-                    processFilter
-                    (if model.openSection == Just ProcessSection then
-                        model.focusedItem
-
-                     else
-                        Nothing
-                    )
-                    model.processes
-                )
-            )
-        , accordion model
-            PendingSection
-            "pending"
-            "Pendientes"
-            "text-blue-700"
-            (isModal model)
             (let
-                pendingFocusedOwner =
-                    if model.openSection == Just PendingSection then
-                        case model.pendingColumn of
-                            LeftCol ->
-                                Just Rolando
+                hasDraggedWork =
+                    case model.crossDrag of
+                        DragWork _ _ ->
+                            True
 
-                            RightCol ->
-                                Just model.pending.rightOwner
+                        _ ->
+                            False
 
-                            MiddleCol ->
-                                Nothing
+                hasDraggedPending =
+                    case model.crossDrag of
+                        DragPending _ _ ->
+                            True
 
-                    else
-                        Nothing
+                        _ ->
+                            False
 
-                pendingFocusedItem =
-                    if model.openSection == Just PendingSection && model.pendingColumn /= MiddleCol then
-                        model.focusedItem
+                sidebarHtml =
+                    Pending.sidebarView
+                        { toMsg = PendingMsg
+                        , onDragPendingStart = DragPendingStart
+                        , onDragEnd = DragEnd
+                        , onDropWorkToPending = DropWorkToPending
+                        , hasDraggedWork = hasDraggedWork
+                        , onReactivateWork = ReactivateWorkFromBox
+                        , today = DeepWork.todayDay model.deepWork
+                        }
+                        sectionState
+                        user
+                        activeFilter
+                        (if model.openSection == Just WorkSection then
+                            model.focusedItem
 
-                    else
-                        Nothing
+                         else
+                            Nothing
+                        )
+                        board
+                        model.pending
 
-                middleFocused =
-                    model.openSection == Just PendingSection && model.pendingColumn == MiddleCol
-
-                workFocusedItem =
-                    if middleFocused then
-                        model.focusedItem
-
-                    else
-                        Nothing
+                unifiedHooks =
+                    { toMsg = WorkMsg
+                    , sidebar = sidebarHtml
+                    , hasDraggedPending = hasDraggedPending
+                    , onDragWorkStart = DragWorkStart
+                    , onDragEnd = DragEnd
+                    , onDropPendingToUnscheduled = DropPendingToUnscheduled
+                    , onDragPendingFromTodayStart = DragPendingFromTodayStart
+                    , onDropPendingToTodayHour = DropPendingToTodayHour
+                    , onToggleTodayPending = ToggleTodayPending
+                    , onClearTodayPending = ClearTodayPending
+                    }
              in
-             Pending.view state
-                user
-                board
-                model.opportunityFilter
-                pendingFocusedOwner
-                pendingFocusedItem
-                model.pending
-                (Html.map WorkMsg (DeepWork.listView sectionState user board activeFilter model.pending.filter middleFocused workFocusedItem))
-                PendingMsg
+             DeepWork.viewUnified unifiedHooks sectionState user activeFilter board model.deepWork
             )
         , accordion model
             MapSection
@@ -1315,6 +1512,26 @@ view state user board model =
                         Nothing
                     )
                     model.opportunities
+                )
+            )
+        , accordion model
+            ProcessSection
+            "process"
+            "Procesos"
+            "text-indigo-700"
+            (DeepWork.isModal model.deepWork)
+            (Html.map ProcessMsg
+                (Processes.view sectionState
+                    user
+                    board
+                    processFilter
+                    (if model.openSection == Just ProcessSection then
+                        model.focusedItem
+
+                     else
+                        Nothing
+                    )
+                    model.processes
                 )
             )
         ]

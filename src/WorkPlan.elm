@@ -62,7 +62,7 @@ type Notice
 
 
 type alias Work =
-    { id : String, title : String, relation : Relation, status : Status, blocks : List Block, version : Int, notice : Notice }
+    { id : String, title : String, relation : Relation, status : Status, blocks : List Block, version : Int, notice : Notice, inBox : Bool }
 
 
 type alias Fields =
@@ -95,6 +95,7 @@ type Operation
     | OpUpdateAppointment Ref String (Maybe Link)
     | OpScheduleNext Ref Int
     | OpUnplan Ref
+    | OpFinish Ref
 
 
 type alias Agenda =
@@ -273,6 +274,11 @@ validSlot slot =
     slot.index >= 0 && slot.index < 32
 
 
+schedulableSlot : Slot -> Bool
+schedulableSlot slot =
+    slot.index >= 1 && slot.index <= 30
+
+
 stateSlot : BlockState -> Maybe Slot
 stateSlot state =
     case state of
@@ -296,7 +302,7 @@ occupied model =
 
 confirmedFree : Model -> Slot -> Bool
 confirmedFree model slot =
-    validSlot slot
+    schedulableSlot slot
         && not (List.member slot.index (blocked model slot.day))
         && not (List.member slot (occupied model))
 
@@ -390,10 +396,7 @@ applyRolo context command model =
             findWork reference model
                 |> Result.andThen
                     (\work ->
-                        if work.status == Finished then
-                            Err "El trabajo ya está terminado."
-
-                        else if work.notice /= DotChanged then
+                        if work.notice /= DotChanged then
                             Err "Este elemento no tiene cambios pendientes de confirmar."
 
                         else
@@ -427,47 +430,16 @@ applyRolo context command model =
                 model
 
         Finish reference ->
-            changeWork Rolo
-                reference
-                (\work ->
-                    case history context.links work of
-                        Nothing ->
-                            Err "La relación del trabajo ya no existe."
-
-                        Just snapshot ->
-                            Ok
-                                { work
-                                    | status = Finished
-                                    , blocks =
-                                        List.filterMap
-                                            (\block ->
-                                                case block.state of
-                                                    Unscheduled ->
-                                                        Nothing
-
-                                                    Scheduled slot ->
-                                                        if future context slot then
-                                                            Nothing
-
-                                                        else
-                                                            Just { block | state = Realized slot snapshot }
-
-                                                    Started slot existingHistory ->
-                                                        Just { block | state = Realized slot existingHistory }
-
-                                                    Realized _ _ ->
-                                                        Just block
-                                            )
-                                            work.blocks
-                                }
-                )
-                model
+            finishWork context reference model
 
         DeleteBlock reference blockId ->
             findWork reference model
                 |> Result.andThen
                     (\work ->
-                        if not (List.any (\block -> block.id == blockId) work.blocks) then
+                        if work.inBox then
+                            Err "Reactiva el trabajo desde Box antes de modificar su agenda."
+
+                        else if not (List.any (\block -> block.id == blockId) work.blocks) then
                             Err "El bloque ya no existe."
 
                         else
@@ -489,7 +461,10 @@ applyRolo context command model =
             findWork reference model
                 |> Result.andThen
                     (\work ->
-                        if work.status == Open then
+                        if work.inBox then
+                            Err "Reactiva el trabajo desde Box antes de modificar su agenda."
+
+                        else if work.status == Open then
                             Err "El trabajo ya está abierto."
 
                         else
@@ -501,7 +476,10 @@ applyRolo context command model =
             findWork reference model
                 |> Result.andThen
                     (\work ->
-                        if work.status == Open then
+                        if work.inBox then
+                            Err "Reactiva el trabajo desde Box antes de modificar su agenda."
+
+                        else if work.status == Open then
                             Err "Solo se pueden borrar definitivamente trabajos terminados o borrados."
 
                         else
@@ -542,13 +520,17 @@ applyRolo context command model =
                 model
 
         SetLunch day start end ->
-            if start < 0 || end > 32 || start > end then
+            if not ((start == 0 && end == 0) || (start >= 1 && end <= 31 && start <= end)) then
                 Err "El horario de comida no es válido."
 
             else
                 let
                     indices =
-                        List.range start (end - 1)
+                        if start == 0 && end == 0 then
+                            []
+
+                        else
+                            List.range start (end - 1)
 
                     updated =
                         { model | lunch = Dict.insert (WorkDate.iso day) indices model.lunch }
@@ -565,7 +547,7 @@ applyRolo context command model =
                 |> Result.andThen (validateFinal context)
 
         SetUnavailable day indices ->
-            if List.any (\index -> index < 0 || index >= 32) indices then
+            if List.any (\index -> index < 1 || index > 30) indices then
                 Err "Horario no válido."
 
             else if List.any (\slot -> slot.day == day && List.member slot.index indices) (scheduledSlots model) then
@@ -615,7 +597,7 @@ scheduleNext context after reference count model =
 
                     slots =
                         List.range 0 (scheduleHorizon - 1)
-                            |> List.concatMap (\offset -> List.range 0 31 |> List.map (\index -> Slot (WorkDate.shift offset context.day) index))
+                            |> List.concatMap (\offset -> List.range 1 30 |> List.map (\index -> Slot (WorkDate.shift offset context.day) index))
                             |> List.filter allowed
                             |> List.take count
 
@@ -713,9 +695,51 @@ changeWork actor reference transform model =
             else if work.status /= Open then
                 Err "El trabajo ya está terminado o borrado."
 
+            else if work.inBox then
+                Err "Reactiva el trabajo desde Box antes de modificar su agenda."
+
             else
                 transform work
                     |> Result.map (\updated -> { model | works = Dict.insert work.id { updated | version = work.version + 1, notice = noticeFor actor } model.works })
+
+
+finishWork : Context -> Ref -> Model -> Result String Model
+finishWork context reference model =
+    changeWork context.actor
+        reference
+        (\work ->
+            case history context.links work of
+                Nothing ->
+                    Err "La relación del trabajo ya no existe."
+
+                Just snapshot ->
+                    Ok
+                        { work
+                            | status = Finished
+                            , blocks =
+                                List.filterMap
+                                    (\block ->
+                                        case block.state of
+                                            Unscheduled ->
+                                                Nothing
+
+                                            Scheduled slot ->
+                                                if future context slot then
+                                                    Nothing
+
+                                                else
+                                                    Just { block | state = Realized slot snapshot }
+
+                                            Started slot existingHistory ->
+                                                Just { block | state = Realized slot existingHistory }
+
+                                            Realized _ _ ->
+                                                Just block
+                                    )
+                                    work.blocks
+                        }
+        )
+        model
 
 
 changeBlock : String -> (BlockState -> Result String BlockState) -> Work -> Result String Work
@@ -852,6 +876,9 @@ opRef op =
         OpUnplan reference ->
             Just reference
 
+        OpFinish reference ->
+            Just reference
+
 
 refreshOpRef : Model -> Operation -> Operation
 refreshOpRef model op =
@@ -877,6 +904,9 @@ refreshOpRef model op =
 
         OpUnplan reference ->
             OpUnplan (fresh reference)
+
+        OpFinish reference ->
+            OpFinish (fresh reference)
 
 
 applyOperation : Context -> Operation -> Model -> Result String Model
@@ -922,6 +952,9 @@ applyOperation context op model =
 
         OpUnplan reference ->
             changeWork context.actor reference (returnToQueue >> Ok) model
+
+        OpFinish reference ->
+            finishWork context reference model
 
 
 isCreate : Edit -> Bool
@@ -1022,7 +1055,7 @@ applyEdit context edit model =
             changeWork context.actor reference (scheduleWork context model start) model
 
         Move reference blockId slot ->
-            if validSlot slot then
+            if schedulableSlot slot then
                 changeWork context.actor reference (changeBlock blockId (moveState slot)) model
 
             else
@@ -1036,7 +1069,7 @@ applyEdit context edit model =
                         |> Maybe.withDefault model
 
                 available =
-                    List.range 0 31 |> List.map (\index -> { day = day, index = index }) |> List.filter (isFree cleared) |> List.head
+                    List.range 1 30 |> List.map (\index -> { day = day, index = index }) |> List.filter (isFree cleared) |> List.head
             in
             case available of
                 Nothing ->
@@ -1066,7 +1099,10 @@ applyEdit context edit model =
                     Err "El trabajo ya no existe."
 
                 Just work ->
-                    if work.version /= reference.version || work.status == Deleted then
+                    if work.inBox then
+                        Err "Reactiva el trabajo desde Box antes de modificar su agenda."
+
+                    else if work.version /= reference.version || work.status == Deleted then
                         Err "El trabajo cambió o ya fue borrado."
 
                     else
@@ -1124,7 +1160,7 @@ createWork context title relation count start model =
                 (\blocks ->
                     let
                         work =
-                            Work id (String.trim title) relation Open blocks 1 (noticeFor context.actor)
+                            Work id (String.trim title) relation Open blocks 1 (noticeFor context.actor) False
                     in
                     case start of
                         Nothing ->
@@ -1158,7 +1194,7 @@ scheduleWork _ model start work =
         ( _, _, blocks ) =
             List.foldl step ( start.index, False, [] ) work.blocks
     in
-    if not (validSlot start) then
+    if not (schedulableSlot start) then
         Err "Horario no válido."
 
     else if blocks == work.blocks then

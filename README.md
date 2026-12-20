@@ -371,7 +371,7 @@ respaldo compatible. El archivo local disponible es una instantánea del 14 de
 octubre de 2026, no una lectura del sitio actual.
 
 El backend acepta `seguimiento-d1-backup`, versión 1, y
-`seguimiento-lamdera-backup`, versiones 2 a 9, hasta 5 MB. Comprueba todas las tablas
+`seguimiento-lamdera-backup`, versiones 2 a 11, hasta 5 MB. Comprueba todas las tablas
 y filas antes de modificar el estado y pide confirmación explícita antes de reemplazar
 el tablero completo (incluidos tableros ya poblados), manteniendo monótonos `revision`,
 `pendingOrderRevision` y `nextId`. Se conservan identificadores, versiones, fechas,
@@ -379,12 +379,14 @@ posiciones, filas eliminadas, evidencia, cierre personal y resumen anterior de l
 Las tablas antiguas `checks` y `process_snapshots` se guardan como archivo histórico
 en el backend, no se convierten en tareas activas duplicadas.
 
-«Descargar» exporta el tablero completo en el formato Lamdera **versión 9** (`activities`,
-`agenda`, `activity`, `opportunities`, `processes`, `process_templates` y archivo histórico).
-La importación normal de respaldos v1–v8 incorpora sus pendientes y trabajos al modelo nuevo
+«Descargar» exporta el tablero completo en el formato Lamdera **versión 11** (`activities`,
+`agenda`, `activity` con `requirements`, `workOrder` y `slotsDiarios`, `opportunities`,
+`processes`, `process_templates` y archivo histórico). Los respaldos v9 y v10 se decodifican
+de forma retrocompatible inicializando `slotsDiarios` vacío.
+La importación normal de respaldos v1–v10 incorpora sus pendientes y trabajos al modelo nuevo
 sin eliminarlos; el borrado selectivo puntual de actividades heredadas solo ocurre de forma
 explícita mediante `scripts/MigrateActivities.elm` (`Backup.migrateLegacy`), nunca al iniciar
-la aplicación ni al importar o restaurar un respaldo v9. No es un archivo para restaurar
+la aplicación ni al importar o restaurar un respaldo v9–v11. No es un archivo para restaurar
 directamente en la aplicación JavaScript anterior.
 No incluye claves, sesiones ni avisos de revisión de oportunidades o casillas de
 procesos; esos avisos se consideran ya revisados al importar. Sí conserva el flujo
@@ -393,7 +395,7 @@ a «Completados» sin atribuirles un autor desconocido; los procesos antiguos se
 consideran activos. Los motivos N/A antiguos se descartan al importar y no se exportan.
 
 El respaldo JSON que descarga el tablero es distinto del snapshot binario completo del
-backend local (`elm-stuff/lamdera/.lamdera-bem-dev`). El archivo JSON v9 sirve para
+backend local (`elm-stuff/lamdera/.lamdera-bem-dev`). El archivo JSON v11 sirve para
 exportar e importar los registros compatibles entre entornos o esquemas mediante «Importar»;
 no debe copiarse a `.lamdera-bem-dev`. Los scripts `npm run backup` y `npm run restore`
 conservan y restauran el snapshot binario del mismo esquema de tipos, pero **no migran tipos**
@@ -670,6 +672,16 @@ Esta candidata evoluciona el tablero local en una copia aislada (sin commits, si
   - El formato persistido (`BackendModel`) cambió. **No arranques esta candidata encima de un snapshot local `.lamdera-bem-dev` de una versión anterior ni uses `npm run restore` como migración de tipos.**
   - Antes de aplicar cualquier cambio al tablero real (solo con autorización explícita de Rolo): 1) descarga un respaldo JSON desde el tablero en uso y guárdalo en un lugar privado; 2) detén el tablero en uso y ejecuta `npm run backup` verificando que la copia privada y el código anterior compatible sean recuperables; 3) al aplicar en un entorno nuevo/limpio, importa el JSON migrado y coteja por ID y contenido que todas las oportunidades y responsabilidades coincidan y que pendientes y trabajos inicien vacíos. Para revertir, cierra el servidor nuevo y arranca en otra carpeta privada el código anterior compatible con su snapshot original (`respaldos/`) o su respaldo JSON original.
 - **Estado de comprobación local y límites:** compilaron `src/Frontend.elm`, `src/Backend.elm`, `src/RPC.elm` y `scripts/MigrateActivities.elm`, y se regeneró `public/styles.css`. Se verificaron con Playwright (Chromium, claro y oscuro, datos ficticios en copia aislada): foco de alta por atajo y botón, tres columnas y encabezados alineados, cuatro estados simultáneos y selector `Dot`/`Otros`, editor de pendientes con `R` y aprobación restringida a quien corresponda (probado como Rolo y como Dot), recorrido completo simple → trabajo (3 bloques, 2 agendados) → proceso bloqueado → vuelta a simple conservando ID/vínculo/origen/requisito, trabajo sin agendar, movimiento numérico desde editor, citas con y sin vínculo (alta desde formulario y celda, edición, filtros y bloqueo de cierre de proceso) y exportación/restauración íntegra de respaldo v9. Quedan abiertos la revisión y aprobación de Rolo, la decisión de aplicación real y cualquier paso de Evergreen (`/_i`, `lamdera check`, commits, push o despliegue).
+
+## Ronda 5 / Candidata V9 (en `seguimiento-dev`, rama `ronda-5`, sin publicar)
+
+Implementada en Elm puro y CSS (sin JavaScript ni suites de pruebas automatizadas) sobre la base `V8`:
+
+- **Acordeón de 3 secciones en orden:** `Trabajo Profundo y Pendientes` → `Oportunidades y responsabilidades` → `Procesos` (retirada la sección separada de Pendientes y el enlace superior correspondiente), con ancho máximo fijo (`max-w-[90rem]`) constante entre colapsado y desplegado.
+- **Vista unificada de Pendientes y Calendario:** panel lateral izquierdo de pendientes (`Rolo | Dot | Otros`, filtros compactos `Activos | Box | Completados | Descartados`, ancho acotado `minmax(18rem, 23rem)`) pegado al calendario semanal de **3 días** (`hoy`, `+1`, `+2`) en horario **`07:30–22:30`** (30 bloques de media hora, conservando `slot.index = 0` para compatibilidad histórica) con columna **«Pendientes hoy»** visible únicamente cuando `hoy` está en pantalla. La columna alinea `07:30–08:00` y `22:00–22:30` en media hora y `08:00–22:00` en bloques de 1 hora (hasta 4 pendientes por hora); arrastrar un pendiente a una hora de hoy lo oculta del listado activo izquierdo (y `×` lo devuelve). Palomear un pendiente lo registra en hoy (conservando su hora si ya estaba colocado o usando la hora actual).
+- **Cabecera de 3 columnas y Box para trabajos:** `Nuevo trabajo o cita` / edición (con `Completar`, `Mandar a Box`, `Descartar` y formulario completo de relación nueva: Facilidad, Caliente, Potencial, Por validar y Notas), `Trabajos no agendados` (clic simple abre edición, acepta arrastre Pendiente → Trabajo incluso cerrado) y `Trabajos rezagados` (salta al día más antiguo y resalta el bloque). Los trabajos/citas en Box conservan bloques realizados, liberan los futuros y reaparecen en `Trabajos no agendados` al reactivarse desde el filtro `Box` del panel lateral. Un trabajo con bloques realizados no puede convertirse en pendiente (regla aplicada a todos los usuarios en backend, `R/C`, arrastre y API).
+- **Oportunidades, purga > 1 mes y API HTTP ampliada para Dot:** clic simple en el mapa filtra y salta a Trabajo Profundo (debounce puro en Elm de `260 ms` para no romper el doble clic real que abre Detalle sin cerrar la sección); `Escape` cancela el filtro fuera de inputs/modales; tres botones con recuadro en Detalle y etiqueta `Cercanía` → `Caliente` (conservando la clave JSON `cercania`). Purga de completados con más de 30 días mediante botón con confirmación. En la API ([docs/API_LLM.md](docs/API_LLM.md), [docs/DOT_INSTRUCTIVO.md](docs/DOT_INSTRUCTIVO.md)): corrección de `POST /_r/completar-pendiente` y validación temprana en `checkWrite`; operación `terminar` en `POST /_r/gestionar-agenda` con `avisoDot: true` en terminados y confirmable con `!` por Rolo; `ubicacion` en `POST /_r/trabajo-profundo`; separadores (`tipo: "separador"`) y `revisionOrden` en `POST /_r/pendientes`; y rutas `mover-pendiente`, `crear-separador`, `editar-separador`, `borrar-separador`, `mover-a-box` y `reactivar-box` (con alias `cita`/`responsabilidad`).
+- **Respaldo v11 y migración Evergreen `V8 → V9`:** exporta JSON **v11** (`activity.slotsDiarios`) y lee v1–v10 de forma retrocompatible. La consulta a `https://seguimiento.lamdera.app/_i` confirmó producción en `v: 8`. Se generó y ajustó `src/Evergreen/V9/` y `src/Evergreen/Migrate/V9.elm` sin `ModelReset` ni `Debug.todo`: `backendModel` preserva el 100 % de los datos e inicializa `activity.dailySlots = Dict.empty`, y `frontendModel` conserva `key`, `nextRequest + 1` y `theme` pidiendo volver a entrar. Compilación de `Frontend`, `Backend`, `RPC` y `Evergreen.Migrate.V9` con `Success!`. En copia desechable, `lamdera check` compiló proyecto y migración Evergreen sin errores, deteniéndose únicamente en `Checking config...` con `No CLI auth, please run lamdera login` (pendiente autenticar CLI y repetir `lamdera check` antes de `lamdera deploy`).
 
 ## Auditoría de dependencias
 

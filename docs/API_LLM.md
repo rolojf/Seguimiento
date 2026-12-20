@@ -27,10 +27,11 @@ No devuelve secretos, sesiones, clientes conectados ni el archivo histórico del
 backend. Sí devuelve los campos históricos conservados dentro de los registros.
 
 La credencial de lectura solo permite consultas. Una credencial de escritura
-separada permite además crear y editar pendientes, convertir pendientes ↔ trabajos,
-crear procesos, crear y editar oportunidades/responsabilidades, completar pendientes,
+separada permite además crear, editar, reordenar y completar pendientes, administrar
+separadores, convertir pendientes ↔ trabajos (sin bloques realizados), mover y
+reactivar elementos en Box, crear procesos, crear y editar oportunidades/responsabilidades,
 sugerir completado de oportunidades y administrar directamente la agenda de Trabajo Profundo
-(`gestionar-agenda`). Todo cambio aplicado por Dot sobre oportunidades, pendientes, trabajos
+(`gestionar-agenda`, incluido terminar trabajos/citas). Todo cambio aplicado por Dot sobre oportunidades, pendientes, trabajos
 o citas marca el aviso `!` correspondiente para revisión o confirmación de Rolo en el tablero.
 No permite elegir actor, aprobar ni confirmar revisiones. Los cierres finales de procesos y
 oportunidades siguen reservados a Rolo desde el tablero; aprobaciones y revisiones
@@ -55,16 +56,22 @@ enrutamiento REST general.
 
 | Método y ruta | Recurso |
 | --- | --- |
-| `POST /_r/pendientes` | Tareas pendientes; excluye separadores. |
+| `POST /_r/pendientes` | Tareas pendientes y separadores vigentes, con `revisionOrden`. |
 | `POST /_r/procesos` | Procesos basados en plantillas editables, con avance dinámico y pendientes vinculados. |
 | `POST /_r/oportunidades` | Oportunidades y responsabilidades, con valoraciones, notas, fuente y sugerencias. |
-| `POST /_r/trabajo-profundo` | Trabajos, citas, relaciones e intervalos disponibles (sin horas pasadas del día actual). |
-| `POST /_r/gestionar-agenda` | Aplicar cambios directos atómicos sobre trabajos y citas (con `avisoDot: true` / `!`). |
+| `POST /_r/trabajo-profundo` | Trabajos, citas, relaciones e intervalos disponibles (filtra por `ubicacion`: `tablero`, `box`, `todas`). |
+| `POST /_r/gestionar-agenda` | Aplicar cambios directos atómicos sobre trabajos y citas, incluido `terminar` (con `avisoDot: true` / `!`). |
 | `POST /_r/crear-pendiente` | Crear un pendiente como Dot, con relación opcional. |
 | `POST /_r/editar-pendiente` | Editar parcialmente título, responsable o relación de un pendiente vigente (marca `!`). |
-| `POST /_r/completar-pendiente` | Solicitar el estado completado de un pendiente existente. |
+| `POST /_r/completar-pendiente` | Completar un pendiente aprobado sin requisitos pendientes (valida tempranamente en `checkWrite`). |
+| `POST /_r/mover-pendiente` | Mover un pendiente o separador a una posición 0-based usando `revisionOrden`. |
+| `POST /_r/crear-separador` | Crear un separador en Pendientes para `rolo`, `dot` u `otros`. |
+| `POST /_r/editar-separador` | Editar título y/o responsable de un separador existente. |
+| `POST /_r/borrar-separador` | Eliminar definitivamente un separador existente del tablero. |
 | `POST /_r/convertir-a-trabajo` | Convertir un pendiente aprobado de Rolo en trabajo (conservando ID estable, con `avisoDot: true`). |
-| `POST /_r/convertir-a-pendiente` | Convertir un trabajo abierto sin historial en pendiente de Rolo (conservando ID estable, marca `!`). |
+| `POST /_r/convertir-a-pendiente` | Convertir un trabajo abierto sin bloques realizados en pendiente de Rolo (conservando ID estable, marca `!`). |
+| `POST /_r/mover-a-box` | Mover a Box un pendiente, trabajo/cita u oportunidad/responsabilidad activa. |
+| `POST /_r/reactivar-box` | Reactivar desde Box un pendiente, trabajo/cita u oportunidad/responsabilidad. |
 | `POST /_r/crear-proceso` | Crear un proceso de la plantilla elegida. |
 | `POST /_r/crear-oportunidad` | Crear una oportunidad o responsabilidad (`ventex`, `contratista` o `personal`). |
 | `POST /_r/editar-oportunidad` | Editar parcialmente una oportunidad o responsabilidad vigente conservando ID y campos omitidos (marca `!`). |
@@ -191,9 +198,13 @@ registro completado. No hay una ruta de detalle que ignore estos filtros.
   de cada grupo se ordenan por `(posicion, creadoEn, id)` ascendente.
 - Completados mantiene esos grupos, con `(actualizadoEn, id)` descendente dentro
   de cada grupo. Descartados se ordena globalmente por `(actualizadoEn, id)` descendente.
-- Los separadores no aparecen, no cuentan en `total` ni consumen entradas de la
-  página. `posicion` conserva el valor original: puede tener huecos por separadores,
-  filtros o posiciones reservadas para Box; no es un índice de página.
+- En `estado: "activos"` (`ubicacion: "tablero"`), los separadores vigentes aparecen en
+  su `posicion` real con `"tipo": "separador"`, cuentan en `total` y consumen entradas
+  de la página. En `estado: "completados"` (y `descartados`), **no** se incluyen separadores.
+  `posicion` conserva el valor del modelo (puede tener huecos por filtros o posiciones
+  reservadas para Box; no es un índice de página).
+- La respuesta de `pendientes` incluye además `"revisionOrden"` (entero) en el sobre,
+  necesario para reordenar con `POST /_r/mover-pendiente`.
 
 ### Procesos
 
@@ -249,20 +260,36 @@ Ejemplo ficticio de respuesta `200` de pendientes:
   "version": 1,
   "recurso": "pendientes",
   "revision": 42,
-  "total": 1,
+  "revisionOrden": 7,
+  "total": 2,
   "desplazamiento": 0,
   "limite": 50,
   "items": [
     {
+      "id": "sep-demo-1",
+      "version": 1,
+      "tipo": "separador",
+      "titulo": "Urgentes",
+      "responsable": "dot",
+      "posicion": 0,
+      "ubicacion": "tablero",
+      "eliminado": false,
+      "creadoEn": "2026-01-09T09:00:00.000Z",
+      "actualizadoEn": "2026-01-09T09:00:00.000Z"
+    },
+    {
       "id": "pendiente-demo-1",
       "version": 3,
+      "tipo": "pendiente",
       "titulo": "Revisar propuesta ficticia",
+      "modalidad": "simple",
       "responsable": "dot",
       "posicion": 2,
       "ubicacion": "tablero",
       "descartado": false,
       "estado": {"tipo": "aprobado"},
       "origen": {"tipo": "independiente"},
+      "relacion": null,
       "creadoEn": "2026-01-10T10:00:00.000Z",
       "actualizadoEn": "2026-01-11T12:00:00.000Z"
     }
@@ -274,7 +301,8 @@ Ejemplo ficticio de respuesta `200` de pendientes:
 Los tres recursos usan este sobre: `version` es el entero de versión del contrato
 (actualmente `1`, independiente de Evergreen); `recurso` es `pendientes`, `procesos`
 u `oportunidades`; `revision`, `total`, `desplazamiento` y `limite` son enteros;
-`items` es una lista; `siguiente` es `null` o el objeto cursor.
+`items` es una lista; `siguiente` es `null` o el objeto cursor. Solo `pendientes`
+añade `revisionOrden` (entero).
 La `version` de cada registro es otra cosa: cambia con sus ediciones. Las fechas
 son strings conservados por el modelo; no inferir un formato uniforme de los
 datos históricos a partir de estos ejemplos.
@@ -300,9 +328,11 @@ En esta sección, `Usuario` significa el string `rolo` o `dot`;
 
 En el segundo caso, `usuario` es quien debe revisar. Consultar no resuelve el aviso.
 
-### Pendiente
+### Pendiente y separador
 
-Los campos comunes son los del ejemplo anterior: `id`, `titulo`, `creadoEn` y
+Cada elemento de `pendientes` incluye `"tipo"`: `"pendiente"` o `"separador"`.
+
+Para `"tipo": "pendiente"`, los campos comunes son los del ejemplo anterior: `id`, `titulo`, `modalidad` (`"simple"`), `creadoEn` y
 `actualizadoEn` son strings; `version` y `posicion`, enteros; `responsable`, un
 `Responsable`; `ubicacion`, `tablero` o `box`; `descartado`, booleano.
 `estado` distingue estas variantes (no es un booleano de completado):
@@ -318,6 +348,8 @@ Los campos comunes son los del ejemplo anterior: `id`, `titulo`, `creadoEn` y
 `origen` es `{"tipo":"independiente"}` o
 `{"tipo":"actividad-proceso","procesoId":"proceso-demo-1","actividadId":"actividad-demo-1"}`.
 El vínculo se identifica por estos IDs, no por el título. `relacion` es `null` o una relación `{"tipo":"oportunidad","id":"oportunidad-demo-1"}` / `{"tipo":"proceso","id":"proceso-demo-1"}`. Oportunidades y responsabilidades comparten `tipo:"oportunidad"`. En copias de actividades se deriva del proceso de `origen`; una relación opcional no reemplaza ese origen ni su sincronización. El descarte y la ubicación son dimensiones separadas de `estado`.
+
+Para `"tipo": "separador"`, los campos exactos son: `id`, `version`, `tipo` (`"separador"`), `titulo`, `responsable`, `posicion`, `ubicacion` (`"tablero"`), `eliminado` (booleano), `creadoEn` y `actualizadoEn`. Un separador no tiene `estado`, `origen`, `relacion` ni `modalidad`.
 
 ### Proceso
 
@@ -386,7 +418,7 @@ la sugerencia en `false`.
 
 ## Trabajo Profundo: consulta y gestión directa de agenda
 
-El actor sigue siendo Dot y el responsable de todo trabajo o cita es Rolo. Dot administra directamente la agenda confirmada mediante `POST /_r/gestionar-agenda`, validando que no haya empalmes con bloques ocupados, horas bloqueadas o comida y sin alterar bloques `realizado`. Cada cambio aplicado por Dot deja `avisoDot: true` (`!` en la fila de «Trabajos y citas» y en la celda del calendario) para que Rolo lo confirme en el tablero. No hay operaciones API para realizar bloques, terminar trabajos, cambiar bloqueos o comida ni confirmar avisos (`!`). Solo Rolo hace esas acciones desde el tablero.
+El actor sigue siendo Dot y el responsable de todo trabajo o cita es Rolo. Dot administra directamente la agenda confirmada mediante `POST /_r/gestionar-agenda`, validando que no haya empalmes con bloques ocupados, horas bloqueadas o comida y sin alterar bloques `realizado`. También puede terminar trabajos o citas mediante la operación `"terminar"`, dejando `avisoDot: true` (`!`) para revisión de Rolo en el tablero. Cada cambio aplicado por Dot deja `avisoDot: true` (`!` en la fila de «Trabajos y citas» y en la celda del calendario) para que Rolo lo confirme en el tablero. No hay operaciones API para realizar bloques individuales, cambiar bloqueos o comida ni confirmar avisos (`!`). Solo Rolo hace esas acciones desde el tablero.
 
 Desde el tablero, Rolo también puede eliminar un bloque concreto (incluso realizado), regresar un trabajo a «Por agendar», reactivar trabajos terminados/borrados o borrarlos definitivamente. Eliminar el último bloque deja el trabajo como borrado recuperable. Desagendar y reactivar conservan los bloques realizados y sus historiales; si no quedan bloques pendientes, añaden uno por agendar. Reactivar exige que la relación siga disponible. Al terminar un trabajo, los bloques agendados actuales y anteriores pasan a `realizado` con su historial, y los futuros y por agendar se eliminan. El borrado normal del trabajo conserva ese historial; el borrado definitivo elimina también ese historial y solo admite trabajos cerrados.
 
@@ -399,16 +431,17 @@ Cuerpo `{}` válido. Estos campos son opcionales y se rechazan los desconocidos;
 | `id` | String; coincidencia exacta con el ID estable de la actividad. | Sin filtro. |
 | `modalidad` | `trabajo` o `cita`. | Ambas. |
 | `estado` | `abiertos`, `terminados`, `borrados`, `todos`. | `abiertos`. |
+| `ubicacion` | `tablero`, `box`, `todas`. | `tablero`. |
 | `desde`, `hasta` | Fechas civiles ISO reales `AAAA-MM-DD`, ambas juntas; extremos incluidos, entre 1 y 366 días. | Sin disponibilidad por fechas. |
 | `desplazamiento` | Entero ≥ 0; si es mayor que 0 requiere `revision`. | `0`. |
 | `limite` | Entero de 1 a 200. | `50`. |
 | `revision` | Revisión global observada; debe coincidir con la actual, incluso en la primera página. | Sin precondición para la primera página. |
 
-`id`, `modalidad` y `estado` filtran los registros de agenda; `desde`/`hasta` solo seleccionan fechas de disponibilidad. **No recortan los bloques de los trabajos ni las relaciones devueltas.** Los trabajos se ordenan por la clave string de su ID; el límite solo afecta a `trabajos`. La lista `relaciones` siempre se devuelve completa.
+`id`, `modalidad`, `estado` y `ubicacion` filtran los registros de agenda; `desde`/`hasta` solo seleccionan fechas de disponibilidad. **No recortan los bloques de los trabajos ni las relaciones devueltas.** Los trabajos se ordenan por la clave string de su ID; el límite solo afecta a `trabajos`. La lista `relaciones` siempre se devuelve completa.
 
 La respuesta contiene `version:1`, `revision`, `responsable:"rolo"`, `minutosTrabajo:20`, `minutosDescanso:10`, `total`, `desplazamiento`, `siguiente`, `trabajos`, `relaciones` y `disponibilidad` (ya no existe el campo `propuestas`). `siguiente` es el siguiente desplazamiento entero o `null`, **no un objeto cursor**. Para continuar, conservar filtros y límite y enviar ese entero como `desplazamiento` junto a la `revision` observada. Reiniciar si cambia el tablero; este endpoint devuelve `400 consulta_invalida` para una revisión obsoleta, no `409 pagina_obsoleta`.
 
-Cada registro contiene `id`, `modalidad` (`trabajo` o `cita`), `titulo`, `relacion`, `version`, `estado` (`abierto`, `terminado`, `borrado`), `avisoDot` (booleano que indica si tiene aviso `!` pendiente de confirmación por Rolo), `bloques` y `porAgendar` calculado. Solo una cita puede devolver `relacion: null`. El ID de un pendiente (`modalidad: simple`) se conserva al convertirlo en trabajo o viceversa; cambia su versión y el endpoint donde aparece. No deduzcas la modalidad del prefijo del ID. Cada bloque tiene `id` y una de estas formas:
+Cada registro contiene `id`, `modalidad` (`trabajo` o `cita`), `titulo`, `relacion`, `version`, `estado` (`abierto`, `terminado`, `borrado`), `ubicacion` (`tablero` o `box`), `avisoDot` (booleano que indica si tiene aviso `!` pendiente de confirmación por Rolo, incluso en trabajos/citas `terminado` cerrados por Dot), `bloques` y `porAgendar` calculado. Solo una cita puede devolver `relacion: null`. El ID de un pendiente (`modalidad: simple`) se conserva al convertirlo en trabajo o viceversa; cambia su versión y el endpoint donde aparece. No deduzcas la modalidad del prefijo del ID. Cada bloque tiene `id` y una de estas formas:
 
 ```json
 {"id":"work-demo-block-1","estado":"por-agendar"}
@@ -446,6 +479,7 @@ Todas las operaciones salvo `crear-trabajo` y `crear-cita` llevan `id` y `versio
 | `desagendar` | `id`, `version`, `bloqueId`; devuelve ese bloque a `por-agendar`. |
 | `desagendar-todo` | `id`, `version`; devuelve todos los bloques agendados pendientes a `por-agendar` (conserva historial). |
 | `borrar` | `id`, `version`; borrado recuperable conservando historial. |
+| `terminar` | `id`, `version`; marca el trabajo o cita como `terminado` con `avisoDot: true` (`!`), valida requisitos previos, pasa bloques agendados actuales/pasados a `realizado` con su historial y elimina futuros y `por-agendar`. |
 
 IDs y títulos deben contener texto; al crear o editar trabajos o citas los títulos admiten hasta 30 caracteres en el valor original. Los títulos largos de hasta 90 caracteres (incluidas conversiones desde Pendientes) siguen siendo válidos si no se modifican; al cambiar el título se aplica el límite de 30. `version` es un entero ≥ 0. El backend comprueba las reglas de dominio al aplicar la escritura diferida: el handler puede reconocer con 202 un lote que después se rechaza por versiones, vínculos o empalmes.
 
@@ -476,14 +510,20 @@ ubicación, orden, separadores, origen ni IDs de actividad.
 | --- | --- | --- |
 | `crear-pendiente` | `titulo`: string; `responsable`: `rolo`, `dot` u `otros`. | `relacion`: objeto de relación de Trabajo Profundo o `null`; por defecto sin relación. |
 | `editar-pendiente` | `id`, `version` y al menos un campo editable. | `titulo`, `responsable` (`rolo`/`dot`/`otros`), `relacion` (`Link` o `null`). Conserva los campos omitidos y deja `estado.tipo: "pendiente-aprobacion"` (`!`) para Rolo. |
-| `completar-pendiente` | `id`: string no vacío ni solo espacios (coincidencia exacta, sin recortar); `version`: entero ≥ 0 del registro consultado. | Ninguno. |
+| `completar-pendiente` | `id`: string no vacío ni solo espacios (coincidencia exacta, sin recortar); `version`: entero ≥ 0 del registro consultado. | Ninguno. Valida en `checkWrite` que sea tarea vigente en tablero, `aprobado` y sin requisitos pendientes (`400`/`404`/`409`). |
+| `mover-pendiente` | `revisionOrden` (entero ≥ 0 de `pendientes`), `id`, `version`, `posicion` (entero ≥ 0, índice 0-based en la lista visible del responsable). | Ninguno. Aplica a pendientes activos o separadores en el tablero. |
+| `crear-separador` | `titulo`: string (hasta 90 caracteres); `responsable`: `rolo`, `dot` u `otros`. | Ninguno. Crea el separador al final del orden del responsable. |
+| `editar-separador` | `id`, `version` (debe ser separador vigente en tablero), `titulo` (string, hasta 90 caracteres). | `responsable` (`rolo`/`dot`/`otros`); por defecto conserva el responsable actual. |
+| `borrar-separador` | `id`, `version` (debe ser separador vigente en tablero). | Ninguno. Elimina definitivamente el separador. |
 | `convertir-a-trabajo` | `id`, `version` (pendiente aprobado de Rolo), `relacion` (`Link`), `bloquesPrevistos` (entero 1–1000). | Ninguno. Conserva `id` estable y deja `avisoDot: true` (`!`). |
-| `convertir-a-pendiente` | `id`, `version` (trabajo abierto sin bloques realizados). | Ninguno. Conserva `id` estable y relación; deja `estado.tipo: "pendiente-aprobacion"` (`!`). |
+| `convertir-a-pendiente` | `id`, `version` (trabajo abierto **sin bloques realizados**). | Ninguno. Conserva `id` estable y relación; deja `estado.tipo: "pendiente-aprobacion"` (`!`). Rechaza en `checkWrite` si hay bloques realizados. |
+| `mover-a-box` | `tipo` (`pendiente`, `trabajo`, `cita`, `oportunidad` o `responsabilidad`), `id`, `version`. | Ninguno. `trabajo`/`cita` actúan como alias sobre trabajos y citas; `oportunidad`/`responsabilidad` sobre oportunidades y responsabilidades. |
+| `reactivar-box` | `tipo` (`pendiente`, `trabajo`, `cita`, `oportunidad` o `responsabilidad`), `id`, `version`. | Ninguno. Mismos alias que `mover-a-box`. |
 | `crear-proceso` | `cliente`: string; `plantillaId` (ID de plantilla existente) o `tipo` (`nueva-oti` / `entregas` / ID de plantilla); `fechaInicio`: string de fecha real `AAAA-MM-DD`. | `contexto`: string, `""`. Genera automáticamente los pendientes vinculados de la plantilla (con flujo normal de aprobación y requisitos previos). |
 | `crear-oportunidad` | `titulo`: string; `categoria`: `ventex`, `contratista` o `personal`; `tipo`: `oportunidad` o `responsabilidad`; `facilidad`, `cercania`, `potencial`: enteros de 1 a 5. | `notas`, `fuente`: strings, `""`; `propuesta`: booleano, `true` (al crear como Dot se registra siempre por validar). |
 | `editar-oportunidad` | `id`, `version` y al menos un campo editable. | `titulo`, `categoria`, `tipo`, `facilidad`, `cercania`, `potencial`, `notas`, `fuente`. Conserva `id`, vínculos y campos omitidos; marca `revision: {"estado":"pendiente","usuario":"rolo"}` (`!`). |
 | `sugerir-completado` | `id` y `version`, con los mismos tipos que al completar pendientes. | Ninguno. |
-| `gestionar-agenda` | `cambios`: lista cerrada de 1 a 100 operaciones descritas en Trabajo Profundo. | Ninguno. |
+| `gestionar-agenda` | `cambios`: lista cerrada de 1 a 100 operaciones descritas en Trabajo Profundo (incluido `terminar`). | Ninguno. |
 
 Títulos y cliente deben contener texto no vacío tras quitar espacios y admitir
 como máximo 90 caracteres en el valor original. `contexto` admite 240; `notas` y
@@ -499,9 +539,10 @@ valoraciones. `fechaInicio` es un dato del proceso, no el reloj de creación.
   de los tres responsables. La oportunidad/responsabilidad nace activa, sin
   sugerencia de completado, marcada como `propuesta: true` (por validar) y con revisión humana pendiente de Rolo. El proceso nace activo con su plantilla actual.
 - Completar solicita `Done`, no alterna la casilla. Por esta API de Dot, un pendiente
-  sin aprobación no puede completarse. Si estaba aprobado, Dot lo deja con cumplimiento pendiente
-  de revisión de Rolo: sigue entre activos hasta confirmación en el tablero.
-  Enviar de nuevo el estado completado no confirma una revisión existente.
+  sin aprobación, en Box, descartado, separador o con requisitos pendientes se rechaza tempranamente en `checkWrite` (`400 validacion_rechazada`).
+  Si estaba aprobado y cumple requisitos, Dot lo deja con cumplimiento pendiente
+  de revisión de Rolo (`cumplimiento-pendiente-revision`): sigue entre activos hasta confirmación en el tablero.
+  Enviar de nuevo el estado completado también se rechaza si ya está completado.
   La consulta tampoco inicia ni cumple la espera de tres segundos.
   En el tablero, Rolo sí puede completar pendientes cuyo responsable es Dot sin
   aprobación previa; el cumplimiento queda pendiente de revisión por Dot.
@@ -509,13 +550,13 @@ valoraciones. `fechaInicio` es un dato del proceso, no el reloj de creación.
 - Se conservan texto, responsable, orden y vínculos del pendiente existente.
   El cumplimiento vinculado no termina la parte del proceso hasta su confirmación
   definitiva; no se modifican directamente casillas, notas ni revisiones del proceso.
-  Por esta API, un registro en Box requiere reactivarse antes de modificarlo o completarlo.
+  Por esta API, un registro en Box requiere reactivarse con `POST /_r/reactivar-box` antes de modificarlo o completarlo.
   El tablero visual sí permite completar directamente desde Box, conservando su ubicación.
   Los descartados deben restaurarse; procesos completados siguen siendo de consulta.
 - Sugerir solo marca la sugerencia de un registro activo del tablero, sin confirmar
   su revisión humana ni completarlo. No se puede sugerir en Box, descartados o
   completados. No hay ruta para retirar la sugerencia, reabrir, aprobar, reconocer
-  avisos, enviar actividades a Pendientes, mover a Box ni borrar pendientes, procesos u oportunidades por API. El borrado de un trabajo solo puede proponerse para revisión de Rolo. Solo Rolo puede
+  avisos, enviar o borrar pendientes (tareas), procesos u oportunidades por API. El borrado recuperable de un trabajo o cita puede aplicarse vía `gestionar-agenda` dejando `avisoDot: true`, y un trabajo con bloques realizados no puede convertirse en pendiente. Solo Rolo puede
   cerrar definitivamente procesos y oportunidades conforme a sus restricciones.
   Desde el tablero, Rolo puede borrar definitivamente oportunidades y responsabilidades
   de «Descartados» o «Completados», con confirmación y versión vigente, siempre que
@@ -556,8 +597,14 @@ revisión posterior. Las parejas `operacion`/`recurso` son:
 | `crear-pendiente` | `crear-pendiente` | `pendientes` | `null` |
 | `editar-pendiente` | `editar-pendiente` | `pendientes` | ID existente enviado. |
 | `completar-pendiente` | `completar-pendiente` | `pendientes` | ID existente enviado. |
+| `mover-pendiente` | `mover-pendiente` | `pendientes` | ID existente enviado. |
+| `crear-separador` | `crear-separador` | `pendientes` | `null` |
+| `editar-separador` | `editar-separador` | `pendientes` | ID existente enviado. |
+| `borrar-separador` | `borrar-separador` | `pendientes` | ID existente enviado. |
 | `convertir-a-trabajo` | `convertir-a-trabajo` | `trabajo-profundo` | ID existente enviado. |
 | `convertir-a-pendiente` | `convertir-a-pendiente` | `pendientes` | ID existente enviado. |
+| `mover-a-box` | `mover-a-box` | `pendientes`, `trabajo-profundo` u `oportunidades` (según `tipo`). | ID existente enviado. |
+| `reactivar-box` | `reactivar-box` | `pendientes`, `trabajo-profundo` u `oportunidades` (según `tipo`). | ID existente enviado. |
 | `crear-proceso` | `crear-proceso` | `procesos` | `null` |
 | `crear-oportunidad` | `crear-oportunidad` | `oportunidades` | `null` |
 | `editar-oportunidad` | `editar-oportunidad` | `oportunidades` | ID existente enviado. |
@@ -767,6 +814,80 @@ curl --fail-with-body --silent --show-error \
   --header "@$WRITE_HEADER_FILE" \
   --header 'Content-Type: application/json; charset=utf-8' \
   --data '{"revisionEsperada":43,"cambios":[{"tipo":"crear-trabajo","titulo":"Sesión ficticia","relacion":{"tipo":"oportunidad","id":"oportunidad-demo-1"},"bloquesPrevistos":2,"horario":{"fecha":"2026-11-02","hora":"09:00"}}]}'
+```
+
+Terminar un trabajo o cita en Trabajo Profundo (deja `avisoDot: true` para revisión de Rolo):
+
+```sh
+curl --fail-with-body --silent --show-error \
+  --request POST "$BASE_URL/_r/gestionar-agenda" \
+  --header "@$WRITE_HEADER_FILE" \
+  --header 'Content-Type: application/json; charset=utf-8' \
+  --data '{"revisionEsperada":43,"cambios":[{"tipo":"terminar","id":"work-7","version":2}]}'
+```
+
+Consultar trabajos y citas en Box:
+
+```sh
+curl --fail-with-body --silent --show-error \
+  --request POST "$BASE_URL/_r/trabajo-profundo" \
+  --header "@$READ_HEADER_FILE" \
+  --header 'Content-Type: application/json; charset=utf-8' \
+  --data '{"ubicacion":"box","estado":"todos"}'
+```
+
+Mover un pendiente o separador a la posición 0-based usando `revisionOrden`:
+
+```sh
+curl --fail-with-body --silent --show-error \
+  --request POST "$BASE_URL/_r/mover-pendiente" \
+  --header "@$WRITE_HEADER_FILE" \
+  --header 'Content-Type: application/json; charset=utf-8' \
+  --data '{"revisionEsperada":43,"revisionOrden":7,"id":"pendiente-demo-1","version":3,"posicion":0}'
+```
+
+Crear, editar y borrar un separador:
+
+```sh
+curl --fail-with-body --silent --show-error \
+  --request POST "$BASE_URL/_r/crear-separador" \
+  --header "@$WRITE_HEADER_FILE" \
+  --header 'Content-Type: application/json; charset=utf-8' \
+  --data '{"revisionEsperada":43,"titulo":"Prioridad alta","responsable":"dot"}'
+```
+
+```sh
+curl --fail-with-body --silent --show-error \
+  --request POST "$BASE_URL/_r/editar-separador" \
+  --header "@$WRITE_HEADER_FILE" \
+  --header 'Content-Type: application/json; charset=utf-8' \
+  --data '{"revisionEsperada":44,"id":"sep-demo-1","version":1,"titulo":"Urgentes","responsable":"rolo"}'
+```
+
+```sh
+curl --fail-with-body --silent --show-error \
+  --request POST "$BASE_URL/_r/borrar-separador" \
+  --header "@$WRITE_HEADER_FILE" \
+  --header 'Content-Type: application/json; charset=utf-8' \
+  --data '{"revisionEsperada":45,"id":"sep-demo-1","version":2}'
+```
+
+Mover a Box y reactivar desde Box (admite `pendiente`, alias `trabajo`/`cita` y alias `oportunidad`/`responsabilidad`):
+
+```sh
+curl --fail-with-body --silent --show-error \
+  --request POST "$BASE_URL/_r/mover-a-box" \
+  --header "@$WRITE_HEADER_FILE" \
+  --header 'Content-Type: application/json; charset=utf-8' \
+  --data '{"revisionEsperada":45,"tipo":"cita","id":"work-8","version":1}'
+```
+
+```sh
+curl --fail-with-body --silent --show-error \
+  --request POST "$BASE_URL/_r/reactivar-box" \
+  --header "@$WRITE_HEADER_FILE" \
+  --header 'Content-Type: application/json; charset=utf-8' \
+  --data '{"revisionEsperada":46,"tipo":"responsabilidad","id":"oportunidad-demo-1","version":3}'
 ```
 
 En escrituras, validar HTTP `202` y el JSON de recepción esperado (incluidos

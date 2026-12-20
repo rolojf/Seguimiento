@@ -1,6 +1,7 @@
 module Domain exposing (..)
 
 import Dict exposing (Dict)
+import WorkDate
 import WorkPlan as W
 
 
@@ -261,9 +262,16 @@ type ActivityTarget
     | WorkTarget Ref
 
 
+type alias DailySlot =
+    { day : WorkDate.Day
+    , hour : Int -- 7..22 (representa 07:00..22:00)
+    }
+
+
 type alias ActivityState =
     { requirements : List Requirement
     , workOrder : List String
+    , dailySlots : Dict String DailySlot
     }
 
 
@@ -330,6 +338,12 @@ type Change
     | ConvertToPending Int Ref
     | MoveWork Int Ref Int
     | ConfirmImpact Int Impact Change
+    | AssignDailySlot Ref WorkDate.Day Int
+    | ClearDailySlot Ref
+    | PurgeOldCompleted Owner
+    | BoxWork Ref
+    | ReactivateWork Ref
+    | MovePendingToPosition Ref Int Int -- (ref, expectedOrderRevision, targetPosition 0-based)
 
 
 empty : Board
@@ -342,7 +356,7 @@ empty =
     , revision = 0
     , pendingOrderRevision = 0
     , schedule = W.emptyAgenda
-    , activity = { requirements = [], workOrder = [] }
+    , activity = { requirements = [], workOrder = [], dailySlots = Dict.empty }
     }
 
 
@@ -666,7 +680,89 @@ activityLink item =
 
 activityDone : Actividad -> Bool
 activityDone item =
-    pendingIsComplete (PendingTask item.title item.status)
+    case item.modalidad of
+        Trabajo _ _ ->
+            case item.status of
+                CompletedBy _ _ ->
+                    True
+
+                LegacyCompleted ->
+                    True
+
+                _ ->
+                    False
+
+        Cita _ _ ->
+            case item.status of
+                CompletedBy _ _ ->
+                    True
+
+                LegacyCompleted ->
+                    True
+
+                _ ->
+                    False
+
+        _ ->
+            pendingIsComplete (PendingTask item.title item.status)
+
+
+boxedWorks : Board -> List Actividad
+boxedWorks board =
+    Dict.values board.activities
+        |> List.filter
+            (\item ->
+                not item.deleted
+                    && item.location
+                    == InBox
+                    && not (activityDone item)
+                    && (case item.modalidad of
+                            Trabajo _ _ ->
+                                True
+
+                            Cita _ _ ->
+                                True
+
+                            _ ->
+                                False
+                       )
+            )
+        |> List.sortWith
+            (\a b ->
+                case compare b.updatedAt a.updatedAt of
+                    EQ ->
+                        compare a.id b.id
+
+                    order ->
+                        order
+            )
+
+
+workHasRealized : W.Work -> Bool
+workHasRealized work =
+    List.any
+        (\block ->
+            case block.state of
+                W.Realized _ _ ->
+                    True
+
+                W.Started _ _ ->
+                    True
+
+                _ ->
+                    False
+        )
+        work.blocks
+
+
+activityHasRealized : Actividad -> Bool
+activityHasRealized item =
+    case asWork item of
+        Just work ->
+            workHasRealized work
+
+        Nothing ->
+            False
 
 
 asPending : Actividad -> Maybe Pending
@@ -718,11 +814,15 @@ asWork item =
             , blocks = blocks
             , version = item.version
             , notice =
-                if item.status == AwaitingApproval UserOne then
-                    W.DotChanged
+                case item.status of
+                    AwaitingApproval UserOne ->
+                        W.DotChanged
 
-                else
-                    W.Clear
+                    CompletedBy _ (NeedsReview UserOne) ->
+                        W.DotChanged
+
+                    _ ->
+                        W.Clear
             , status =
                 if item.deleted then
                     W.Deleted
@@ -732,6 +832,7 @@ asWork item =
 
                 else
                     W.Open
+            , inBox = item.location == InBox
             }
     in
     case item.modalidad of
@@ -780,7 +881,11 @@ putWork now work board =
                         Approved
 
                 W.Finished ->
-                    CompletedBy UserOne Reviewed
+                    if work.notice == W.DotChanged then
+                        CompletedBy UserTwo (NeedsReview UserOne)
+
+                    else
+                        CompletedBy UserOne Reviewed
 
                 W.Deleted ->
                     if work.notice == W.DotChanged then

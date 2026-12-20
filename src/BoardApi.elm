@@ -1,5 +1,6 @@
 module BoardApi exposing (Endpoint(..), Query, QueryError(..), WriteEndpoint(..), WriteError(..), WriteRequest, applyWrite, checkWrite, decode, decodeWrite, receivedWrite, run)
 
+import Activity
 import BoardStore
 import Dict
 import Domain
@@ -72,13 +73,25 @@ type WriteEndpoint
     = NewPendingEndpoint
     | EditPendingEndpoint
     | DonePendingEndpoint
+    | MovePendingEndpoint
+    | NewSeparatorEndpoint
+    | EditSeparatorEndpoint
+    | DeleteSeparatorEndpoint
     | ConvertToWorkEndpoint
     | ConvertToPendingEndpoint
+    | BoxEndpoint
+    | ReactivateBoxEndpoint
     | NewProcessEndpoint
     | NewOpportunityEndpoint
     | EditOpportunityEndpoint
     | SuggestDoneEndpoint
     | ManageAgendaEndpoint
+
+
+type BoxKind
+    = BoxPendingKind
+    | BoxWorkKind
+    | BoxOpportunityKind
 
 
 type WriteRequest
@@ -108,8 +121,14 @@ type WriteOperation
     = NewPending Domain.PendingFields (Maybe WorkPlan.Link)
     | EditPending Domain.Ref PendingPatch
     | DonePending Domain.Ref
+    | MovePending Domain.Ref Int Int
+    | NewSeparator String Domain.Owner
+    | EditSeparator Domain.Ref String (Maybe Domain.Owner)
+    | DeleteSeparator Domain.Ref
     | ConvertToWork Domain.Ref WorkPlan.Link Int
     | ConvertToPending Domain.Ref
+    | MoveToBox BoxKind Domain.Ref
+    | ReactivateFromBox BoxKind Domain.Ref
     | NewProcess Domain.ProcessFields
     | NewOpportunity Domain.OpportunityFields
     | EditOpportunity Domain.Ref OpportunityPatch
@@ -459,6 +478,32 @@ decodeWrite endpoint value =
                 DonePendingEndpoint ->
                     ( [ "id", "version" ], Decode.map DonePending referenceDecoder )
 
+                MovePendingEndpoint ->
+                    ( [ "revisionOrden", "id", "version", "posicion" ]
+                    , Decode.map3 MovePending
+                        referenceDecoder
+                        (Decode.field "revisionOrden" (boundedInt 0))
+                        (Decode.field "posicion" (boundedInt 0))
+                    )
+
+                NewSeparatorEndpoint ->
+                    ( [ "titulo", "responsable" ]
+                    , Decode.map2 NewSeparator
+                        (Decode.field "titulo" Decode.string)
+                        (Decode.field "responsable" ownerDecoder)
+                    )
+
+                EditSeparatorEndpoint ->
+                    ( [ "id", "version", "titulo", "responsable" ]
+                    , Decode.map3 EditSeparator
+                        referenceDecoder
+                        (Decode.field "titulo" Decode.string)
+                        (optionalField "responsable" Nothing (Decode.map Just ownerDecoder))
+                    )
+
+                DeleteSeparatorEndpoint ->
+                    ( [ "id", "version" ], Decode.map DeleteSeparator referenceDecoder )
+
                 ConvertToWorkEndpoint ->
                     ( [ "id", "version", "relacion", "bloquesPrevistos" ]
                     , Decode.map3 ConvertToWork
@@ -469,6 +514,16 @@ decodeWrite endpoint value =
 
                 ConvertToPendingEndpoint ->
                     ( [ "id", "version" ], Decode.map ConvertToPending referenceDecoder )
+
+                BoxEndpoint ->
+                    ( [ "tipo", "id", "version" ]
+                    , Decode.map2 MoveToBox (Decode.field "tipo" boxKindDecoder) referenceDecoder
+                    )
+
+                ReactivateBoxEndpoint ->
+                    ( [ "tipo", "id", "version" ]
+                    , Decode.map2 ReactivateFromBox (Decode.field "tipo" boxKindDecoder) referenceDecoder
+                    )
 
                 NewProcessEndpoint ->
                     ( [ "cliente", "tipo", "plantillaId", "fechaInicio", "contexto" ], Decode.map NewProcess processFieldsDecoder )
@@ -500,6 +555,26 @@ decodeWrite endpoint value =
         |> Result.mapError (\_ -> InvalidWrite)
 
 
+ownerDecoder : Decode.Decoder Domain.Owner
+ownerDecoder =
+    choice
+        [ ( "rolo", Domain.Rolando )
+        , ( "dot", Domain.Dot )
+        , ( "otros", Domain.Others )
+        ]
+
+
+boxKindDecoder : Decode.Decoder BoxKind
+boxKindDecoder =
+    choice
+        [ ( "pendiente", BoxPendingKind )
+        , ( "trabajo", BoxWorkKind )
+        , ( "cita", BoxWorkKind )
+        , ( "oportunidad", BoxOpportunityKind )
+        , ( "responsabilidad", BoxOpportunityKind )
+        ]
+
+
 pendingFieldsDecoder : Decode.Decoder Domain.PendingFields
 pendingFieldsDecoder =
     Decode.map2
@@ -507,14 +582,7 @@ pendingFieldsDecoder =
             { content = Domain.PendingTask titulo Domain.Approved, owner = responsable }
         )
         (Decode.field "titulo" Decode.string)
-        (Decode.field "responsable"
-            (choice
-                [ ( "rolo", Domain.Rolando )
-                , ( "dot", Domain.Dot )
-                , ( "otros", Domain.Others )
-                ]
-            )
-        )
+        (Decode.field "responsable" ownerDecoder)
 
 
 processFieldsDecoder : Decode.Decoder Domain.ProcessFields
@@ -653,14 +721,7 @@ pendingPatchDecoder =
         (optionalField "titulo" Nothing (Decode.map Just Decode.string))
         (optionalField "responsable"
             Nothing
-            (Decode.map Just
-                (choice
-                    [ ( "rolo", Domain.Rolando )
-                    , ( "dot", Domain.Dot )
-                    , ( "otros", Domain.Others )
-                    ]
-                )
-            )
+            (Decode.map Just ownerDecoder)
         )
         (optionalField "relacion" Nothing (Decode.map Just (Decode.nullable WorkCodec.linkDecoder)))
         |> Decode.andThen
@@ -704,6 +765,22 @@ mergePendingPatch patch item =
                     }
 
 
+checkBoardPending : Domain.Ref -> Domain.Board -> Result WriteError Domain.Pending
+checkBoardPending reference board =
+    writeRecord reference (Domain.pendings board)
+        |> Result.andThen
+            (\item ->
+                if item.deleted then
+                    Err (RejectedWrite "El registro está eliminado.")
+
+                else if item.location /= Domain.OnBoard then
+                    Err (RejectedWrite "Reactiva el registro desde Box antes de modificarlo.")
+
+                else
+                    Ok item
+            )
+
+
 checkWrite : WriteRequest -> Domain.Board -> Result WriteError ()
 checkWrite (WriteRequest revision operacion) board =
     if revision /= board.revision then
@@ -742,7 +819,85 @@ checkWrite (WriteRequest revision operacion) board =
                         )
 
             DonePending reference ->
-                writeRecord reference (Domain.pendings board) |> Result.map (\_ -> ())
+                checkBoardPending reference board
+                    |> Result.andThen
+                        (\item ->
+                            case item.fields.content of
+                                Domain.Separator _ ->
+                                    Err (RejectedWrite "Un separador no tiene estado de completado.")
+
+                                Domain.PendingTask _ status ->
+                                    if status /= Domain.Approved then
+                                        Err
+                                            (RejectedWrite
+                                                (case status of
+                                                    Domain.AwaitingApproval _ ->
+                                                        "Primero debe aprobarse el pendiente antes de completarlo."
+
+                                                    _ ->
+                                                        "El pendiente ya está completado."
+                                                )
+                                            )
+
+                                    else
+                                        case Activity.unfinished (Domain.ActivityRef item.id) board of
+                                            [] ->
+                                                Ok ()
+
+                                            missing ->
+                                                Err (RejectedWrite ("No se puede completar todavía. Completa primero: " ++ String.join ", " (List.map (Activity.title board) missing)))
+                        )
+
+            MovePending reference expectedOrderRevision _ ->
+                if expectedOrderRevision /= board.pendingOrderRevision then
+                    Err (RejectedWrite "El orden de pendientes cambió. Recarga antes de mover.")
+
+                else
+                    checkBoardPending reference board
+                        |> Result.andThen
+                            (\item ->
+                                if Domain.pendingIsComplete item.fields.content then
+                                    Err (RejectedWrite "Reabre el pendiente completado antes de moverlo.")
+
+                                else
+                                    Ok ()
+                            )
+
+            NewSeparator title owner ->
+                BoardStore.validatePending { content = Domain.Separator title, owner = owner }
+                    |> Result.mapError RejectedWrite
+
+            EditSeparator reference title maybeOwner ->
+                checkBoardPending reference board
+                    |> Result.andThen
+                        (\item ->
+                            case item.fields.content of
+                                Domain.Separator _ ->
+                                    BoardStore.validatePending
+                                        { content = Domain.Separator title
+                                        , owner = Maybe.withDefault item.fields.owner maybeOwner
+                                        }
+                                        |> Result.mapError RejectedWrite
+
+                                Domain.PendingTask _ _ ->
+                                    Err (RejectedWrite "Solo se pueden editar separadores desde esta ruta.")
+                        )
+
+            DeleteSeparator reference ->
+                writeRecord reference (Domain.pendings board)
+                    |> Result.andThen
+                        (\item ->
+                            if item.location /= Domain.OnBoard then
+                                Err (RejectedWrite "Reactiva el registro desde Box antes de modificarlo.")
+
+                            else
+                                case item.fields.content of
+                                    Domain.Separator _ ->
+                                        Ok ()
+
+                                    Domain.PendingTask _ _ ->
+                                        Err (RejectedWrite "Esta acción solo puede borrar separadores.")
+                        )
 
             ConvertToWork reference link count ->
                 writeRecord reference (Domain.pendings board)
@@ -765,9 +920,106 @@ checkWrite (WriteRequest revision operacion) board =
                             if WorkPlan.isAppointment work || work.status /= WorkPlan.Open then
                                 Err (RejectedWrite "Solo un trabajo abierto puede convertirse en pendiente.")
 
+                            else if work.inBox then
+                                Err (RejectedWrite "Reactiva el registro desde Box antes de modificarlo.")
+
+                            else if Domain.workHasRealized work then
+                                Err (RejectedWrite "Un trabajo con bloques realizados no puede convertirse en pendiente.")
+
                             else
                                 Ok ()
                         )
+
+            MoveToBox kind reference ->
+                case kind of
+                    BoxPendingKind ->
+                        writeRecord reference (Domain.pendings board)
+                            |> Result.andThen
+                                (\item ->
+                                    if item.deleted then
+                                        Err (RejectedWrite "El registro está eliminado.")
+
+                                    else if item.location /= Domain.OnBoard then
+                                        Err (RejectedWrite "El elemento ya está en Box.")
+
+                                    else if Domain.pendingCompletion item.fields.content == Nothing || Domain.pendingIsComplete item.fields.content then
+                                        Err (RejectedWrite "Solo se pueden enviar tareas pendientes a Box.")
+
+                                    else
+                                        Ok ()
+                                )
+
+                    BoxWorkKind ->
+                        writeRecord reference (Domain.works board)
+                            |> Result.andThen
+                                (\work ->
+                                    if work.status == WorkPlan.Deleted then
+                                        Err (RejectedWrite "El registro está eliminado.")
+
+                                    else if work.status == WorkPlan.Finished then
+                                        Err (RejectedWrite "No se puede enviar a Box un trabajo o cita terminado.")
+
+                                    else if work.inBox then
+                                        Err (RejectedWrite "El elemento ya está en Box.")
+
+                                    else
+                                        Ok ()
+                                )
+
+                    BoxOpportunityKind ->
+                        writeRecord reference board.opportunities
+                            |> Result.andThen
+                                (\item ->
+                                    if item.location /= Domain.OnBoard then
+                                        Err (RejectedWrite "El elemento ya está en Box.")
+
+                                    else if not (Domain.opportunityActive item) then
+                                        Err (RejectedWrite "La oportunidad ya no está activa.")
+
+                                    else
+                                        Ok ()
+                                )
+
+            ReactivateFromBox kind reference ->
+                case kind of
+                    BoxPendingKind ->
+                        writeRecord reference (Domain.pendings board)
+                            |> Result.andThen
+                                (\item ->
+                                    if item.deleted then
+                                        Err (RejectedWrite "El registro está eliminado.")
+
+                                    else if item.location /= Domain.InBox then
+                                        Err (RejectedWrite "El elemento ya no está en Box.")
+
+                                    else
+                                        Ok ()
+                                )
+
+                    BoxWorkKind ->
+                        writeRecord reference (Domain.works board)
+                            |> Result.andThen
+                                (\work ->
+                                    if work.status == WorkPlan.Deleted then
+                                        Err (RejectedWrite "El registro está eliminado.")
+
+                                    else if not work.inBox then
+                                        Err (RejectedWrite "El elemento ya no está en Box.")
+
+                                    else
+                                        Ok ()
+                                )
+
+                    BoxOpportunityKind ->
+                        writeRecord reference board.opportunities
+                            |> Result.andThen
+                                (\item ->
+                                    if item.location /= Domain.InBox then
+                                        Err (RejectedWrite "El elemento ya no está en Box.")
+
+                                    else
+                                        Ok ()
+                                )
 
             NewProcess fields ->
                 BoardStore.validateProcess fields
@@ -847,11 +1099,57 @@ applyWrite now ((WriteRequest _ operacion) as request) board =
                                             Domain.SavePending (Domain.Existing reference) item.fields Domain.KeepPosition (Domain.ChangeCompletion Domain.Done)
                                         )
 
+                            MovePending reference expectedOrderRevision targetPos ->
+                                Ok (Domain.MovePendingToPosition reference expectedOrderRevision targetPos)
+
+                            NewSeparator title owner ->
+                                Ok (Domain.SavePending Domain.New (Domain.PendingFields (Domain.Separator title) owner) Domain.KeepPosition Domain.KeepCompletion)
+
+                            EditSeparator reference title maybeOwner ->
+                                writeRecord reference (Domain.pendings board)
+                                    |> Result.map
+                                        (\item ->
+                                            Domain.SavePending
+                                                (Domain.Existing reference)
+                                                (Domain.PendingFields (Domain.Separator title) (Maybe.withDefault item.fields.owner maybeOwner))
+                                                Domain.KeepPosition
+                                                Domain.KeepCompletion
+                                        )
+
+                            DeleteSeparator reference ->
+                                Ok (Domain.PurgeSeparator reference)
+
                             ConvertToWork reference link count ->
                                 Ok (Domain.ConvertToWork board.revision reference link count)
 
                             ConvertToPending reference ->
                                 Ok (Domain.ConvertToPending board.revision reference)
+
+                            MoveToBox kind reference ->
+                                Ok
+                                    (case kind of
+                                        BoxPendingKind ->
+                                            Domain.BoxPending reference
+
+                                        BoxWorkKind ->
+                                            Domain.BoxWork reference
+
+                                        BoxOpportunityKind ->
+                                            Domain.BoxOpportunity reference
+                                    )
+
+                            ReactivateFromBox kind reference ->
+                                Ok
+                                    (case kind of
+                                        BoxPendingKind ->
+                                            Domain.ReactivatePending reference
+
+                                        BoxWorkKind ->
+                                            Domain.ReactivateWork reference
+
+                                        BoxOpportunityKind ->
+                                            Domain.ReactivateOpportunity reference
+                                    )
 
                             NewProcess fields ->
                                 Ok (Domain.CreateProcess fields)
@@ -892,11 +1190,29 @@ receivedWrite (WriteRequest revision operacion) =
                 DonePending reference ->
                     ( "completar-pendiente", "pendientes", Just reference.id )
 
+                MovePending reference _ _ ->
+                    ( "mover-pendiente", "pendientes", Just reference.id )
+
+                NewSeparator _ _ ->
+                    ( "crear-separador", "pendientes", Nothing )
+
+                EditSeparator reference _ _ ->
+                    ( "editar-separador", "pendientes", Just reference.id )
+
+                DeleteSeparator reference ->
+                    ( "borrar-separador", "pendientes", Just reference.id )
+
                 ConvertToWork reference _ _ ->
                     ( "convertir-a-trabajo", "trabajo-profundo", Just reference.id )
 
                 ConvertToPending reference ->
                     ( "convertir-a-pendiente", "pendientes", Just reference.id )
+
+                MoveToBox kind reference ->
+                    ( "mover-a-box", boxResource kind, Just reference.id )
+
+                ReactivateFromBox kind reference ->
+                    ( "reactivar-box", boxResource kind, Just reference.id )
 
                 NewProcess _ ->
                     ( "crear-proceso", "procesos", Nothing )
@@ -924,25 +1240,37 @@ receivedWrite (WriteRequest revision operacion) =
         ]
 
 
+boxResource : BoxKind -> String
+boxResource kind =
+    case kind of
+        BoxPendingKind ->
+            "pendientes"
+
+        BoxWorkKind ->
+            "trabajo-profundo"
+
+        BoxOpportunityKind ->
+            "oportunidades"
+
+
 run : Maybe Int -> Query -> Domain.Board -> Result QueryError Encode.Value
 run clock query board =
     case query of
         PendingQuery opciones ->
-            -- Los separadores no consumen posiciones ni cuentan en el total de la API.
             selectPending opciones board
-                |> List.filterMap (encodePending board)
+                |> List.map (encodePending board)
                 |> paginate opciones.pagina board.revision
-                |> Result.map (encodePage PendingEndpoint identity)
+                |> Result.map (encodePage PendingEndpoint (Just board.pendingOrderRevision) identity)
 
         ProcessQuery opciones ->
             selectProcesses opciones board
                 |> paginate opciones.pagina board.revision
-                |> Result.map (encodePage ProcessEndpoint (encodeProcess board))
+                |> Result.map (encodePage ProcessEndpoint Nothing (encodeProcess board))
 
         OpportunityQuery opciones ->
             selectOpportunities opciones board
                 |> paginate opciones.pagina board.revision
-                |> Result.map (encodePage OpportunityEndpoint encodeOpportunity)
+                |> Result.map (encodePage OpportunityEndpoint Nothing encodeOpportunity)
 
         WorkQuery options ->
             WorkApi.run clock options board |> Result.mapError InvalidQuery
@@ -978,17 +1306,7 @@ selectPending opciones board =
                         |> List.reverse
     in
     seleccion
-        |> List.filter
-            (\item ->
-                matches opciones.identificador item.id
-                    && (case item.fields.content of
-                            Domain.PendingTask _ _ ->
-                                True
-
-                            Domain.Separator _ ->
-                                False
-                       )
-            )
+        |> List.filter (\item -> matches opciones.identificador item.id)
 
 
 selectProcesses : ProcessOptions -> Domain.Board -> List Domain.Process
@@ -1092,8 +1410,8 @@ paginate solicitud revision items =
             }
 
 
-encodePage : Endpoint -> (a -> Encode.Value) -> Page a -> Encode.Value
-encodePage endpoint encodeItem pagina =
+encodePage : Endpoint -> Maybe Int -> (a -> Encode.Value) -> Page a -> Encode.Value
+encodePage endpoint orderRevision encodeItem pagina =
     let
         recurso =
             case endpoint of
@@ -1108,17 +1426,28 @@ encodePage endpoint encodeItem pagina =
 
                 WorkEndpoint ->
                     "trabajo-profundo"
+
+        extraFields =
+            case ( endpoint, orderRevision ) of
+                ( PendingEndpoint, Just rev ) ->
+                    [ ( "revisionOrden", Encode.int rev ) ]
+
+                _ ->
+                    []
     in
     Encode.object
-        [ ( "version", Encode.int apiVersion )
-        , ( "recurso", Encode.string recurso )
-        , ( "revision", Encode.int pagina.revision )
-        , ( "total", Encode.int pagina.total )
-        , ( "desplazamiento", Encode.int pagina.desplazamiento )
-        , ( "limite", Encode.int (pageSizeValue pagina.limite) )
-        , ( "items", Encode.list encodeItem pagina.items )
-        , ( "siguiente", encodeMaybe encodeCursor pagina.siguiente )
-        ]
+        ([ ( "version", Encode.int apiVersion )
+         , ( "recurso", Encode.string recurso )
+         , ( "revision", Encode.int pagina.revision )
+         ]
+            ++ extraFields
+            ++ [ ( "total", Encode.int pagina.total )
+               , ( "desplazamiento", Encode.int pagina.desplazamiento )
+               , ( "limite", Encode.int (pageSizeValue pagina.limite) )
+               , ( "items", Encode.list encodeItem pagina.items )
+               , ( "siguiente", encodeMaybe encodeCursor pagina.siguiente )
+               ]
+        )
 
 
 encodeCursor : PageCursor -> Encode.Value
@@ -1135,30 +1464,40 @@ pageSizeValue (PageSize limite) =
     limite
 
 
-encodePending : Domain.Board -> Domain.Pending -> Maybe Encode.Value
+encodePending : Domain.Board -> Domain.Pending -> Encode.Value
 encodePending board item =
     case item.fields.content of
-        Domain.Separator _ ->
-            Nothing
+        Domain.Separator titulo ->
+            Encode.object
+                [ ( "id", Encode.string item.id )
+                , ( "version", Encode.int item.version )
+                , ( "tipo", Encode.string "separador" )
+                , ( "titulo", Encode.string titulo )
+                , ( "responsable", encodeOwner item.fields.owner )
+                , ( "posicion", Encode.int item.position )
+                , ( "ubicacion", encodeLocation item.location )
+                , ( "eliminado", Encode.bool item.deleted )
+                , ( "creadoEn", Encode.string item.createdAt )
+                , ( "actualizadoEn", Encode.string item.updatedAt )
+                ]
 
         Domain.PendingTask titulo estado ->
-            Just
-                (Encode.object
-                    [ ( "id", Encode.string item.id )
-                    , ( "version", Encode.int item.version )
-                    , ( "titulo", Encode.string titulo )
-                    , ( "modalidad", Encode.string "simple" )
-                    , ( "responsable", encodeOwner item.fields.owner )
-                    , ( "posicion", Encode.int item.position )
-                    , ( "ubicacion", encodeLocation item.location )
-                    , ( "descartado", Encode.bool item.deleted )
-                    , ( "estado", encodePendingStatus estado )
-                    , ( "origen", encodeOrigin item.origin )
-                    , ( "relacion", encodeMaybe WorkCodec.link (Domain.pendingLink board item) )
-                    , ( "creadoEn", Encode.string item.createdAt )
-                    , ( "actualizadoEn", Encode.string item.updatedAt )
-                    ]
-                )
+            Encode.object
+                [ ( "id", Encode.string item.id )
+                , ( "version", Encode.int item.version )
+                , ( "tipo", Encode.string "pendiente" )
+                , ( "titulo", Encode.string titulo )
+                , ( "modalidad", Encode.string "simple" )
+                , ( "responsable", encodeOwner item.fields.owner )
+                , ( "posicion", Encode.int item.position )
+                , ( "ubicacion", encodeLocation item.location )
+                , ( "descartado", Encode.bool item.deleted )
+                , ( "estado", encodePendingStatus estado )
+                , ( "origen", encodeOrigin item.origin )
+                , ( "relacion", encodeMaybe WorkCodec.link (Domain.pendingLink board item) )
+                , ( "creadoEn", Encode.string item.createdAt )
+                , ( "actualizadoEn", Encode.string item.updatedAt )
+                ]
 
 
 encodeProcess : Domain.Board -> Domain.Process -> Encode.Value
@@ -1170,7 +1509,7 @@ encodeProcess board proceso =
         vinculados =
             Dict.values (Domain.pendings board)
                 |> List.filter (\item -> Domain.pendingLink board item == Just (WorkPlan.ProcessLink proceso.id))
-                |> List.filterMap (encodePending board)
+                |> List.map (encodePending board)
 
         actividades =
             Domain.linkedActivities (WorkPlan.ProcessLink proceso.id) board
@@ -1178,7 +1517,7 @@ encodeProcess board proceso =
                     (\item ->
                         case Domain.asPending item of
                             Just pending ->
-                                encodePending board pending
+                                Just (encodePending board pending)
 
                             Nothing ->
                                 Domain.asWork item |> Maybe.map WorkCodec.work

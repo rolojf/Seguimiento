@@ -1,4 +1,4 @@
-module DeepWork exposing (Model, Msg(..), finishWork, init, initCmd, isEditingOpen, isLocal, isModal, listView, openWorkIds, scheduleView, settle, subscriptions, update, view, workIds)
+module DeepWork exposing (Model, Msg(..), UnifiedHooks, endDrag, finishWork, hasOpenOverlay, init, initCmd, isEditingOpen, isLocal, isModal, listView, openWorkIds, scheduleView, settle, startWorkDrag, subscriptions, todayDay, update, view, viewUnified, workIds)
 
 import Activity
 import ActivityUi
@@ -33,6 +33,8 @@ type alias Model =
     , link : String
     , count : String
     , unscheduledOpen : Bool
+    , overdueOpen : Bool
+    , highlightedBlock : Maybe ( String, String )
     , relationSelect : RelationSelect.Model
     , editor : DraftMode
     , draftKind : DraftKind
@@ -51,10 +53,29 @@ type alias Model =
     , parentTitle : String
     , parentCategory : Category
     , parentKind : Kind
+    , parentEase : Domain.Rating
+    , parentHeat : Domain.Rating
+    , parentPotential : Domain.Rating
+    , parentProposed : Bool
+    , parentNotes : String
     , parentBefore : Maybe (List String)
     , request : Request
     , scheduling : Maybe ( W.Ref, String )
     , shifts : Dict String String
+    }
+
+
+type alias UnifiedHooks msg =
+    { toMsg : Msg -> msg
+    , sidebar : Html msg
+    , hasDraggedPending : Bool
+    , onDragWorkStart : Domain.Ref -> Bool -> msg
+    , onDragEnd : msg
+    , onDropPendingToUnscheduled : msg
+    , onDragPendingFromTodayStart : Domain.Ref -> Maybe W.Link -> msg
+    , onDropPendingToTodayHour : Day -> Int -> msg
+    , onToggleTodayPending : Domain.Ref -> msg
+    , onClearTodayPending : Domain.Ref -> msg
     }
 
 
@@ -120,6 +141,8 @@ type Msg
     | SetDraftKind DraftKind
     | RelationSelectMsg RelationSelect.Msg
     | ToggleUnscheduled
+    | ToggleOverdue
+    | JumpToOverdue String String Day
     | Count String
     | Save
     | Resize Int Int
@@ -142,6 +165,7 @@ type Msg
     | Place
     | Unplace
     | Do W.Command
+    | SendToBox W.Ref
     | Delete String
     | ToggleSlot W.Slot
     | ToggleDay
@@ -155,6 +179,11 @@ type Msg
     | ParentTitle String
     | ParentCategory Category
     | ParentKind Kind
+    | ParentEase Domain.Rating
+    | ParentHeat Domain.Rating
+    | ParentPotential Domain.Rating
+    | ParentProposed Bool
+    | ParentNotes String
     | CreateParent
     | Ignore
     | ActivityAction ActivityUi.Msg
@@ -174,6 +203,8 @@ init =
     , link = ""
     , count = "1"
     , unscheduledOpen = False
+    , overdueOpen = False
+    , highlightedBlock = Nothing
     , relationSelect = RelationSelect.init
     , editor = ClosedEditor
     , draftKind = WorkDraft
@@ -192,6 +223,11 @@ init =
     , parentTitle = ""
     , parentCategory = Ventex
     , parentKind = OpportunityKind
+    , parentEase = Domain.Three
+    , parentHeat = Domain.Three
+    , parentPotential = Domain.Three
+    , parentProposed = False
+    , parentNotes = ""
     , parentBefore = Nothing
     , request = Idle
     , scheduling = Nothing
@@ -254,6 +290,15 @@ isLocal msg =
         RelationSelectMsg _ ->
             True
 
+        ToggleUnscheduled ->
+            True
+
+        ToggleOverdue ->
+            True
+
+        JumpToOverdue _ _ _ ->
+            True
+
         _ ->
             False
 
@@ -261,6 +306,29 @@ isLocal msg =
 isModal : Model -> Bool
 isModal model =
     model.listing /= NoListing || model.scheduling /= Nothing
+
+
+hasOpenOverlay : Model -> Bool
+hasOpenOverlay model =
+    model.menu
+        /= Nothing
+        || model.editor
+        /= ClosedEditor
+        || model.listing
+        /= NoListing
+        || model.scheduling
+        /= Nothing
+        || RelationSelect.isOpen model.relationSelect
+
+
+startWorkDrag : String -> Model -> Model
+startWorkDrag id model =
+    { model | drag = Just (WholeWork id), chosen = Nothing, blocking = False, editor = ClosedEditor, relationSelect = RelationSelect.close model.relationSelect, menu = Nothing, highlightedBlock = Nothing }
+
+
+endDrag : Model -> Model
+endDrag model =
+    { model | drag = Nothing }
 
 
 settle : Result String () -> Model -> Model
@@ -274,7 +342,7 @@ settle result model =
                 { model | error = Nothing, request = Idle }
 
             else
-                { model | title = "", editor = ClosedEditor, relationSelect = RelationSelect.close model.relationSelect, chosen = Nothing, drag = Nothing, menu = Nothing, error = Nothing, lunchEditing = False, request = Idle }
+                { model | title = "", editor = ClosedEditor, relationSelect = RelationSelect.close model.relationSelect, chosen = Nothing, drag = Nothing, menu = Nothing, highlightedBlock = Nothing, error = Nothing, lunchEditing = False, request = Idle }
 
 
 update : User -> Maybe W.Link -> Msg -> Board -> Model -> ( Model, Cmd Msg, Maybe Change )
@@ -381,6 +449,36 @@ update user selectedLink msg board model =
 
                             else
                                 model.parentTitle
+                        , parentEase =
+                            if newParent /= Nothing then
+                                Domain.Three
+
+                            else
+                                model.parentEase
+                        , parentHeat =
+                            if newParent /= Nothing then
+                                Domain.Three
+
+                            else
+                                model.parentHeat
+                        , parentPotential =
+                            if newParent /= Nothing then
+                                Domain.Three
+
+                            else
+                                model.parentPotential
+                        , parentProposed =
+                            if newParent /= Nothing then
+                                False
+
+                            else
+                                model.parentProposed
+                        , parentNotes =
+                            if newParent /= Nothing then
+                                ""
+
+                            else
+                                model.parentNotes
                     }
             in
             local
@@ -431,6 +529,19 @@ update user selectedLink msg board model =
         ToggleUnscheduled ->
             local { model | unscheduledOpen = not model.unscheduledOpen }
 
+        ToggleOverdue ->
+            local { model | overdueOpen = not model.overdueOpen }
+
+        JumpToOverdue workId blockId slotDay ->
+            local
+                (selectDay board slotDay
+                    { model
+                        | scope = Calendar.Week
+                        , highlightedBlock = Just ( workId, blockId )
+                        , menu = Nothing
+                    }
+                )
+
         Count count ->
             local { model | count = count }
 
@@ -445,12 +556,18 @@ update user selectedLink msg board model =
                 { model
                     | draftKind = WorkDraft
                     , relationSelect = RelationSelect.close model.relationSelect
+                    , title =
+                        if model.editor == ClosedEditor then
+                            model.title
+
+                        else
+                            ""
                     , link =
                         if model.editor == ClosedEditor then
                             selectedLink |> Maybe.map W.linkId |> Maybe.withDefault ""
 
                         else
-                            model.link
+                            ""
                     , count =
                         if model.editor == ClosedEditor then
                             "1"
@@ -469,16 +586,16 @@ update user selectedLink msg board model =
             ( model, Task.attempt Focused (Browser.Dom.focus target), Nothing )
 
         OpenMenu work block anchor ->
-            local { model | menu = Just { work = work, block = block, selected = firstPending board work block, anchor = anchor } }
+            local { model | menu = Just { work = work, block = block, selected = firstPending board work block, anchor = anchor }, highlightedBlock = Nothing }
 
         CloseOverlay ->
             if model.menu /= Nothing then
-                local { model | menu = Nothing }
+                local { model | menu = Nothing, highlightedBlock = Nothing }
 
             else
                 let
                     next =
-                        { model | error = Nothing, listing = NoListing, scheduling = Nothing }
+                        { model | error = Nothing, listing = NoListing, scheduling = Nothing, highlightedBlock = Nothing }
                 in
                 case model.editor of
                     AtSlot slot _ ->
@@ -506,21 +623,22 @@ update user selectedLink msg board model =
 
                         else
                             Just { work = work, block = block, selected = firstPending board work block, anchor = anchor }
+                    , highlightedBlock = Nothing
                 }
 
         MenuBlock block ->
-            local { model | menu = Maybe.map (\menu -> { menu | selected = block }) model.menu }
+            local { model | menu = Maybe.map (\menu -> { menu | selected = block }) model.menu, highlightedBlock = Nothing }
 
         ToggleBlocking ->
             if user == UserOne then
-                local { model | blocking = not model.blocking, chosen = Nothing, editor = ClosedEditor, relationSelect = RelationSelect.close model.relationSelect, menu = Nothing }
+                local { model | blocking = not model.blocking, chosen = Nothing, editor = ClosedEditor, relationSelect = RelationSelect.close model.relationSelect, menu = Nothing, highlightedBlock = Nothing }
 
             else
                 local model
 
         ClickSlot slot anchor ->
             if model.menu /= Nothing then
-                local { model | menu = Nothing }
+                local { model | menu = Nothing, highlightedBlock = Nothing }
 
             else if model.chosen /= Nothing then
                 update user selectedLink (Drop slot) board model
@@ -536,7 +654,7 @@ update user selectedLink msg board model =
                 update user selectedLink (ToggleSlot slot) board model
 
             else
-                ( { model | editor = AtSlot slot anchor, relationSelect = RelationSelect.close model.relationSelect, draftKind = WorkDraft, title = "", link = selectedLink |> Maybe.map W.linkId |> Maybe.withDefault "", count = "1", error = Nothing, menu = Nothing }, Task.attempt Focused (Browser.Dom.focus "work-cell-title"), Nothing )
+                ( { model | editor = AtSlot slot anchor, relationSelect = RelationSelect.close model.relationSelect, draftKind = WorkDraft, title = "", link = selectedLink |> Maybe.map W.linkId |> Maybe.withDefault "", count = "1", error = Nothing, menu = Nothing, highlightedBlock = Nothing }, Task.attempt Focused (Browser.Dom.focus "work-cell-title"), Nothing )
 
         Save ->
             let
@@ -608,6 +726,7 @@ update user selectedLink msg board model =
                             , listing = NoListing
                             , error = Nothing
                             , menu = Nothing
+                            , highlightedBlock = Nothing
                           }
                         , Task.attempt Focused (Browser.Dom.focus "work-draft-title")
                         , Nothing
@@ -619,7 +738,7 @@ update user selectedLink msg board model =
         Cancel ->
             let
                 next =
-                    { model | title = "", link = "", editor = ClosedEditor, relationSelect = RelationSelect.close model.relationSelect, chosen = Nothing, menu = Nothing, error = Nothing }
+                    { model | title = "", link = "", editor = ClosedEditor, relationSelect = RelationSelect.close model.relationSelect, chosen = Nothing, menu = Nothing, highlightedBlock = Nothing, error = Nothing }
             in
             case model.editor of
                 AtSlot slot _ ->
@@ -631,7 +750,7 @@ update user selectedLink msg board model =
         ScheduleWork id ->
             case Dict.get id (Domain.works board) of
                 Just work ->
-                    ( { model | scheduling = Just ( refOf work, String.fromInt (W.remaining work) ), chosen = Nothing, drag = Nothing, menu = Nothing, listing = NoListing }
+                    ( { model | scheduling = Just ( refOf work, String.fromInt (W.remaining work) ), chosen = Nothing, drag = Nothing, menu = Nothing, highlightedBlock = Nothing, listing = NoListing }
                     , Task.attempt Focused (Browser.Dom.focus "schedule-count")
                     , Nothing
                     )
@@ -640,13 +759,13 @@ update user selectedLink msg board model =
                     fail "El trabajo ya no existe."
 
         Choose drag ->
-            ( { model | chosen = Just drag, scheduling = Nothing, blocking = False, editor = ClosedEditor, relationSelect = RelationSelect.close model.relationSelect, listing = NoListing, menu = Nothing, moveDate = WorkDate.iso model.day, moveTime = "first" }
+            ( { model | chosen = Just drag, scheduling = Nothing, blocking = False, editor = ClosedEditor, relationSelect = RelationSelect.close model.relationSelect, listing = NoListing, menu = Nothing, highlightedBlock = Nothing, moveDate = WorkDate.iso model.day, moveTime = "first" }
             , Task.attempt Focused (Browser.Dom.focus "work-placement")
             , Nothing
             )
 
         StartDrag drag ->
-            local { model | drag = Just drag, chosen = Nothing, blocking = False, editor = ClosedEditor, relationSelect = RelationSelect.close model.relationSelect, menu = Nothing }
+            local { model | drag = Just drag, chosen = Nothing, blocking = False, editor = ClosedEditor, relationSelect = RelationSelect.close model.relationSelect, menu = Nothing, highlightedBlock = Nothing }
 
         EndDrag ->
             local { model | drag = Nothing }
@@ -700,7 +819,7 @@ update user selectedLink msg board model =
                             let
                                 index =
                                     if model.moveTime == "first" then
-                                        List.range 0 31 |> List.filter (\i -> W.isFree (Domain.agenda board) { day = day, index = i }) |> List.head
+                                        List.range 1 30 |> List.filter (\i -> W.isFree (Domain.agenda board) { day = day, index = i }) |> List.head
 
                                     else
                                         String.toInt model.moveTime
@@ -731,6 +850,12 @@ update user selectedLink msg board model =
         Do command ->
             send command
 
+        SendToBox ref ->
+            ( { model | error = Nothing, drag = Nothing, menu = Nothing, highlightedBlock = Nothing, relationSelect = RelationSelect.close model.relationSelect, request = SavingWork }
+            , Cmd.none
+            , Just (Domain.BoxWork ref)
+            )
+
         Delete id ->
             case Dict.get id (Domain.works board) of
                 Just work ->
@@ -749,22 +874,28 @@ update user selectedLink msg board model =
                         W.blocked (Domain.agenda board) slot.day
 
                     indices =
-                        if List.member slot.index blocked then
+                        (if List.member slot.index blocked then
                             List.filter ((/=) slot.index) blocked
 
-                        else
+                         else
                             slot.index :: blocked
+                        )
+                            |> List.filter (\i -> i >= 1 && i <= 30)
                 in
                 send (W.SetUnavailable slot.day indices)
 
         ToggleDay ->
+            let
+                blocked =
+                    W.blocked (Domain.agenda board) model.day
+            in
             send
                 (W.SetUnavailable model.day
-                    (if List.length (W.blocked (Domain.agenda board) model.day) == 32 then
+                    (if List.all (\i -> List.member i blocked) (List.range 1 30) then
                         []
 
                      else
-                        List.range 0 31
+                        List.range 1 30
                     )
                 )
 
@@ -798,6 +929,29 @@ update user selectedLink msg board model =
         ParentKind value ->
             local { model | parentKind = value }
 
+        ParentEase value ->
+            local { model | parentEase = value }
+
+        ParentHeat value ->
+            local { model | parentHeat = value }
+
+        ParentPotential value ->
+            local { model | parentPotential = value }
+
+        ParentProposed value ->
+            local
+                { model
+                    | parentProposed =
+                        if user == UserOne then
+                            value
+
+                        else
+                            True
+                }
+
+        ParentNotes value ->
+            local { model | parentNotes = value }
+
         CreateParent ->
             if String.isEmpty (String.trim model.parentTitle) then
                 fail "Escribe el título de la relación nueva."
@@ -807,7 +961,21 @@ update user selectedLink msg board model =
                 , Cmd.none
                 , Just
                     (SaveOpportunity Domain.New
-                        { title = String.trim model.parentTitle, category = model.parentCategory, kind = model.parentKind, x = Domain.Three, y = Domain.Three, z = Domain.Three, notes = "", source = "", proposed = user /= UserOne }
+                        { title = String.trim model.parentTitle
+                        , category = model.parentCategory
+                        , kind = model.parentKind
+                        , x = model.parentEase
+                        , y = model.parentHeat
+                        , z = model.parentPotential
+                        , notes = String.trim model.parentNotes
+                        , source = ""
+                        , proposed =
+                            if user /= UserOne then
+                                True
+
+                            else
+                                model.parentProposed
+                        }
                     )
                 )
 
@@ -1003,6 +1171,26 @@ scheduleView board model =
 
 view : SaveState -> User -> Board -> Domain.ActivityFilter -> Model -> Html Msg
 view state user board selected model =
+    viewUnified defaultHooks state user selected board model
+
+
+defaultHooks : UnifiedHooks Msg
+defaultHooks =
+    { toMsg = identity
+    , sidebar = Html.text ""
+    , hasDraggedPending = False
+    , onDragWorkStart = \ref _ -> StartDrag (WholeWork ref.id)
+    , onDragEnd = EndDrag
+    , onDropPendingToUnscheduled = Ignore
+    , onDragPendingFromTodayStart = \_ _ -> Ignore
+    , onDropPendingToTodayHour = \_ _ -> Ignore
+    , onToggleTodayPending = \_ -> Ignore
+    , onClearTodayPending = \_ -> Ignore
+    }
+
+
+viewUnified : UnifiedHooks msg -> SaveState -> User -> Domain.ActivityFilter -> Board -> Model -> Html msg
+viewUnified hooks state user selected board model =
     let
         busy =
             state == Saving
@@ -1017,31 +1205,33 @@ view state user board selected model =
                     Html.text ""
             , Html.fieldset [ A.disabled busy, A.class "work-fieldset" ]
                 [ Html.div [ A.class "work-top-panels" ]
-                    [ editor user board model
-                    , unscheduledDrawer busy user board selected model
+                    [ Html.map hooks.toMsg (editor busy user board model)
+                    , unscheduledDrawer hooks busy user board selected model
+                    , overdueDrawer hooks user board selected model
                     ]
-                , Html.div [ A.class "work-layout" ]
-                    [ Html.div [ A.class "work-calendar" ]
-                        [ manualPlacement user board model
-                        , toolbar user model
+                , Html.div [ A.class "work-unified-layout" ]
+                    [ hooks.sidebar
+                    , Html.div [ A.class "work-calendar" ]
+                        [ Html.map hooks.toMsg (manualPlacement user board model)
+                        , Html.map hooks.toMsg (toolbar user model)
                         , if user == UserOne && model.scope == Calendar.Week then
-                            availability board model
+                            Html.map hooks.toMsg (availability board model)
 
                           else
                             Html.text ""
-                        , calendarView user board selected model
-                        , legend
+                        , calendarView hooks busy user board selected model
+                        , Html.map hooks.toMsg legend
                         , Html.div [ A.class "work-actions" ]
-                            [ Html.button [ A.id (listingTrigger OpenWorks), A.type_ "button", A.class "work-button", E.onClick (ShowListing OpenWorks) ] [ Html.text "Todos los trabajos" ]
-                            , Html.button [ A.id (listingTrigger ArchivedWorks), A.type_ "button", A.class "work-link", E.onClick (ShowListing ArchivedWorks) ] [ Html.text "Ver trabajos terminados y borrados" ]
+                            [ Html.button [ A.id (listingTrigger OpenWorks), A.type_ "button", A.class "work-button", E.onClick (hooks.toMsg (ShowListing OpenWorks)) ] [ Html.text "Todos los trabajos" ]
+                            , Html.button [ A.id (listingTrigger ArchivedWorks), A.type_ "button", A.class "work-link", E.onClick (hooks.toMsg (ShowListing ArchivedWorks)) ] [ Html.text "Ver trabajos terminados y borrados" ]
                             ]
                         ]
                     ]
-                , cellEditor user board model
+                , Html.map hooks.toMsg (cellEditor user board model)
                 , if model.menu /= Nothing then
                     Html.div
                         [ A.class "work-menu-backdrop"
-                        , E.stopPropagationOn "click" (Decode.succeed ( CloseOverlay, True ))
+                        , E.stopPropagationOn "click" (Decode.succeed ( hooks.toMsg CloseOverlay, True ))
                         ]
                         []
 
@@ -1049,7 +1239,7 @@ view state user board selected model =
                     Html.text ""
                 ]
             ]
-        , Html.fieldset [ A.disabled busy, A.class "work-fieldset" ] [ listModal busy user board selected model ]
+        , Html.fieldset [ A.disabled busy, A.class "work-fieldset" ] [ Html.map hooks.toMsg (listModal busy user board selected model) ]
         ]
 
 
@@ -1057,8 +1247,8 @@ view state user board selected model =
 -- The same draft fields serve unscheduled work and an atomic create-at-cell.
 
 
-editor : User -> Board -> Model -> Html Msg
-editor user board model =
+editor : Bool -> User -> Board -> Model -> Html Msg
+editor busy user board model =
     case model.editor of
         AtSlot _ _ ->
             Html.text ""
@@ -1077,19 +1267,63 @@ editor user board model =
                 , draftFields user board model
                 , case model.editor of
                     EditWork ref ->
-                        button (Delete ref.id) "work-danger" "Descartar conservando el historial"
+                        let
+                            missing =
+                                Activity.unfinished (Domain.ActivityRef ref.id) board
+                        in
+                        Html.div []
+                            [ if List.isEmpty missing then
+                                Html.text ""
+
+                              else
+                                Html.p [ A.class "work-muted" ]
+                                    [ Html.text ("Requisitos pendientes: " ++ String.join ", " (List.map (Activity.title board) missing)) ]
+                            , Html.div [ A.class "work-actions" ]
+                                [ Html.button
+                                    [ A.type_ "button"
+                                    , A.class "work-button"
+                                    , A.disabled (busy || user /= UserOne)
+                                    , E.onClick (Do (W.Finish ref))
+                                    ]
+                                    [ Html.text "Completar" ]
+                                , Html.button
+                                    [ A.type_ "button"
+                                    , A.class "work-button"
+                                    , A.disabled busy
+                                    , E.onClick (SendToBox ref)
+                                    ]
+                                    [ Html.text "Mandar a Box" ]
+                                , Html.button
+                                    [ A.type_ "button"
+                                    , A.class "work-danger"
+                                    , A.disabled busy
+                                    , A.title "Descartar conservando el historial"
+                                    , E.onClick (Delete ref.id)
+                                    ]
+                                    [ Html.text "Descartar" ]
+                                ]
+                            ]
 
                     _ ->
                         Html.text ""
                 ]
 
 
-unscheduledDrawer : Bool -> User -> Board -> Domain.ActivityFilter -> Model -> Html Msg
-unscheduledDrawer busy user board selected model =
+unscheduledDrawer : UnifiedHooks msg -> Bool -> User -> Board -> Domain.ActivityFilter -> Model -> Html msg
+unscheduledDrawer hooks busy user board selected model =
     let
         rows =
             Activity.orderedWorks board
-                |> List.filter (\work -> work.status == W.Open && W.remaining work > 0)
+                |> List.filter (\work -> work.status == W.Open && not work.inBox && W.remaining work > 0)
+
+        dropAttrs =
+            if hooks.hasDraggedPending then
+                [ E.preventDefaultOn "dragover" (Decode.succeed ( hooks.toMsg Ignore, True ))
+                , E.custom "drop" (Decode.succeed { message = hooks.onDropPendingToUnscheduled, stopPropagation = True, preventDefault = True })
+                ]
+
+            else
+                []
 
         row work =
             let
@@ -1098,6 +1332,31 @@ unscheduledDrawer busy user board selected model =
 
                 draggable =
                     not busy
+
+                countText =
+                    if Domain.workHasRealized work then
+                        let
+                            doneCount =
+                                List.length (W.realized work)
+                        in
+                        String.fromInt doneCount
+                            ++ (if doneCount == 1 then
+                                    " hecho · "
+
+                                else
+                                    " hechos · "
+                               )
+                            ++ String.fromInt remaining
+                            ++ " pend."
+
+                    else
+                        String.fromInt remaining
+                            ++ (if remaining == 1 then
+                                    " bloque"
+
+                                else
+                                    " bloques"
+                               )
             in
             Html.li
                 [ A.classList [ ( "work-list-card work-unscheduled-row", True ), ( "work-unrelated", unrelated selected (W.workLink work) ) ]
@@ -1108,8 +1367,9 @@ unscheduledDrawer busy user board selected model =
                      else
                         "false"
                     )
-                , E.on "dragstart" (Decode.succeed (StartDrag (WholeWork work.id)))
-                , E.on "dragend" (Decode.succeed EndDrag)
+                , E.onClick (hooks.toMsg (Edit work.id))
+                , E.on "dragstart" (Decode.succeed (hooks.onDragWorkStart (refOf work) (Domain.workHasRealized work)))
+                , E.on "dragend" (Decode.succeed hooks.onDragEnd)
                 , A.title (ActivityUi.activityTip board (Domain.ActivityRef work.id))
                 ]
                 [ Html.strong [] [ Html.text work.title ]
@@ -1118,29 +1378,123 @@ unscheduledDrawer busy user board selected model =
 
                   else
                     Html.text ""
-                , Html.span [ A.class "work-muted" ]
-                    [ Html.text
-                        (String.fromInt remaining
-                            ++ (if remaining == 1 then
-                                    " bloque"
-
-                                else
-                                    " bloques"
-                               )
-                        )
-                    ]
+                , Html.span [ A.class "work-muted" ] [ Html.text countText ]
                 , if user == UserOne then
-                    icon (Choose (WholeWork work.id)) ("Elegir horario para " ++ work.title) "▦"
+                    Html.button
+                        [ A.type_ "button"
+                        , A.class "work-icon"
+                        , A.title ("Elegir horario para " ++ work.title)
+                        , A.attribute "aria-label" ("Elegir horario para " ++ work.title)
+                        , E.stopPropagationOn "click" (Decode.succeed ( hooks.toMsg (Choose (WholeWork work.id)), True ))
+                        ]
+                        [ Html.text "▦" ]
 
                   else
                     Html.text ""
                 ]
     in
-    Html.details [ A.class "work-unscheduled", A.property "open" (Encode.bool model.unscheduledOpen) ]
-        [ Html.summary [ A.class "font-semibold", E.preventDefaultOn "click" (Decode.succeed ( ToggleUnscheduled, True )) ]
+    Html.details
+        ([ A.classList [ ( "work-unscheduled", True ), ( "work-drop-over", hooks.hasDraggedPending ) ]
+         , A.property "open" (Encode.bool model.unscheduledOpen)
+         ]
+            ++ dropAttrs
+        )
+        [ Html.summary
+            ([ A.class "font-semibold"
+             , E.preventDefaultOn "click" (Decode.succeed ( hooks.toMsg ToggleUnscheduled, True ))
+             ]
+                ++ dropAttrs
+            )
             [ Html.text ("Trabajos no agendados (" ++ String.fromInt (List.length rows) ++ ")") ]
         , if List.isEmpty rows then
             Html.p [ A.class "work-empty" ] [ Html.text "Todos los trabajos están agendados." ]
+
+          else
+            Html.ul [ A.class "work-unscheduled-list" ] (List.map row rows)
+        ]
+
+
+overdueDrawer : UnifiedHooks msg -> User -> Board -> Domain.ActivityFilter -> Model -> Html msg
+overdueDrawer hooks _ board selected model =
+    let
+        currentToday =
+            todayDay model
+
+        todayIso =
+            WorkDate.iso currentToday
+
+        overdueEntry work =
+            if work.status == W.Open && not work.inBox then
+                let
+                    overdueBlocks =
+                        work.blocks
+                            |> List.filterMap
+                                (\block ->
+                                    case block.state of
+                                        W.Scheduled slot ->
+                                            if WorkDate.iso slot.day < todayIso then
+                                                Just ( block, slot )
+
+                                            else
+                                                Nothing
+
+                                        _ ->
+                                            Nothing
+                                )
+                            |> List.sortBy (\( _, slot ) -> W.slotKey slot)
+                in
+                case overdueBlocks of
+                    ( earliestBlock, earliestSlot ) :: _ ->
+                        Just
+                            { work = work
+                            , earliestBlock = earliestBlock
+                            , earliestSlot = earliestSlot
+                            , count = List.length overdueBlocks
+                            }
+
+                    [] ->
+                        Nothing
+
+            else
+                Nothing
+
+        rows =
+            Activity.orderedWorks board
+                |> List.filterMap overdueEntry
+                |> List.sortBy (\entry -> ( W.slotKey entry.earliestSlot, entry.work.title ))
+
+        row entry =
+            Html.li
+                [ A.classList [ ( "work-list-card work-unscheduled-row", True ), ( "work-unrelated", unrelated selected (W.workLink entry.work) ) ]
+                , E.onClick (hooks.toMsg (JumpToOverdue entry.work.id entry.earliestBlock.id entry.earliestSlot.day))
+                , A.title (ActivityUi.activityTip board (Domain.ActivityRef entry.work.id))
+                ]
+                [ Html.strong [] [ Html.text entry.work.title ]
+                , if W.isAppointment entry.work then
+                    Html.span [ A.class "work-unscheduled-badge" ] [ Html.text "Cita" ]
+
+                  else
+                    Html.text ""
+                , Html.span [ A.class "work-muted" ]
+                    [ Html.text
+                        (WorkDate.iso entry.earliestSlot.day
+                            ++ " "
+                            ++ W.slotLabel entry.earliestSlot.index
+                            ++ (if entry.count > 1 then
+                                    " · " ++ String.fromInt entry.count ++ " rez."
+
+                                else
+                                    ""
+                               )
+                        )
+                    ]
+                ]
+    in
+    Html.details [ A.class "work-overdue", A.property "open" (Encode.bool model.overdueOpen) ]
+        [ Html.summary [ A.class "font-semibold", E.preventDefaultOn "click" (Decode.succeed ( hooks.toMsg ToggleOverdue, True )) ]
+            [ Html.text ("Trabajos rezagados (" ++ String.fromInt (List.length rows) ++ ")") ]
+        , if List.isEmpty rows then
+            Html.p [ A.class "work-empty" ] [ Html.text "Sin trabajos rezagados." ]
 
           else
             Html.ul [ A.class "work-unscheduled-list" ] (List.map row rows)
@@ -1211,7 +1565,7 @@ draftFields user board model =
                     Html.text ""
             ]
         , if model.link == "new" then
-            parentForm model
+            parentForm user model
 
           else
             Html.text ""
@@ -1243,8 +1597,34 @@ draftFields user board model =
         ]
 
 
-parentForm : Model -> Html Msg
-parentForm model =
+parentForm : User -> Model -> Html Msg
+parentForm user model =
+    let
+        ratingField labelText current toMsg =
+            field labelText
+                (Html.select
+                    [ A.value (String.fromInt (Domain.rating current))
+                    , E.onInput (\value -> toMsg (String.toInt value |> Maybe.withDefault 3 |> Domain.fromRating))
+                    ]
+                    (List.range 1 5
+                        |> List.map
+                            (\number ->
+                                let
+                                    str =
+                                        String.fromInt number
+                                in
+                                option str (Domain.rating current == number) str
+                            )
+                    )
+                )
+
+        proposedValue =
+            if user /= UserOne then
+                True
+
+            else
+                model.parentProposed
+    in
     Html.div [ A.class "work-parent work-form" ]
         [ field "Título de la relación nueva" (Html.input [ A.value model.parentTitle, E.onInput ParentTitle ] [])
         , field "Categoría"
@@ -1282,6 +1662,28 @@ parentForm model =
                     )
                 ]
                 [ option "opportunity" (model.parentKind == OpportunityKind) "Oportunidad", option "responsibility" (model.parentKind == Responsibility) "Responsabilidad" ]
+            )
+        , ratingField "Facilidad" model.parentEase ParentEase
+        , ratingField "Caliente" model.parentHeat ParentHeat
+        , ratingField "Potencial" model.parentPotential ParentPotential
+        , Html.label [ A.class "work-field flex items-center gap-1.5" ]
+            [ Html.input
+                [ A.type_ "checkbox"
+                , A.checked proposedValue
+                , A.disabled (user /= UserOne)
+                , E.onCheck ParentProposed
+                ]
+                []
+            , Html.span [] [ Html.text "Por validar" ]
+            ]
+        , field "Notas (opcional)"
+            (Html.textarea
+                [ A.rows 2
+                , A.maxlength 2000
+                , A.value model.parentNotes
+                , E.onInput ParentNotes
+                ]
+                []
             )
         , button CreateParent "work-button" "Crear y seleccionar relación"
         ]
@@ -1332,9 +1734,18 @@ linkSelect board model =
         ]
 
 
-windowDays : Int
-windowDays =
-    5
+windowDays : Model -> Int
+windowDays model =
+    if model.viewport.width < 640 then
+        1
+
+    else
+        3
+
+
+todayDay : Model -> Day
+todayDay model =
+    model.clock |> Maybe.map WorkDate.today |> Maybe.withDefault model.day
 
 
 cellEditor : User -> Board -> Model -> Html Msg
@@ -1375,7 +1786,7 @@ cellEditor user board model =
 
 dotNoticeControl : User -> W.Work -> Html Msg
 dotNoticeControl user work =
-    if work.notice == W.DotChanged && work.status /= W.Finished then
+    if work.notice == W.DotChanged then
         if user == UserOne then
             Html.button
                 [ A.type_ "button"
@@ -1582,6 +1993,7 @@ listModal busy user board selected model =
             row work =
                 Html.li [ A.class "work-list-row" ]
                     [ Html.strong [ A.title work.title ] [ Html.text (titleFor work) ]
+                    , dotNoticeControl user work
                     , Html.span [ A.class "work-muted", A.title (agendaParent board work) ] [ Html.text (agendaParent board work) ]
                     , Html.span [ A.class "work-muted" ]
                         [ Html.text
@@ -1795,7 +2207,7 @@ toolbar user model =
                         ]
                         [ Html.text label ]
                 )
-                [ ( Calendar.Week, "Semana · 5 días" ), ( Calendar.Month, "Mes" ) ]
+                [ ( Calendar.Week, "Semana · 3 días" ), ( Calendar.Month, "Mes" ) ]
             )
         ]
 
@@ -1808,12 +2220,12 @@ availability board model =
         , Html.p [ A.class "work-muted" ] [ Html.text ("Comida actual: " ++ mealLabel (W.lunch (Domain.agenda board) model.day)) ]
         , Html.div [ A.class "work-form" ]
             [ field "Comida desde" (slotSelect model.lunchStart LunchStart)
-            , field "Comida hasta" (Html.select [ E.onInput LunchEnd ] (List.map (\index -> option (String.fromInt index) (model.lunchEnd == String.fromInt index) (endLabel index)) (List.range 1 32)))
+            , field "Comida hasta" (Html.select [ E.onInput LunchEnd ] (List.map (\index -> option (String.fromInt index) (model.lunchEnd == String.fromInt index) (endLabel index)) (List.range 2 31)))
             , button SaveLunch "work-button" "Aplicar comida a esta fecha"
             , button (Do (W.SetLunch model.day 0 0)) "work-button" "Quitar bloqueo de comida"
             , button ToggleDay
                 "work-button"
-                (if List.length (W.blocked (Domain.agenda board) model.day) == 32 then
+                (if List.all (\i -> List.member i (W.blocked (Domain.agenda board) model.day)) (List.range 1 30) then
                     "Habilitar día completo"
 
                  else
@@ -1823,24 +2235,174 @@ availability board model =
         ]
 
 
-calendarView : User -> Board -> Domain.ActivityFilter -> Model -> Html Msg
-calendarView user board selected model =
+calendarView : UnifiedHooks msg -> Bool -> User -> Board -> Domain.ActivityFilter -> Model -> Html msg
+calendarView hooks busy user board selected model =
     let
         period =
             toDate model.day
 
         data =
             gridData board
+
+        currentToday =
+            todayDay model
+
+        (WorkDate.Day todayDate) =
+            currentToday
     in
     Calendar.new { period = period, scope = model.scope }
         |> Calendar.with24HourTime
-        |> Calendar.withWindowDays windowDays
-        |> Calendar.withViewSlot (\date index -> slotView user board selected model data { day = toDay date, index = index })
-        |> Calendar.withViewDayOfWeekHeader (dayHeader model)
+        |> Calendar.withWindowDays (windowDays model)
+        |> Calendar.withTodayPendingColumn (todayPendingColumn hooks busy user board selected currentToday todayDate)
+        |> Calendar.withViewSlot (\date index -> Html.map hooks.toMsg (slotView user board selected model data { day = toDay date, index = index }))
+        |> Calendar.withViewDayOfWeekHeader (\date -> Html.map hooks.toMsg (dayHeader model date))
         |> Calendar.withViewWeekdayHeader (\_ weekday -> Html.div [ A.class "work-weekday" ] [ Html.text (weekdayLabel weekday) ])
         |> Calendar.withViewMonthHeader (\month -> Html.h3 [ A.class "work-month-title" ] [ Html.text (monthLabel month) ])
-        |> Calendar.withViewDayOfMonth (\_ date -> activityDay data.history selected model date)
+        |> Calendar.withViewDayOfMonth (\_ date -> Html.map hooks.toMsg (activityDay data.history selected model date))
         |> Calendar.view
+
+
+todayPendingColumn : UnifiedHooks msg -> Bool -> User -> Board -> Domain.ActivityFilter -> Day -> Date -> Calendar.TodayColumn msg
+todayPendingColumn hooks busy user board selected currentToday todayDate =
+    let
+        todayItems =
+            Dict.values board.activities
+                |> List.filter
+                    (\item ->
+                        not item.deleted
+                            && item.location
+                            == Domain.OnBoard
+                            && (case item.modalidad of
+                                    Domain.Simple _ ->
+                                        True
+
+                                    _ ->
+                                        False
+                               )
+                            && (case Dict.get item.id board.activity.dailySlots of
+                                    Just slot ->
+                                        slot.day == currentToday
+
+                                    Nothing ->
+                                        False
+                               )
+                    )
+                |> List.sortBy (\item -> ( item.position, item.createdAt, item.id ))
+
+        viewHour hour =
+            let
+                hourItems =
+                    todayItems
+                        |> List.filter (\item -> Dict.get item.id board.activity.dailySlots == Just { day = currentToday, hour = hour })
+
+                count =
+                    List.length hourItems
+
+                isFull =
+                    count >= 4
+
+                dropAttrs =
+                    if hooks.hasDraggedPending then
+                        [ E.preventDefaultOn "dragover" (Decode.succeed ( hooks.toMsg Ignore, True ))
+                        , E.custom "drop" (Decode.succeed { message = hooks.onDropPendingToTodayHour currentToday hour, stopPropagation = True, preventDefault = True })
+                        ]
+
+                    else
+                        []
+
+                renderItem item =
+                    let
+                        ref =
+                            Domain.ref item
+
+                        complete =
+                            Domain.pendingCompletion (Domain.PendingTask item.title item.status) == Just Domain.Done
+
+                        canDrag =
+                            not complete && not busy
+
+                        checkboxDisabled =
+                            busy
+                                || item.deleted
+                                || (Domain.pendingApproval (Domain.PendingTask item.title item.status) /= Nothing && not (Domain.mayCompleteUnapproved user item.owner))
+
+                        dragAttrs =
+                            if canDrag then
+                                [ E.on "dragstart" (Decode.succeed (hooks.onDragPendingFromTodayStart ref (Domain.activityLink item)))
+                                , E.on "dragend" (Decode.succeed hooks.onDragEnd)
+                                ]
+
+                            else
+                                []
+                    in
+                    Html.div
+                        ([ A.classList
+                            [ ( "work-today-pending-item", True )
+                            , ( "work-today-pending-done", complete )
+                            , ( "work-unrelated", unrelated selected (Domain.activityLink item) )
+                            ]
+                         , A.title item.title
+                         , A.draggable
+                            (if canDrag then
+                                "true"
+
+                             else
+                                "false"
+                            )
+                         ]
+                            ++ dragAttrs
+                        )
+                        [ Html.input
+                            [ A.type_ "checkbox"
+                            , A.checked complete
+                            , A.disabled checkboxDisabled
+                            , A.attribute "aria-label" item.title
+                            , E.onCheck (\_ -> hooks.onToggleTodayPending ref)
+                            ]
+                            []
+                        , Html.span [ A.class "work-today-pending-title" ] [ Html.text item.title ]
+                        , if not complete then
+                            Html.button
+                                [ A.type_ "button"
+                                , A.class "work-today-pending-clear"
+                                , A.disabled busy
+                                , A.title "Quitar de Pendientes hoy"
+                                , A.attribute "aria-label" ("Quitar de hoy: " ++ item.title)
+                                , E.stopPropagationOn "click" (Decode.succeed ( hooks.onClearTodayPending ref, True ))
+                                ]
+                                [ Html.text "×" ]
+
+                          else
+                            Html.text ""
+                        ]
+            in
+            Html.div
+                ([ A.classList
+                    [ ( "work-today-pending-cell", True )
+                    , ( "work-today-pending-cell-half", hour == 7 || hour == 22 )
+                    , ( "work-today-pending-full", hooks.hasDraggedPending && isFull )
+                    , ( "work-drop-over", hooks.hasDraggedPending && not isFull )
+                    ]
+                 , A.title
+                    (if isFull then
+                        "Máximo 4 pendientes en esta hora"
+
+                     else
+                        ""
+                    )
+                 ]
+                    ++ dropAttrs
+                )
+                (List.map renderItem hourItems)
+    in
+    { today = todayDate
+    , header =
+        Html.div [ A.class "work-today-pending-head" ]
+            [ Html.span [] [ Html.text "Pendientes hoy" ]
+            , Html.span [ A.class "work-today-pending-count" ] [ Html.text (String.fromInt (List.length todayItems)) ]
+            ]
+    , viewHour = viewHour
+    }
 
 
 dayHeader : Model -> Date -> Html Msg
@@ -2152,6 +2714,7 @@ blockCard user board selected model work block =
             , ( "work-run-last", last )
             , ( "work-completed", work.status == W.Finished )
             , ( "work-unrelated", unrelated selected (W.workLink work) )
+            , ( "work-block-selected", model.highlightedBlock == Just ( work.id, block.id ) )
             ]
         , E.on "dblclick" (Decode.map2 (\x y -> OpenMenu work.id lastId { x = x, y = y }) (Decode.field "clientX" Decode.float) (Decode.field "clientY" Decode.float))
         , A.title label
@@ -2489,13 +3052,13 @@ option value selected label =
 timeSelect : String -> (String -> Msg) -> Html Msg
 timeSelect value toMsg =
     Html.select [ E.onInput toMsg ]
-        (option "first" (value == "first") "Primer horario libre" :: List.map (\index -> option (String.fromInt index) (value == String.fromInt index) (W.slotLabel index)) (List.range 0 31))
+        (option "first" (value == "first") "Primer horario libre" :: List.map (\index -> option (String.fromInt index) (value == String.fromInt index) (W.slotLabel index)) (List.range 1 30))
 
 
 slotSelect : String -> (String -> Msg) -> Html Msg
 slotSelect value toMsg =
     Html.select [ E.onInput toMsg ]
-        (List.map (\index -> option (String.fromInt index) (value == String.fromInt index) (W.slotLabel index)) (List.range 0 31))
+        (List.map (\index -> option (String.fromInt index) (value == String.fromInt index) (W.slotLabel index)) (List.range 1 30))
 
 
 mealLabel : List Int -> String
@@ -2510,7 +3073,10 @@ mealLabel meal =
 
 endLabel : Int -> String
 endLabel index =
-    if index == 32 then
+    if index == 31 then
+        "22:30"
+
+    else if index == 32 then
         "23:00"
 
     else

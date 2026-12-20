@@ -20,7 +20,7 @@ formatName =
 
 formatVersion : Int
 formatVersion =
-    10
+    11
 
 
 singleOwnerVersion : Int
@@ -86,7 +86,7 @@ migrateLegacy source =
                                     migrated =
                                         { board
                                             | activities = Dict.empty
-                                            , activity = { requirements = [], workOrder = [] }
+                                            , activity = { requirements = [], workOrder = [], dailySlots = Dict.empty }
                                         }
                                 in
                                 encode exportedAt migrated archive
@@ -99,7 +99,7 @@ backupDecoder =
     D.map2 Tuple.pair (D.field "format" D.string) (D.field "formatVersion" D.int)
         |> D.andThen
             (\( format, version ) ->
-                if format == formatName && (version == formatVersion || version == 9) then
+                if format == formatName && (version == formatVersion || version == 10 || version == 9) then
                     readBackup unifiedTables
 
                 else if format == formatName && version == 8 then
@@ -260,7 +260,7 @@ validActivity item =
                 BoardStore.validatePending row.fields
 
         Nothing ->
-            if item.owner /= Rolando || item.location /= OnBoard || not (List.member item.status [ Approved, AwaitingApproval UserOne, CompletedBy UserOne Reviewed ]) then
+            if item.owner /= Rolando || not (List.member item.status [ Approved, AwaitingApproval UserOne, CompletedBy UserOne Reviewed, CompletedBy UserTwo (NeedsReview UserOne) ]) then
                 Err "El estado de un trabajo o cita no es válido."
 
             else
@@ -302,7 +302,7 @@ tablesDecoder rowFormat pendingRows =
                         , processes = processes
                         , processTemplates = templates
                         , nextId = nextSequence ids
-                        , activity = { requirements = [], workOrder = Dict.keys workPlan.works }
+                        , activity = { requirements = [], workOrder = Dict.keys workPlan.works, dailySlots = Dict.empty }
                     }
                   , Archive checks snapshots
                   , ( pending, pendingLinks, workPlan )
@@ -411,7 +411,7 @@ restoreLegacy state board =
     else
         Ok
             { board
-                | activity = { requirements = state.requirements, workOrder = state.workOrder }
+                | activity = { requirements = state.requirements, workOrder = state.workOrder, dailySlots = Dict.empty }
                 , activities =
                     Dict.map
                         (\id item -> { item | origin = Dict.get id state.workOrigins |> Maybe.withDefault item.origin })

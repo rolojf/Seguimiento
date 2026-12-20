@@ -1,6 +1,7 @@
 module Calendar exposing
     ( Config, new
     , Scope(..)
+    , TodayColumn
     , view
     , withWeekStartsOn
     , with24HourTime
@@ -11,7 +12,7 @@ module Calendar exposing
     , withViewMultiDayEvent
     , weekBounds, calendarMonthBounds
     , toRowAndColumn
-    , withViewSlot, withWindowDays
+    , withViewSlot, withWindowDays, withTodayPendingColumn
     )
 
 {-| A stateless calendar for viewing events or anything else that can be displayed across time.
@@ -66,6 +67,15 @@ type Scope
     | Month
 
 
+{-| Configuration for rendering a dedicated pending-items hourly column next to today.
+-}
+type alias TodayColumn msg =
+    { today : Date
+    , header : Html msg
+    , viewHour : Int -> Html msg
+    }
+
+
 {-| An opaque type that holds the configuration for rendering the calendar.
 -}
 type Config msg
@@ -89,6 +99,7 @@ type alias InternalConfig msg =
     , viewDayOfWeekHeader : Maybe (Date -> Html msg)
     , viewSlot : Maybe (Date -> Int -> Html msg)
     , viewMultiDayEvents : Maybe (List ( String, Html msg ))
+    , todayColumn : Maybe (TodayColumn msg)
     }
 
 
@@ -110,13 +121,14 @@ new options =
         , scope = options.scope
         , weekStartsOn = Time.Mon
         , use24HourTime = False
-        , windowDays = 5
+        , windowDays = 3
         , viewDayOfMonth = Nothing
         , viewWeekdayHeader = Nothing
         , viewMonthHeader = Nothing
         , viewDayOfWeekHeader = Nothing
         , viewSlot = Nothing
         , viewMultiDayEvents = Nothing
+        , todayColumn = Nothing
         }
 
 
@@ -349,17 +361,14 @@ withViewSlot render (Config options) =
 
 viewWeek : InternalConfig msg -> Html msg
 viewWeek options =
-    -- Narrow windows retain the reference date without shrinking six columns.
+    -- Narrow windows retain the reference date without shrinking columns.
     let
         offsets =
             if options.windowDays == 1 then
                 [ 0 ]
 
-            else if options.windowDays == 3 then
-                [ -1, 0, 1 ]
-
             else
-                [ -1, 0, 1, 2, 3 ]
+                [ 0, 1, 2 ]
     in
     viewTimed options (List.map (\offset -> Date.add Date.Days offset options.period) offsets)
 
@@ -369,52 +378,183 @@ withWindowDays days (Config options) =
     Config { options | windowDays = days }
 
 
+{-| Insert an hourly pending-items column immediately to the right of `today` when visible.
+-}
+withTodayPendingColumn : TodayColumn msg -> Config msg -> Config msg
+withTodayPendingColumn col (Config options) =
+    Config { options | todayColumn = Just col }
+
+
 viewTimed : InternalConfig msg -> List Date -> Html msg
 viewTimed options dates =
+    let
+        maybeTodayColumn : Maybe ( Int, TodayColumn msg )
+        maybeTodayColumn =
+            options.todayColumn
+                |> Maybe.andThen
+                    (\col ->
+                        findIndex ((==) col.today) dates
+                            |> Maybe.map (\idx -> ( idx, col ))
+                    )
+
+        dayColumn : Int -> Int
+        dayColumn dayIdx =
+            case maybeTodayColumn of
+                Just ( todayIdx, _ ) ->
+                    if dayIdx <= todayIdx then
+                        dayIdx + 2
+
+                    else
+                        dayIdx + 3
+
+                Nothing ->
+                    dayIdx + 2
+
+        columnWidths : List String
+        columnWidths =
+            List.indexedMap
+                (\dayIdx _ ->
+                    case maybeTodayColumn of
+                        Just ( todayIdx, _ ) ->
+                            if dayIdx == todayIdx then
+                                [ "minmax(0, 1fr)", "minmax(0, 1.05fr)" ]
+
+                            else
+                                [ "minmax(0, 1fr)" ]
+
+                        Nothing ->
+                            [ "minmax(0, 1fr)" ]
+                )
+                dates
+                |> List.concat
+
+        headers : List (Html msg)
+        headers =
+            Html.div
+                [ Html.Attributes.class "work-time-head"
+                , Html.Attributes.style "grid-column" "1"
+                , Html.Attributes.style "grid-row" "1"
+                ]
+                [ Html.text "CDMX" ]
+                :: (List.indexedMap
+                        (\dayIdx date ->
+                            let
+                                dayHeaderNode =
+                                    Html.div
+                                        [ Html.Attributes.class "work-date-head"
+                                        , Html.Attributes.style "grid-column" (String.fromInt (dayColumn dayIdx))
+                                        , Html.Attributes.style "grid-row" "1"
+                                        ]
+                                        [ case options.viewDayOfWeekHeader of
+                                            Just render ->
+                                                render date
+
+                                            Nothing ->
+                                                Html.text (Date.toIsoString date)
+                                        ]
+                            in
+                            case maybeTodayColumn of
+                                Just ( todayIdx, col ) ->
+                                    if dayIdx == todayIdx then
+                                        [ dayHeaderNode
+                                        , Html.div
+                                            [ Html.Attributes.class "work-date-head"
+                                            , Html.Attributes.style "grid-column" (String.fromInt (todayIdx + 3))
+                                            , Html.Attributes.style "grid-row" "1"
+                                            ]
+                                            [ col.header ]
+                                        ]
+
+                                    else
+                                        [ dayHeaderNode ]
+
+                                Nothing ->
+                                    [ dayHeaderNode ]
+                        )
+                        dates
+                        |> List.concat
+                   )
+
+        todayPendingHours : List (Html msg)
+        todayPendingHours =
+            case maybeTodayColumn of
+                Just ( todayIdx, col ) ->
+                    let
+                        todayPendingColNumber =
+                            todayIdx + 3
+                    in
+                    List.map
+                        (\h ->
+                            let
+                                ( rowStart, span ) =
+                                    if h == 7 then
+                                        ( 2, 1 )
+
+                                    else if h == 22 then
+                                        ( 31, 1 )
+
+                                    else
+                                        ( 3 + (h - 8) * 2, 2 )
+                            in
+                            Html.div
+                                [ Html.Attributes.style "grid-column" (String.fromInt todayPendingColNumber)
+                                , Html.Attributes.style "grid-row" (String.fromInt rowStart ++ " / span " ++ String.fromInt span)
+                                , Html.Attributes.style "min-width" "0"
+                                ]
+                                [ col.viewHour h ]
+                        )
+                        (List.range 7 22)
+
+                Nothing ->
+                    []
+
+        slotRows : List (Html msg)
+        slotRows =
+            List.concatMap
+                (\index ->
+                    let
+                        row =
+                            index + 1
+                    in
+                    Html.div
+                        [ Html.Attributes.classList [ ( "work-hour", True ), ( "work-half-hour", modBy 2 index == 1 ) ]
+                        , Html.Attributes.style "grid-column" "1"
+                        , Html.Attributes.style "grid-row" (String.fromInt row)
+                        ]
+                        [ Html.text
+                            (String.padLeft 2 '0' (String.fromInt (7 + index // 2))
+                                ++ (if modBy 2 index == 0 then
+                                        ":00"
+
+                                    else
+                                        ":30"
+                                   )
+                            )
+                        ]
+                        :: List.indexedMap
+                            (\dayIdx date ->
+                                case options.viewSlot of
+                                    Just render ->
+                                        render date index
+
+                                    Nothing ->
+                                        Html.div
+                                            [ Html.Attributes.class "work-slot"
+                                            , Html.Attributes.style "grid-column" (String.fromInt (dayColumn dayIdx))
+                                            , Html.Attributes.style "grid-row" (String.fromInt row)
+                                            ]
+                                            []
+                            )
+                            dates
+                )
+                (List.range 1 30)
+    in
     Html.div [ Html.Attributes.class "work-grid-scroll" ]
         [ Html.div
             [ Html.Attributes.class "work-time-grid"
-            , Html.Attributes.style "grid-template-columns" ("3rem repeat(" ++ String.fromInt (List.length dates) ++ ", minmax(0, 1fr))")
+            , Html.Attributes.style "grid-template-columns" ("3.1rem " ++ String.join " " columnWidths)
             ]
-            (Html.div [ Html.Attributes.class "work-time-head" ] [ Html.text "CDMX" ]
-                :: List.map
-                    (\date ->
-                        Html.div [ Html.Attributes.class "work-date-head" ]
-                            [ case options.viewDayOfWeekHeader of
-                                Just render ->
-                                    render date
-
-                                Nothing ->
-                                    Html.text (Date.toIsoString date)
-                            ]
-                    )
-                    dates
-                ++ List.concatMap
-                    (\index ->
-                        Html.div [ Html.Attributes.classList [ ( "work-hour", True ), ( "work-half-hour", modBy 2 index == 1 ) ] ]
-                            [ Html.text
-                                (String.padLeft 2 '0' (String.fromInt (7 + index // 2))
-                                    ++ (if modBy 2 index == 0 then
-                                            ":00"
-
-                                        else
-                                            ":30"
-                                       )
-                                )
-                            ]
-                            :: List.map
-                                (\date ->
-                                    case options.viewSlot of
-                                        Just render ->
-                                            render date index
-
-                                        Nothing ->
-                                            Html.div [ Html.Attributes.class "work-slot" ] []
-                                )
-                                dates
-                    )
-                    (List.range 0 31)
-            )
+            (headers ++ todayPendingHours ++ slotRows)
         ]
 
 

@@ -1,10 +1,11 @@
 module ActivityCodec exposing (LegacyState, decoder, encode, legacyDecoder, modality, modalityDecoder)
 
 import Dict exposing (Dict)
-import Domain exposing (ActivityRef(..), ActivityState, Modalidad(..), PendingOrigin(..), Requirement)
+import Domain exposing (ActivityRef(..), ActivityState, DailySlot, Modalidad(..), PendingOrigin(..), Requirement)
 import Json.Decode as D exposing (Decoder)
 import Json.Encode as E
 import WorkCodec
+import WorkDate
 
 
 encode : ActivityState -> E.Value
@@ -12,6 +13,15 @@ encode state =
     E.object
         [ ( "requirements", E.list edge state.requirements )
         , ( "workOrder", E.list E.string state.workOrder )
+        , ( "slotsDiarios", E.dict identity dailySlot state.dailySlots )
+        ]
+
+
+dailySlot : DailySlot -> E.Value
+dailySlot value =
+    E.object
+        [ ( "dia", E.string (WorkDate.iso value.day) )
+        , ( "hora", E.int value.hour )
         ]
 
 
@@ -25,9 +35,39 @@ edge value =
 
 decoder : Decoder ActivityState
 decoder =
-    D.map2 ActivityState
+    D.map3 ActivityState
         (D.field "requirements" (D.list (edgeDecoder (D.map ActivityRef D.string))))
         (D.field "workOrder" (D.list D.string))
+        (D.keyValuePairs D.value
+            |> D.andThen
+                (\pairs ->
+                    if List.any (Tuple.first >> (==) "slotsDiarios") pairs then
+                        D.field "slotsDiarios" (D.dict dailySlotDecoder)
+
+                    else
+                        D.succeed Dict.empty
+                )
+        )
+
+
+dailySlotDecoder : Decoder DailySlot
+dailySlotDecoder =
+    WorkCodec.strict [ "dia", "hora" ]
+        (D.map2 DailySlot
+            (D.field "dia" WorkCodec.day)
+            (D.field "hora"
+                (D.int
+                    |> D.andThen
+                        (\hour ->
+                            if hour >= 7 && hour <= 22 then
+                                D.succeed hour
+
+                            else
+                                D.fail "La hora del slot diario debe estar entre 7 y 22."
+                        )
+                )
+            )
+        )
 
 
 edgeDecoder : Decoder ActivityRef -> Decoder Requirement

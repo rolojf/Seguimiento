@@ -671,6 +671,10 @@ textarea {
   display: block;
 }
 
+.inline {
+  display: inline;
+}
+
 .flex {
   display: flex;
 }
@@ -1308,6 +1312,10 @@ textarea {
 
 .text-\[0\.65rem\] {
   font-size: 0.65rem;
+}
+
+.text-\[0\.7rem\] {
+  font-size: 0.7rem;
 }
 
 .text-base {
@@ -2290,7 +2298,7 @@ textarea {
   opacity: .65;
 }
 
-.work-editor, .work-unscheduled, .work-availability, .work-review, .work-placement {
+.work-editor, .work-unscheduled, .work-overdue, .work-availability, .work-review, .work-placement {
   border: 1px solid var(--line);
   background: var(--surface-soft);
   border-radius: .25rem;
@@ -2298,7 +2306,7 @@ textarea {
   margin-bottom: .55rem;
 }
 
-.work-editor summary, .work-unscheduled summary, .work-availability summary, .work-sidebar summary {
+.work-editor summary, .work-unscheduled summary, .work-overdue summary, .work-availability summary, .work-sidebar summary {
   cursor: pointer;
 }
 
@@ -2314,7 +2322,7 @@ textarea {
   min-width: 0;
 }
 
-.work-field input, .work-field select {
+.work-field input:not([type="checkbox"]):not([type="radio"]), .work-field select, .work-field textarea {
   max-width: 100%;
   min-height: 1.85rem;
   border: 1px solid var(--line);
@@ -3172,7 +3180,7 @@ textarea {
 
 .work-top-panels {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   align-items: start;
   gap: .55rem;
   margin-bottom: .55rem;
@@ -3184,10 +3192,6 @@ textarea {
 
 .work-editor {
   overflow: visible;
-}
-
-.work-unscheduled {
-  grid-column: 2;
 }
 
 .work-relation-field {
@@ -3207,6 +3211,11 @@ textarea {
   align-items: center;
   gap: .4rem;
   padding: .25rem .4rem;
+  cursor: pointer;
+}
+
+.work-list-card.work-unscheduled-row:hover {
+  background: var(--surface-hover);
 }
 
 .work-unscheduled-row > strong {
@@ -3226,14 +3235,177 @@ textarea {
   font-size: .7rem;
 }
 
-@media (max-width: 760px) {
+@media (max-width: 960px) {
   .work-top-panels {
     grid-template-columns: 1fr;
   }
+}
 
-  .work-unscheduled {
-    grid-column: 1;
+.work-unified-layout {
+  display: grid;
+  grid-template-columns: minmax(18rem, 23rem) minmax(0, 1fr);
+  gap: .55rem;
+  align-items: start;
+}
+
+@media (max-width: 1023px) {
+  .work-unified-layout {
+    grid-template-columns: 1fr;
   }
+}
+
+.pending-sidebar {
+  min-width: 0;
+  max-height: calc(100dvh - 5rem);
+  overflow-y: auto;
+}
+
+.pending-sidebar .activity-status-filter {
+  gap: .2rem;
+  padding: .15rem;
+}
+
+.pending-sidebar .activity-status-filter button {
+  padding: .15rem .4rem;
+  font-size: .72rem;
+  line-height: 1.2;
+}
+
+.pending-sidebar .activity-tools button {
+  min-height: 1.5rem;
+  padding: .1rem .4rem;
+  font-size: .72rem;
+}
+
+@media (max-width: 1023px) {
+  .pending-sidebar {
+    max-height: none;
+  }
+}
+
+.app-shell #pendientes.pending-drop-target {
+  border-color: var(--focus);
+  background: var(--info-soft);
+  box-shadow: inset 0 0 0 2px var(--focus);
+}
+
+.work-drop-over {
+  border-color: var(--focus) !important;
+  background: var(--info-soft) !important;
+  box-shadow: inset 0 0 0 2px var(--focus);
+}
+
+.work-today-pending-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .25rem;
+  height: 100%;
+  padding: .2rem .35rem;
+  font-size: .72rem;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.work-today-pending-count {
+  padding: 0 .3rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-soft);
+  color: var(--text-muted);
+  font-size: .65rem;
+}
+
+.work-today-pending-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 3px;
+  height: 100%;
+  min-height: 2.8rem;
+  min-width: 0;
+  border-left: 1px solid var(--line);
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.work-today-pending-cell.work-today-pending-cell-half {
+  min-height: 1.4rem;
+}
+
+.work-today-pending-cell.work-today-pending-full {
+  background: var(--danger-soft);
+  box-shadow: inset 0 0 0 1.5px var(--danger-line);
+}
+
+.work-today-pending-item {
+  display: flex;
+  align-items: center;
+  gap: .2rem;
+  min-width: 0;
+  padding: 1px 3px;
+  border: 1px solid var(--line-soft);
+  border-radius: .15rem;
+  background: var(--pending-surface);
+  color: var(--text-strong);
+  font-size: .7rem;
+  line-height: 1.15;
+}
+
+.work-today-pending-item[draggable="true"] {
+  cursor: grab;
+}
+
+.work-today-pending-item > input[type="checkbox"] {
+  flex: none;
+  width: .72rem;
+  height: .72rem;
+  margin: 0;
+}
+
+.work-today-pending-title {
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.work-today-pending-clear {
+  flex: none;
+  padding: 0 .15rem;
+  border-radius: .15rem;
+  color: var(--text-muted);
+  font-size: .75rem;
+  line-height: 1;
+}
+
+.work-today-pending-clear:hover {
+  background: var(--surface-hover);
+  color: var(--danger-ink);
+}
+
+.work-today-pending-done {
+  opacity: .6;
+  background: var(--surface-soft);
+}
+
+.work-today-pending-done .work-today-pending-title {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
+.work-today-pending-item.work-unrelated {
+  opacity: .55;
+  border-style: dashed;
+}
+
+.work-block-selected {
+  outline: 2px solid var(--focus);
+  outline-offset: -1px;
+  background: var(--info-soft);
+  box-shadow: 0 0 0 2px var(--focus);
+  z-index: 2;
 }
 
 .hover\:border-slate-300:hover {
@@ -3423,11 +3595,6 @@ textarea {
   .sm\:px-1\.5 {
     padding-left: 0.375rem;
     padding-right: 0.375rem;
-  }
-
-  .sm\:px-2\.5 {
-    padding-left: 0.625rem;
-    padding-right: 0.625rem;
   }
 
   .sm\:px-3 {

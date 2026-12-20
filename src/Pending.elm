@@ -1,4 +1,4 @@
-module Pending exposing (ItemFilter(..), Model, Msg(..), add, columnIds, completeById, edit, init, isAdd, isEditing, isLocal, isReview, isWaiting, reconcile, settle, subscriptions, update, view)
+module Pending exposing (ItemFilter(..), Model, Msg(..), RelatedAxis(..), SidebarHooks, add, columnIds, completeById, edit, endDrag, init, isAdd, isEditing, isLocal, isReview, isWaiting, reconcile, settle, sidebarView, startDrag, subscriptions, update, view)
 
 import Activity
 import ActivityUi
@@ -16,6 +16,7 @@ import Json.Decode as Decode
 import Process
 import RelationSelect
 import Task
+import WorkDate
 import WorkPlan
 
 
@@ -26,6 +27,8 @@ type alias Model =
     , error : Maybe String
     , nextReview : Int
     , rightOwner : Owner
+    , selectedOwner : Owner
+    , draggedId : Maybe String
     , focusNext : Bool
     }
 
@@ -35,8 +38,26 @@ type Ui
     | Editing Draft
     | EditingWork WorkDraft
     | ConfirmingPurgeAll Owner (List Ref)
+    | ConfirmingPurgeOld Owner
     | Dragging Drag
     | Reviewing ReviewWait
+
+
+type RelatedAxis
+    = Ease
+    | Nearness
+    | Potential
+
+
+type alias SidebarHooks msg =
+    { toMsg : Msg -> msg
+    , onDragPendingStart : Ref -> Maybe WorkPlan.Link -> msg
+    , onDragEnd : msg
+    , onDropWorkToPending : msg
+    , hasDraggedWork : Bool
+    , onReactivateWork : Ref -> msg
+    , today : WorkDate.Day
+    }
 
 
 type alias ReviewWait =
@@ -142,6 +163,9 @@ type Msg
     | RelatedTitle String
     | RelatedCategory Domain.Category
     | RelatedKind Domain.Kind
+    | RelatedRating RelatedAxis Domain.Rating
+    | RelatedProposed Bool
+    | RelatedNotes String
     | CompletionChanged String
     | Save
     | Retry
@@ -159,15 +183,21 @@ type Msg
     | AskPurgeAll Owner (List Ref)
     | ConfirmPurgeAll
     | CancelPurgeAll
+    | AskPurgeOldCompleted Owner
+    | ConfirmPurgeOldCompleted
+    | CancelPurgeOldCompleted
     | PurgeOne Owner Ref
     | DeleteSeparator Ref
     | Filter ItemFilter
+    | SelectOwner Owner
     | BeginDrag Drag
     | HoverRow Owner String
     | LeaveRow Owner String
     | LeaveGroup Owner
     | ReleaseDrag
     | CancelDrag
+    | DropOnRow String
+    | DragNoop
     | FocusNextFrame
     | FocusedInput
     | ActivityAction ActivityUi.Msg
@@ -203,8 +233,21 @@ isEditing model =
         ConfirmingPurgeAll _ _ ->
             True
 
+        ConfirmingPurgeOld _ ->
+            True
+
         _ ->
             False
+
+
+startDrag : String -> Model -> Model
+startDrag itemId model =
+    { model | draggedId = Just itemId }
+
+
+endDrag : Model -> Model
+endDrag model =
+    { model | draggedId = Nothing }
 
 
 isWaitingTask : Board -> Domain.Pending -> Bool
@@ -261,7 +304,16 @@ completeById user board itemId =
 
 init : Model
 init =
-    { ui = Browsing, filter = ActiveItems, submitting = Idle, error = Nothing, nextReview = 0, rightOwner = Dot, focusNext = False }
+    { ui = Browsing
+    , filter = ActiveItems
+    , submitting = Idle
+    , error = Nothing
+    , nextReview = 0
+    , rightOwner = Dot
+    , selectedOwner = Rolando
+    , draggedId = Nothing
+    , focusNext = False
+    }
 
 
 reviewDelay : Float
@@ -362,6 +414,9 @@ isLocal msg =
             True
 
         WorkRelationSelectMsg _ ->
+            True
+
+        DragNoop ->
             True
 
         _ ->
@@ -494,6 +549,9 @@ update user selected msg board model =
             else
                 ( model, Cmd.none, Nothing )
 
+        ( DragNoop, _ ) ->
+            ( model, Cmd.none, Nothing )
+
         _ ->
             let
                 ( updated, change ) =
@@ -585,6 +643,12 @@ updateReady user msg board model =
         ( RightOwner owner, Browsing ) ->
             ( { model | rightOwner = owner }, Nothing )
 
+        ( SelectOwner owner, Browsing ) ->
+            ( { model | selectedOwner = owner, error = Nothing }, Nothing )
+
+        ( DropOnRow destId, Browsing ) ->
+            dropOnRow destId board model
+
         ( RestoreRow reference, Browsing ) ->
             ( model, Just (RestorePending reference) )
 
@@ -630,6 +694,15 @@ updateReady user msg board model =
         ( RelatedCategory category, Editing draft ) ->
             relatedEdit (\fields -> { fields | category = category }) draft model
 
+        ( RelatedRating axis rating, Editing draft ) ->
+            relatedEdit (setRelatedRating axis rating) draft model
+
+        ( RelatedProposed proposed, Editing draft ) ->
+            relatedEdit (setRelatedProposed user proposed) draft model
+
+        ( RelatedNotes notes, Editing draft ) ->
+            relatedEdit (\fields -> { fields | notes = notes }) draft model
+
         ( RelatedTitle title, EditingWork draft ) ->
             editWorkParent (\fields -> { fields | title = title }) draft model
 
@@ -638,6 +711,15 @@ updateReady user msg board model =
 
         ( RelatedKind kind, EditingWork draft ) ->
             editWorkParent (\fields -> { fields | kind = kind }) draft model
+
+        ( RelatedRating axis rating, EditingWork draft ) ->
+            editWorkParent (setRelatedRating axis rating) draft model
+
+        ( RelatedProposed proposed, EditingWork draft ) ->
+            editWorkParent (setRelatedProposed user proposed) draft model
+
+        ( RelatedNotes notes, EditingWork draft ) ->
+            editWorkParent (\fields -> { fields | notes = notes }) draft model
 
         ( WorkKindChanged value, EditingWork draft ) ->
             editWork { draft | kind = workKind value, relationSelect = RelationSelect.close draft.relationSelect } model
@@ -743,6 +825,15 @@ updateReady user msg board model =
         ( CancelPurgeAll, ConfirmingPurgeAll _ _ ) ->
             ( { model | ui = Browsing }, Nothing )
 
+        ( AskPurgeOldCompleted owner, Browsing ) ->
+            ( { model | ui = ConfirmingPurgeOld owner }, Nothing )
+
+        ( ConfirmPurgeOldCompleted, ConfirmingPurgeOld owner ) ->
+            ( { model | ui = Browsing }, Just (PurgeOldCompleted owner) )
+
+        ( CancelPurgeOldCompleted, ConfirmingPurgeOld _ ) ->
+            ( { model | ui = Browsing }, Nothing )
+
         ( DeleteSeparator reference, Browsing ) ->
             ( model, Just (PurgeSeparator reference) )
 
@@ -799,7 +890,7 @@ updateReady user msg board model =
 newDraft : DraftContent -> Board -> Model -> ( Model, Maybe Change )
 newDraft content board model =
     ( { model
-        | ui = Editing { target = Adding, content = content, owner = Rolando, shift = "0", orderRevision = board.pendingOrderRevision, completion = KeepCompletion, origin = Standalone, relation = NoRelation, relationSelect = RelationSelect.init }
+        | ui = Editing { target = Adding, content = content, owner = model.selectedOwner, shift = "0", orderRevision = board.pendingOrderRevision, completion = KeepCompletion, origin = Standalone, relation = NoRelation, relationSelect = RelationSelect.init }
         , filter = ActiveItems
         , error = Nothing
         , submitting = Idle
@@ -1320,44 +1411,41 @@ view state user board selected focusedOwner focusedItem model central toMsg =
 
             else
                 Saving
+
         column owner =
             let
                 content =
                     case model.filter of
                         ActiveItems ->
-                            groupView state user board selected focusedItem model owner
+                            groupViewWith (legacyRowConfig toMsg board) state user board selected focusedItem model owner
 
                         BoxItems ->
-                            groupView state user board selected focusedItem model owner
+                            groupViewWith (legacyRowConfig toMsg board) state user board selected focusedItem model owner
 
                         CompletedItems ->
-                            completedGroup locked user board selected focusedItem owner
+                            Html.map toMsg (completedGroup locked user board selected focusedItem owner)
 
                         DiscardedItems ->
-                            case discardedItems owner board |> List.filter (matchesRelation board selected) of
-                                [] ->
-                                    Html.p [ A.class "text-xs text-slate-500" ] [ Html.text "Sin descartados" ]
-
-                                rows ->
-                                    Keyed.node "ul" [ A.class "space-y-1" ]
-                                        (List.map (\item -> ( item.id, discardedRow locked item )) rows)
+                            Html.map toMsg (discardedListView locked board selected owner)
             in
             Html.div
                 [ A.classList [ ( "activity-column", True ), ( "kbd-col-focused", focusedOwner == Just owner ) ]
-                , E.onMouseLeave (LeaveGroup owner)
+                , E.onMouseLeave (toMsg (LeaveGroup owner))
                 ]
-                [ Html.div [ A.class "activity-column-header" ]
-                    [ if owner == Rolando then
-                        Html.h3 [] [ Html.text "Rolo" ]
+                [ Html.map toMsg
+                    (Html.div [ A.class "activity-column-header" ]
+                        [ if owner == Rolando then
+                            Html.h3 [] [ Html.text "Rolo" ]
 
-                      else
-                        rightOwnerSelect locked model.rightOwner
-                    , if model.filter == CompletedItems then
-                        purgeAllButton locked board selected owner
+                          else
+                            rightOwnerSelect locked model.rightOwner
+                        , if model.filter == CompletedItems then
+                            purgeAllButton locked board selected owner
 
-                      else
-                        Html.text ""
-                    ]
+                          else
+                            Html.text ""
+                        ]
+                    )
                 , content
                 ]
     in
@@ -1371,61 +1459,288 @@ view state user board selected focusedOwner focusedItem model central toMsg =
                 ]
             ]
             :: List.map (Html.map toMsg)
-                [ if model.filter == BoxItems && selected == Domain.AllActivities && List.any (\item -> item.location == Domain.InBox) (Dict.values (Domain.pendings board)) then
+                ((if model.filter == BoxItems && selected == Domain.AllActivities && List.any (\item -> item.location == Domain.InBox) (Dict.values (Domain.pendings board)) then
                     Html.div [ A.class "mb-2" ] [ button locked (BoxAction (Box.All Box.PendingBox board.revision)) "Reactivar todos" ]
 
                   else
                     Html.text ""
-                , case model.error of
-                    Just error ->
-                        Html.p [ A.class "mb-2 rounded-sm border border-red-200 bg-red-50 p-2 text-sm text-red-800", A.attribute "role" "alert" ] [ Html.text error ]
-
-                    Nothing ->
-                        Html.text ""
-                , case model.ui of
-                    Editing draft ->
-                        editorView state user board selected model.error model.submitting draft
-
-                    EditingWork draft ->
-                        workEditorView state board draft
-
-                    ConfirmingPurgeAll owner references ->
-                        Html.div [ A.class "mb-3 space-y-2 rounded-sm border border-red-200 bg-red-50 p-2.5 text-sm text-red-800" ]
-                            [ Html.p [ A.attribute "role" "alert" ]
-                                [ Html.text
-                                    ("¿Borrar definitivamente los "
-                                        ++ String.fromInt (List.length references)
-                                        ++ " completados de "
-                                        ++ Domain.ownerLabel owner
-                                        ++ "? Esta acción no se puede deshacer."
-                                    )
-                                ]
-                            , Html.div [ A.class "flex gap-2" ]
-                                [ button state ConfirmPurgeAll "Confirmar"
-                                , button state CancelPurgeAll "Cancelar"
-                                ]
-                            ]
-
-                    Dragging _ ->
-                        Html.div [ A.class "mb-2 flex flex-wrap items-center gap-2 text-xs", A.attribute "role" "status" ]
-                            [ Html.text "Suelta sobre otro elemento del mismo responsable. Fuera del grupo o Escape cancela."
-                            , button Ready CancelDrag "Cancelar arrastre"
-                            ]
-
-                    Reviewing _ ->
-                        Html.span [ A.class "sr-only", A.attribute "role" "status" ]
-                            [ Html.text "Esperando tres segundos. Otro clic deja la tarea pendiente; sin otro clic confirma el cumplimiento." ]
-
-                    Browsing ->
-                        Html.text ""
-                ]
+                 )
+                    :: uiBannerView state user board selected model
+                )
             ++ [ Html.div [ A.class "activity-columns" ]
-                    [ Html.map toMsg (column Rolando)
+                    [ column Rolando
                     , central
-                    , Html.map toMsg (column model.rightOwner)
+                    , column model.rightOwner
                     ]
                ]
         )
+
+
+sidebarView : SidebarHooks msg -> SaveState -> User -> Domain.ActivityFilter -> Maybe String -> Board -> Model -> Html msg
+sidebarView hooks state user selected focusedItem board model =
+    let
+        locked =
+            if model.ui == Browsing then
+                state
+
+            else
+                Saving
+
+        dropAttrs =
+            if hooks.hasDraggedWork then
+                [ E.custom "dragover" (Decode.succeed { message = hooks.toMsg DragNoop, stopPropagation = False, preventDefault = True })
+                , E.custom "drop" (Decode.succeed { message = hooks.onDropWorkToPending, stopPropagation = True, preventDefault = True })
+                ]
+
+            else
+                []
+    in
+    Html.aside
+        ([ A.id "pendientes"
+         , A.classList
+            [ ( "pending-sidebar section-pending space-y-2 rounded-sm border border-slate-200 bg-white p-2", True )
+            , ( "pending-drop-target", hooks.hasDraggedWork )
+            ]
+         , E.onMouseLeave (hooks.toMsg (LeaveGroup model.selectedOwner))
+         ]
+            ++ dropAttrs
+        )
+        (Html.map hooks.toMsg
+            (Html.div [ A.class "space-y-1.5 border-b border-slate-200 pb-2" ]
+                [ ownerTabsView locked board selected hooks.today model.selectedOwner
+                , filterView locked model.filter
+                , Html.div [ A.class "activity-tools" ]
+                    [ button locked AddTask "+ Pendiente"
+                    , button locked AddSeparator "+ Separador"
+                    ]
+                ]
+            )
+            :: List.map (Html.map hooks.toMsg) (uiBannerView state user board selected model)
+            ++ [ sidebarContent hooks locked state user board selected focusedItem model ]
+        )
+
+
+uiBannerView : SaveState -> User -> Board -> Domain.ActivityFilter -> Model -> List (Html Msg)
+uiBannerView state user board selected model =
+    [ case model.error of
+        Just error ->
+            Html.p [ A.class "mb-2 rounded-sm border border-red-200 bg-red-50 p-2 text-sm text-red-800", A.attribute "role" "alert" ] [ Html.text error ]
+
+        Nothing ->
+            Html.text ""
+    , case model.ui of
+        Editing draft ->
+            editorView state user board selected model.error model.submitting draft
+
+        EditingWork draft ->
+            workEditorView state user board draft
+
+        ConfirmingPurgeAll owner references ->
+            Html.div [ A.class "mb-3 space-y-2 rounded-sm border border-red-200 bg-red-50 p-2.5 text-sm text-red-800" ]
+                [ Html.p [ A.attribute "role" "alert" ]
+                    [ Html.text
+                        ("¿Borrar definitivamente los "
+                            ++ String.fromInt (List.length references)
+                            ++ " completados de "
+                            ++ Domain.ownerLabel owner
+                            ++ "? Esta acción no se puede deshacer."
+                        )
+                    ]
+                , Html.div [ A.class "flex gap-2" ]
+                    [ button state ConfirmPurgeAll "Confirmar"
+                    , button state CancelPurgeAll "Cancelar"
+                    ]
+                ]
+
+        ConfirmingPurgeOld owner ->
+            Html.div [ A.class "mb-3 space-y-2 rounded-sm border border-red-200 bg-red-50 p-2.5 text-sm text-red-800" ]
+                [ Html.p [ A.attribute "role" "alert" ]
+                    [ Html.text
+                        ("¿Borrar definitivamente los completados de más de 1 mes de "
+                            ++ Domain.ownerLabel owner
+                            ++ "? Esta acción no se puede deshacer."
+                        )
+                    ]
+                , Html.div [ A.class "flex gap-2" ]
+                    [ button state ConfirmPurgeOldCompleted "Confirmar"
+                    , button state CancelPurgeOldCompleted "Cancelar"
+                    ]
+                ]
+
+        Dragging _ ->
+            Html.div [ A.class "mb-2 flex flex-wrap items-center gap-2 text-xs", A.attribute "role" "status" ]
+                [ Html.text "Suelta sobre otro elemento del mismo responsable. Fuera del grupo o Escape cancela."
+                , button Ready CancelDrag "Cancelar arrastre"
+                ]
+
+        Reviewing _ ->
+            Html.span [ A.class "sr-only", A.attribute "role" "status" ]
+                [ Html.text "Esperando tres segundos. Otro clic deja la tarea pendiente; sin otro clic confirma el cumplimiento." ]
+
+        Browsing ->
+            Html.text ""
+    ]
+
+
+sidebarContent : SidebarHooks msg -> SaveState -> SaveState -> User -> Board -> Domain.ActivityFilter -> Maybe String -> Model -> Html msg
+sidebarContent hooks locked state user board selected focusedItem model =
+    case model.filter of
+        ActiveItems ->
+            groupViewWith (sidebarRowConfig hooks board selected model) state user board selected focusedItem model model.selectedOwner
+
+        BoxItems ->
+            sidebarBoxView hooks locked state user board selected focusedItem model
+
+        CompletedItems ->
+            let
+                completedItems =
+                    visibleCompleted board selected model.selectedOwner
+
+                hasAnyCompleted =
+                    not (List.isEmpty (Domain.completedPending model.selectedOwner board))
+            in
+            Html.map hooks.toMsg
+                (Html.div [ A.class "space-y-1.5" ]
+                    [ if not (List.isEmpty completedItems) || hasAnyCompleted then
+                        Html.div [ A.class "flex flex-wrap items-center gap-1.5" ]
+                            [ if List.isEmpty completedItems then
+                                Html.text ""
+
+                              else
+                                button locked (AskPurgeAll model.selectedOwner (List.map Domain.ref completedItems)) "Borrar todos los completados"
+                            , if hasAnyCompleted then
+                                button locked (AskPurgeOldCompleted model.selectedOwner) "Borrar > 1 mes"
+
+                              else
+                                Html.text ""
+                            ]
+
+                      else
+                        Html.text ""
+                    , completedGroup locked user board selected focusedItem model.selectedOwner
+                    ]
+                )
+
+        DiscardedItems ->
+            Html.map hooks.toMsg (discardedListView locked board selected model.selectedOwner)
+
+
+sidebarBoxView : SidebarHooks msg -> SaveState -> SaveState -> User -> Board -> Domain.ActivityFilter -> Maybe String -> Model -> Html msg
+sidebarBoxView hooks locked state user board selected focusedItem model =
+    let
+        boxedPendings =
+            Dict.values (Domain.pendings board)
+                |> List.filter (\item -> item.location == Domain.InBox && item.fields.owner == model.selectedOwner)
+                |> List.sortBy (\item -> ( item.position, item.createdAt, item.id ))
+                |> List.filter (matchesRelation board selected)
+
+        boxedWorks =
+            Domain.boxedWorks board
+                |> List.filter (matchesActivityFilter selected)
+
+        reactivateAll =
+            if selected == Domain.AllActivities && List.any (\item -> item.location == Domain.InBox) (Dict.values (Domain.pendings board)) then
+                Html.div [ A.class "mb-1" ]
+                    [ Html.map hooks.toMsg (button locked (BoxAction (Box.All Box.PendingBox board.revision)) "Reactivar todos") ]
+
+            else
+                Html.text ""
+    in
+    Html.div [ A.class "space-y-2" ]
+        [ reactivateAll
+        , if List.isEmpty boxedPendings && List.isEmpty boxedWorks then
+            Html.p [ A.class "text-xs text-slate-500" ] [ Html.text "Sin elementos en Box" ]
+
+          else
+            Html.div [ A.class "space-y-2" ]
+                [ if List.isEmpty boxedPendings then
+                    Html.text ""
+
+                  else
+                    Keyed.node "ul"
+                        [ A.class "space-y-0.5" ]
+                        (List.map
+                            (\item ->
+                                ( item.id
+                                , activeRowWith (sidebarRowConfig hooks board selected model) state user board board.pendingOrderRevision [] model (focusedItem == Just item.id) item
+                                )
+                            )
+                            boxedPendings
+                        )
+                , if List.isEmpty boxedWorks then
+                    Html.text ""
+
+                  else
+                    Html.div [ A.class "space-y-1" ]
+                        [ Html.p [ A.class "pending-waiting-header" ]
+                            [ Html.text ("Trabajos y citas en Box (" ++ String.fromInt (List.length boxedWorks) ++ ")") ]
+                        , Keyed.node "ul"
+                            [ A.class "space-y-1" ]
+                            (List.map (\workItem -> ( workItem.id, boxedWorkRow hooks locked workItem )) boxedWorks)
+                        ]
+                ]
+        ]
+
+
+boxedWorkRow : SidebarHooks msg -> SaveState -> Domain.Actividad -> Html msg
+boxedWorkRow hooks state item =
+    let
+        badge =
+            case item.modalidad of
+                Domain.Cita _ _ ->
+                    "Cita"
+
+                _ ->
+                    "Trabajo"
+
+        realizedCount =
+            Domain.asWork item
+                |> Maybe.map (WorkPlan.realized >> List.length)
+                |> Maybe.withDefault 0
+
+        realizedHint =
+            if realizedCount > 0 then
+                Html.span [ A.class "shrink-0 text-[0.7rem] text-slate-600" ]
+                    [ Html.text
+                        (String.fromInt realizedCount
+                            ++ (if realizedCount == 1 then
+                                    " hecho"
+
+                                else
+                                    " hechos"
+                               )
+                        )
+                    ]
+
+            else
+                Html.text ""
+    in
+    Html.li [ A.class "flex items-center justify-between gap-1.5 rounded-sm border border-slate-200 px-1.5 py-1 text-xs" ]
+        [ Html.div [ A.class "flex min-w-0 flex-1 items-center gap-1.5" ]
+            [ Html.span [ A.class "work-unscheduled-badge shrink-0" ] [ Html.text badge ]
+            , Html.span [ A.class "activity-title font-medium" ] [ Html.text item.title ]
+            , realizedHint
+            ]
+        , Html.button
+            [ A.type_ "button"
+            , E.onClick (hooks.onReactivateWork (Domain.ref item))
+            , A.disabled (state == Saving)
+            , A.class "shrink-0 rounded-sm border border-slate-300 bg-white px-1.5 py-0.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            , A.attribute "aria-label" ("Reactivar " ++ item.title)
+            ]
+            [ Html.text "Reactivar" ]
+        ]
+
+
+discardedListView : SaveState -> Board -> Domain.ActivityFilter -> Owner -> Html Msg
+discardedListView state board selected owner =
+    case discardedItems owner board |> List.filter (matchesRelation board selected) of
+        [] ->
+            Html.p [ A.class "text-xs text-slate-500" ] [ Html.text "Sin descartados" ]
+
+        rows ->
+            Keyed.node "ul" [ A.class "space-y-1" ]
+                (List.map (\item -> ( item.id, discardedRow state item )) rows)
 
 
 rightOwnerSelect : SaveState -> Owner -> Html Msg
@@ -1441,20 +1756,30 @@ rightOwnerSelect state owner =
         ]
 
 
-matchesRelation : Board -> Domain.ActivityFilter -> Domain.Pending -> Bool
-matchesRelation board selected item =
+matchesLink : Domain.ActivityFilter -> Maybe WorkPlan.Link -> Bool
+matchesLink selected link =
     case selected of
         Domain.AllActivities ->
             True
 
         Domain.OpportunityFilter id ->
-            Domain.pendingLink board item == Just (WorkPlan.OpportunityLink id)
+            link == Just (WorkPlan.OpportunityLink id)
 
         Domain.ProcessFilter id ->
-            Domain.pendingLink board item == Just (WorkPlan.ProcessLink id)
+            link == Just (WorkPlan.ProcessLink id)
 
         Domain.UnlinkedPending ->
-            Domain.pendingLink board item == Nothing
+            link == Nothing
+
+
+matchesRelation : Board -> Domain.ActivityFilter -> Domain.Pending -> Bool
+matchesRelation board selected item =
+    matchesLink selected (Domain.pendingLink board item)
+
+
+matchesActivityFilter : Domain.ActivityFilter -> Domain.Actividad -> Bool
+matchesActivityFilter selected item =
+    matchesLink selected (Domain.activityLink item)
 
 
 discardedItems : Owner -> Board -> List Domain.Pending
@@ -1465,38 +1790,110 @@ discardedItems owner board =
         |> List.reverse
 
 
+placedToday : WorkDate.Day -> Board -> Domain.Pending -> Bool
+placedToday today board item =
+    case Dict.get item.id board.activity.dailySlots of
+        Just slot ->
+            slot.day == today
+
+        Nothing ->
+            False
+
+
+ownerTabsView : SaveState -> Board -> Domain.ActivityFilter -> WorkDate.Day -> Owner -> Html Msg
+ownerTabsView state board selected today current =
+    let
+        countFor owner =
+            Domain.visiblePending owner board
+                |> List.filter (matchesRelation board selected)
+                |> List.filter (not << placedToday today board)
+                |> List.filter (\item -> Domain.pendingCompletion item.fields.content /= Nothing)
+                |> List.length
+    in
+    Html.div [ A.class "activity-status-filter flex flex-wrap gap-1", A.attribute "role" "group", A.attribute "aria-label" "Responsable" ]
+        (List.map
+            (\owner ->
+                segmentedButton state (SelectOwner owner) (current == owner) (Domain.ownerLabel owner ++ " (" ++ String.fromInt (countFor owner) ++ ")")
+            )
+            [ Rolando, Dot, Others ]
+        )
+
+
 filterView : SaveState -> ItemFilter -> Html Msg
 filterView state current =
     Html.div [ A.class "activity-status-filter", A.attribute "role" "group", A.attribute "aria-label" "Estado de actividades" ]
         (List.map
-            (\( filter, title ) ->
-                Html.button
-                    [ A.type_ "button"
-                    , E.onClick (Filter filter)
-                    , A.disabled (state == Saving)
-                    , A.attribute "aria-pressed"
-                        (if current == filter then
-                            "true"
-
-                         else
-                            "false"
-                        )
-                    , A.class
-                        (if current == filter then
-                            "rounded-sm border px-2 py-0.5 text-xs font-semibold"
-
-                         else
-                            "rounded-sm border border-slate-300 px-2 py-0.5 text-xs text-slate-700 hover:bg-slate-50"
-                        )
-                    ]
-                    [ Html.text title ]
-            )
-            [ ( ActiveItems, "Activos" ), ( CompletedItems, "Completados" ), ( DiscardedItems, "Descartados" ), ( BoxItems, "Box" ) ]
+            (\( filter, title ) -> segmentedButton state (Filter filter) (current == filter) title)
+            [ ( ActiveItems, "Activos" ), ( BoxItems, "Box" ), ( CompletedItems, "Completados" ), ( DiscardedItems, "Descartados" ) ]
         )
 
 
-groupView : SaveState -> User -> Board -> Domain.ActivityFilter -> Maybe String -> Model -> Owner -> Html Msg
-groupView state user board selected focusedItem model owner =
+segmentedButton : SaveState -> Msg -> Bool -> String -> Html Msg
+segmentedButton state msg isActive title =
+    Html.button
+        [ A.type_ "button"
+        , E.onClick msg
+        , A.disabled (state == Saving)
+        , A.attribute "aria-pressed"
+            (if isActive then
+                "true"
+
+             else
+                "false"
+            )
+        , A.class
+            (if isActive then
+                "rounded-sm border px-2 py-0.5 text-xs font-semibold"
+
+             else
+                "rounded-sm border border-slate-300 px-2 py-0.5 text-xs text-slate-700 hover:bg-slate-50"
+            )
+        ]
+        [ Html.text title ]
+
+
+type alias RowDragConfig msg =
+    { toMsg : Msg -> msg
+    , onDragStart : Domain.Pending -> msg
+    , onDragEnd : msg
+    , hasDraggedWork : Bool
+    , onDropRow : String -> msg
+    , hidePlacedToday : Maybe WorkDate.Day
+    }
+
+
+legacyRowConfig : (Msg -> msg) -> Board -> RowDragConfig msg
+legacyRowConfig toMsg _ =
+    { toMsg = toMsg
+    , onDragStart = \item -> toMsg (ActivityAction (ActivityUi.BeginDrag (Domain.ActivityRef item.id)))
+    , onDragEnd = toMsg (ActivityAction ActivityUi.EndDrag)
+    , hasDraggedWork = False
+    , onDropRow = \itemId -> toMsg (ActivityAction (ActivityUi.DropOn (Domain.ActivityRef itemId)))
+    , hidePlacedToday = Nothing
+    }
+
+
+sidebarRowConfig : SidebarHooks msg -> Board -> Domain.ActivityFilter -> Model -> RowDragConfig msg
+sidebarRowConfig hooks board selected model =
+    { toMsg = hooks.toMsg
+    , onDragStart = \item -> hooks.onDragPendingStart (Domain.ref item) (Domain.pendingLink board item)
+    , onDragEnd = hooks.onDragEnd
+    , hasDraggedWork = hooks.hasDraggedWork
+    , onDropRow =
+        \itemId ->
+            hooks.toMsg
+                (if model.draggedId /= Nothing && selected == Domain.AllActivities && model.filter == ActiveItems then
+                    DropOnRow itemId
+
+                 else
+                    ActivityAction (ActivityUi.DropOn (Domain.ActivityRef itemId))
+                )
+    , hidePlacedToday = Just hooks.today
+    }
+
+
+groupViewWith : RowDragConfig msg -> SaveState -> User -> Board -> Domain.ActivityFilter -> Maybe String -> Model -> Owner -> Html msg
+groupViewWith config state user board selected focusedItem model owner =
     let
         items =
             (if model.filter == BoxItems then
@@ -1506,6 +1903,13 @@ groupView state user board selected focusedItem model owner =
 
              else
                 Domain.visiblePending owner board
+                    |> (case ( model.filter, config.hidePlacedToday ) of
+                            ( ActiveItems, Just today ) ->
+                                List.filter (not << placedToday today board)
+
+                            _ ->
+                                identity
+                       )
             )
                 |> List.filter (matchesRelation board selected)
 
@@ -1529,7 +1933,7 @@ groupView state user board selected focusedItem model owner =
         renderList list =
             Keyed.node "ul"
                 [ A.class "space-y-0.5" ]
-                (List.map (\item -> ( item.id, activeRow state user board board.pendingOrderRevision ids model.ui (focusedItem == Just item.id) item )) list)
+                (List.map (\item -> ( item.id, activeRowWith config state user board board.pendingOrderRevision ids model (focusedItem == Just item.id) item )) list)
     in
     Html.div []
         [ if List.isEmpty visualItems then
@@ -1605,9 +2009,12 @@ purgeAllButton state board selected owner =
                 "✕"
 
 
-activeRow : SaveState -> User -> Board -> Int -> List String -> Ui -> Bool -> Domain.Pending -> Html Msg
-activeRow state user board revision ids ui isFocused item =
+activeRowWith : RowDragConfig msg -> SaveState -> User -> Board -> Int -> List String -> Model -> Bool -> Domain.Pending -> Html msg
+activeRowWith config state user board revision ids model isFocused item =
     let
+        ui =
+            model.ui
+
         locked =
             if ui == Browsing then
                 state
@@ -1636,35 +2043,55 @@ activeRow state user board revision ids ui isFocused item =
 
                 _ ->
                     locked
+
         tip =
             if Domain.pendingCompletion item.fields.content /= Nothing then
                 ActivityUi.activityTip board (Domain.ActivityRef item.id)
 
             else
                 ""
+
+        isDraggable =
+            locked == Ready && Domain.pendingCompletion item.fields.content /= Nothing
+
+        dragEventAttrs =
+            if isDraggable then
+                [ E.on "dragstart" (Decode.succeed (config.onDragStart item))
+                , E.on "dragend" (Decode.succeed config.onDragEnd)
+                ]
+
+            else
+                []
+
+        dropEventAttrs =
+            if config.hasDraggedWork then
+                []
+
+            else
+                [ E.preventDefaultOn "dragover" (Decode.succeed ( config.toMsg DragNoop, True ))
+                , E.custom "drop" (Decode.succeed { message = config.onDropRow item.id, stopPropagation = True, preventDefault = True })
+                ]
     in
     Html.li
         ([ A.id ("kbd-item-" ++ item.id)
          , A.tabindex -1
          , A.classList
-            [ ( "rounded-sm px-1 py-0.5 " ++ dragClass ui item.id, True )
+            [ ( "rounded-sm px-1 py-0.5 " ++ dragClass ui model.draggedId item.id, True )
             , ( "pending-waiting", waiting )
             , ( "kbd-item-focused", isFocused )
             ]
          , A.draggable
-            (if locked == Ready && Domain.pendingCompletion item.fields.content /= Nothing then
+            (if isDraggable then
                 "true"
 
              else
                 "false"
             )
-         , E.on "dragstart" (Decode.succeed (ActivityAction (ActivityUi.BeginDrag (Domain.ActivityRef item.id))))
-         , E.on "dragend" (Decode.succeed (ActivityAction ActivityUi.EndDrag))
-         , E.preventDefaultOn "dragover" (Decode.succeed ( ActivityAction ActivityUi.Noop, True ))
-         , E.preventDefaultOn "drop" (Decode.succeed ( ActivityAction (ActivityUi.DropOn (Domain.ActivityRef item.id)), True ))
-         , E.onMouseEnter (HoverRow item.fields.owner item.id)
-         , E.onMouseLeave (LeaveRow item.fields.owner item.id)
+         , E.onMouseEnter (config.toMsg (HoverRow item.fields.owner item.id))
+         , E.onMouseLeave (config.toMsg (LeaveRow item.fields.owner item.id))
          ]
+            ++ dragEventAttrs
+            ++ dropEventAttrs
             ++ (if String.isEmpty tip then
                     []
 
@@ -1672,50 +2099,52 @@ activeRow state user board revision ids ui isFocused item =
                     [ A.title tip ]
                )
         )
-        [ Html.div [ A.class "activity-line" ]
-            [ if item.location == Domain.InBox then
-                Html.text ""
+        [ Html.map config.toMsg
+            (Html.div [ A.class "activity-line" ]
+                [ if item.location == Domain.InBox then
+                    Html.text ""
 
-              else
-                dragHandle
-                    (if List.isEmpty ids then
-                        Saving
+                  else
+                    dragHandle
+                        (if List.isEmpty ids then
+                            Saving
 
-                     else
-                        locked
-                    )
-                    revision
-                    ids
-                    item
-            , Html.div [ A.class "min-w-0 flex-1" ]
-                [ contentView checkboxState user ui (List.map (Activity.title board) missing) Nothing item ]
-            , if item.location == Domain.OnBoard && not item.deleted && Domain.pendingApproval item.fields.content == Just user then
-                Html.div [ A.class "flex shrink-0 items-center gap-1" ]
-                    [ reviewButton locked (Confirm (Domain.ref item)) "Confirmar pendiente" "✓"
-                    , reviewButton locked (DiscardRow (Domain.ref item)) "Descartar pendiente" "✕"
-                    ]
+                         else
+                            locked
+                        )
+                        revision
+                        ids
+                        item
+                , Html.div [ A.class "min-w-0 flex-1" ]
+                    [ contentView checkboxState user ui (List.map (Activity.title board) missing) Nothing item ]
+                , if item.location == Domain.OnBoard && not item.deleted && Domain.pendingApproval item.fields.content == Just user then
+                    Html.div [ A.class "flex shrink-0 items-center gap-1" ]
+                        [ reviewButton locked (Confirm (Domain.ref item)) "Confirmar pendiente" "✓"
+                        , reviewButton locked (DiscardRow (Domain.ref item)) "Descartar pendiente" "✕"
+                        ]
 
-              else
-                Html.text ""
-            , if item.location == Domain.OnBoard then
-                itemActions locked item
+                  else
+                    Html.text ""
+                , if item.location == Domain.OnBoard then
+                    itemActions locked item
 
-              else if not item.deleted && Domain.pendingApproval item.fields.content == Just user then
-                reviewButton locked (Confirm (Domain.ref item)) "Confirmar pendiente" "✓"
+                  else if not item.deleted && Domain.pendingApproval item.fields.content == Just user then
+                    reviewButton locked (Confirm (Domain.ref item)) "Confirmar pendiente" "✓"
 
-              else
-                Html.text ""
-            , if locked == Ready && Domain.pendingCompletion item.fields.content /= Nothing then
-                Html.map ActivityAction (ActivityUi.action user board "R/C" (Domain.ActivityRef item.id))
+                  else
+                    Html.text ""
+                , if locked == Ready && Domain.pendingCompletion item.fields.content /= Nothing then
+                    Html.map ActivityAction (ActivityUi.action user board "R/C" (Domain.ActivityRef item.id))
 
-              else
-                Html.text ""
-            , if item.location == Domain.InBox || (not item.deleted && not (Domain.pendingIsComplete item.fields.content)) then
-                locationButton locked item
+                  else
+                    Html.text ""
+                , if item.location == Domain.InBox || (not item.deleted && not (Domain.pendingIsComplete item.fields.content)) then
+                    locationButton locked item
 
-              else
-                Html.text ""
-            ]
+                  else
+                    Html.text ""
+                ]
+            )
         ]
 
 
@@ -1870,29 +2299,33 @@ dragHandle state revision ids item =
         [ Html.text "↕" ]
 
 
-dragClass : Ui -> String -> String
-dragClass ui itemId =
-    case ui of
-        Dragging drag ->
-            if itemId == drag.source.id then
-                "border-y-2 border-transparent opacity-50"
+dragClass : Ui -> Maybe String -> String -> String
+dragClass ui draggedId itemId =
+    if draggedId == Just itemId then
+        "border-y-2 border-transparent opacity-50"
 
-            else if drag.destination == Just itemId then
-                case Maybe.map2 compare (indexOf drag.source.id drag.ids) (indexOf itemId drag.ids) of
-                    Just LT ->
-                        "border-y-2 border-t-transparent border-b-blue-600"
+    else
+        case ui of
+            Dragging drag ->
+                if itemId == drag.source.id then
+                    "border-y-2 border-transparent opacity-50"
 
-                    Just GT ->
-                        "border-y-2 border-b-transparent border-t-blue-600"
+                else if drag.destination == Just itemId then
+                    case Maybe.map2 compare (indexOf drag.source.id drag.ids) (indexOf itemId drag.ids) of
+                        Just LT ->
+                            "border-y-2 border-t-transparent border-b-blue-600"
 
-                    _ ->
-                        "border-y-2 border-transparent"
+                        Just GT ->
+                            "border-y-2 border-b-transparent border-t-blue-600"
 
-            else
+                        _ ->
+                            "border-y-2 border-transparent"
+
+                else
+                    "border-y-2 border-transparent"
+
+            _ ->
                 "border-y-2 border-transparent"
-
-        _ ->
-            "border-y-2 border-transparent"
 
 
 discardedRow : SaveState -> Domain.Pending -> Html Msg
@@ -1966,7 +2399,7 @@ editorView state user board selected error submission draft =
             )
         , approvalView fieldState user board draft
         , completionField fieldState user draft
-        , editorOptions fieldState board selected draft
+        , editorOptions fieldState user board selected draft
         , if draft.origin /= Standalone then
             Html.p [ A.class "text-sm text-slate-600" ]
                 [ Html.text "Vinculado a un proceso. Puedes editar su texto, responsable o estado como cualquier pendiente; su relación con el proceso se conserva." ]
@@ -2027,10 +2460,10 @@ approvalView state user board draft =
             Html.text ""
 
 
-editorOptions : SaveState -> Board -> Domain.ActivityFilter -> Draft -> Html Msg
-editorOptions state board selected draft =
+editorOptions : SaveState -> User -> Board -> Domain.ActivityFilter -> Draft -> Html Msg
+editorOptions state user board selected draft =
     Html.div [ A.class "space-y-4" ]
-        [ relationField state board draft
+        [ relationField state user board draft
         , if draft.target == Adding then
             Html.text ""
 
@@ -2187,12 +2620,11 @@ button state msg title =
                         []
                )
         )
-        (case msg of
-            AddTask ->
-                [ Html.u [] [ Html.text "A" ], Html.text "ñadir pendiente" ]
+        (if title == "Añadir pendiente" then
+            [ Html.u [] [ Html.text "A" ], Html.text "ñadir pendiente" ]
 
-            _ ->
-                [ Html.text title ]
+         else
+            [ Html.text title ]
         )
 
 
@@ -2247,6 +2679,64 @@ selectRelation user value =
         NoRelation
 
 
+setRelatedRating : RelatedAxis -> Domain.Rating -> Domain.OpportunityFields -> Domain.OpportunityFields
+setRelatedRating axis rating fields =
+    case axis of
+        Ease ->
+            { fields | x = rating }
+
+        Nearness ->
+            { fields | y = rating }
+
+        Potential ->
+            { fields | z = rating }
+
+
+setRelatedProposed : User -> Bool -> Domain.OpportunityFields -> Domain.OpportunityFields
+setRelatedProposed user proposed fields =
+    if user == Domain.UserOne then
+        { fields | proposed = proposed }
+
+    else
+        fields
+
+
+dropOnRow : String -> Board -> Model -> ( Model, Maybe Change )
+dropOnRow destId board model =
+    case model.draggedId of
+        Just sourceId ->
+            if sourceId == destId then
+                ( { model | draggedId = Nothing }, Nothing )
+
+            else
+                case Dict.get sourceId (Domain.pendings board) of
+                    Just sourceItem ->
+                        let
+                            boardIds =
+                                Domain.visiblePending sourceItem.fields.owner board |> List.map .id
+
+                            steps =
+                                Maybe.map2 (-) (indexOf sourceId boardIds) (indexOf destId boardIds)
+                        in
+                        ( { model | draggedId = Nothing }
+                        , steps
+                            |> Maybe.andThen
+                                (\amount ->
+                                    if amount == 0 then
+                                        Nothing
+
+                                    else
+                                        Just (MovePending (Domain.ref sourceItem) { revision = board.pendingOrderRevision, steps = amount })
+                                )
+                        )
+
+                    Nothing ->
+                        ( { model | draggedId = Nothing }, Nothing )
+
+        Nothing ->
+            ( model, Nothing )
+
+
 relatedEdit : (Domain.OpportunityFields -> Domain.OpportunityFields) -> Draft -> Model -> ( Model, Maybe Change )
 relatedEdit transform draft model =
     case draft.relation of
@@ -2295,8 +2785,8 @@ workRelationSpecials kind =
             [ { value = "", label = "Sin vínculo", sortKey = "" }, createRelationOption ]
 
 
-relationField : SaveState -> Board -> Draft -> Html Msg
-relationField state board draft =
+relationField : SaveState -> User -> Board -> Draft -> Html Msg
+relationField state user board draft =
     if contentKind draft.content /= "task" then
         Html.text ""
 
@@ -2318,8 +2808,8 @@ relationField state board draft =
             , case draft.relation of
                 NewRelation fields ->
                     Html.div [ A.class "space-y-3 rounded border border-emerald-200 p-3" ]
-                        (relatedFields "pending-related" "Nueva oportunidad" state fields
-                            ++ [ Html.p [ A.class "text-sm text-slate-600" ] [ Html.text "Se creará y vinculará al guardar el pendiente, con revisión del otro usuario." ] ]
+                        (relatedFields "pending-related" "Nueva oportunidad" state user fields
+                            ++ [ Html.p [ A.class "text-sm text-slate-600" ] [ Html.text "Se creará y vinculará al guardar el pendiente." ] ]
                         )
 
                 _ ->
@@ -2327,8 +2817,8 @@ relationField state board draft =
             ]
 
 
-relatedFields : String -> String -> SaveState -> Domain.OpportunityFields -> List (Html Msg)
-relatedFields prefix title state fields =
+relatedFields : String -> String -> SaveState -> User -> Domain.OpportunityFields -> List (Html Msg)
+relatedFields prefix title state user fields =
     let
         titleId =
             prefix ++ "-title"
@@ -2336,12 +2826,40 @@ relatedFields prefix title state fields =
         categoryId =
             prefix ++ "-category"
 
+        notesId =
+            prefix ++ "-notes"
+
         categories =
             [ ( "ventex", Domain.Ventex ), ( "contractor", Domain.Contractor ), ( "personal", Domain.Personal ) ]
+
+        ratingField axisId labelText axis current =
+            field (prefix ++ "-" ++ axisId)
+                labelText
+                (Html.select
+                    [ A.id (prefix ++ "-" ++ axisId)
+                    , A.class inputClass
+                    , A.value (String.fromInt (Domain.rating current))
+                    , A.disabled (state == Saving)
+                    , E.onInput
+                        (\value ->
+                            RelatedRating axis (String.toInt value |> Maybe.withDefault 3 |> Domain.fromRating)
+                        )
+                    ]
+                    (List.range 1 5
+                        |> List.map
+                            (\number ->
+                                let
+                                    str =
+                                        String.fromInt number
+                                in
+                                Html.option [ A.value str, A.selected (Domain.rating current == number) ] [ Html.text str ]
+                            )
+                    )
+                )
     in
     [ field titleId
         title
-        (Html.input [ A.id titleId, A.class inputClass, A.value fields.title, A.required True, A.disabled (state == Saving), E.onInput RelatedTitle ] [])
+        (Html.input [ A.id titleId, A.class inputClass, A.value fields.title, A.required True, A.maxlength 90, A.disabled (state == Saving), E.onInput RelatedTitle ] [])
     , field categoryId
         "Categoría"
         (Html.select
@@ -2366,11 +2884,39 @@ relatedFields prefix title state fields =
                 categories
             )
         )
+    , Html.div [ A.class "grid grid-cols-3 gap-2" ]
+        [ ratingField "ease" "Facilidad" Ease fields.x
+        , ratingField "nearness" "Caliente" Nearness fields.y
+        , ratingField "potential" "Potencial" Potential fields.z
+        ]
+    , Html.label [ A.class "flex items-center gap-2 text-xs text-slate-700" ]
+        [ Html.input
+            [ A.type_ "checkbox"
+            , A.checked fields.proposed
+            , A.disabled (state == Saving || user /= Domain.UserOne)
+            , E.onCheck RelatedProposed
+            ]
+            []
+        , Html.span [] [ Html.text "Por validar" ]
+        ]
+    , field notesId
+        "Notas (opcional)"
+        (Html.textarea
+            [ A.id notesId
+            , A.rows 2
+            , A.maxlength 2000
+            , A.value fields.notes
+            , A.disabled (state == Saving)
+            , A.class (inputClass ++ " font-prose")
+            , E.onInput RelatedNotes
+            ]
+            []
+        )
     ]
 
 
-workEditorView : SaveState -> Board -> WorkDraft -> Html Msg
-workEditorView state board draft =
+workEditorView : SaveState -> User -> Board -> WorkDraft -> Html Msg
+workEditorView state user board draft =
     Html.form [ E.onSubmit SaveWork, A.class "mb-3 space-y-2.5 rounded-sm border border-slate-200 p-2.5" ]
         [ Html.h3 [ A.class "text-sm font-semibold" ] [ Html.text "Nuevo trabajo o cita" ]
         , field "pending-work-title"
@@ -2409,7 +2955,7 @@ workEditorView state board draft =
         , case draft.relation of
             NewRelation fields ->
                 Html.div [ A.class "space-y-3 rounded border border-emerald-200 p-3" ]
-                    (relatedFields "pending-work-parent" "Título de la relación nueva" state fields
+                    (relatedFields "pending-work-parent" "Título de la relación nueva" state user fields
                         ++ [ field "pending-work-parent-kind"
                                 "Tipo"
                                 (Html.select

@@ -174,6 +174,34 @@ changeBoard actor now change board =
                                     checkPrerequisites (ActivityRef reference.id) board
                                         |> Result.andThen (\_ -> WorkPlan.apply context command plan)
 
+                                WorkPlan.ApplyOperations ops ->
+                                    let
+                                        finishRefs =
+                                            List.filterMap
+                                                (\op ->
+                                                    case op of
+                                                        WorkPlan.OpFinish reference ->
+                                                            Just (ActivityRef reference.id)
+
+                                                        _ ->
+                                                            Nothing
+                                                )
+                                                ops
+                                    in
+                                    WorkPlan.apply context command plan
+                                        |> Result.andThen
+                                            (\updated ->
+                                                let
+                                                    updatedBoard =
+                                                        setAgenda now updated board
+                                                in
+                                                List.foldl
+                                                    (\reqRef acc -> Result.andThen (\_ -> checkPrerequisites reqRef updatedBoard) acc)
+                                                    (Ok ())
+                                                    finishRefs
+                                                    |> Result.map (\_ -> updated)
+                                            )
+
                                 _ ->
                                     WorkPlan.apply context command plan
                     in
@@ -192,7 +220,7 @@ changeBoard actor now change board =
                             )
 
         SetPendingLink reference link ->
-            setPendingLink now reference link board
+            setPendingLink actor now reference link board
 
         SaveLinkedPending target fields move completionEdit link ->
             validatePending fields
@@ -210,7 +238,7 @@ changeBoard actor now change board =
                         in
                         case Dict.get id (pendings updated) of
                             Just pending ->
-                                setPendingLink now { id = id, version = pending.version } link updated
+                                setPendingLink actor now { id = id, version = pending.version } link updated
 
                             Nothing ->
                                 Err "No se encontró el pendiente guardado."
@@ -247,9 +275,15 @@ changeBoard actor now change board =
                             Err "Solo se pueden enviar tareas pendientes a Box."
 
                         else
-                            Ok (putPending (touch now { item | location = InBox }) board)
+                            Ok
+                                (putPending (touch now { item | location = InBox }) board
+                                    |> removeDailySlot item.id
+                                )
                                 |> Result.map (advancePendingOrder board)
                     )
+
+        BoxWork reference ->
+            boxWork now reference board
 
         ReactivateOpportunity reference ->
             current reference board.opportunities
@@ -266,6 +300,9 @@ changeBoard actor now change board =
                     )
                 |> Result.map (advancePendingOrder board)
 
+        ReactivateWork reference ->
+            reactivateWork now reference board
+
         ReactivateAll revision ->
             if revision /= board.revision then
                 Err "El tablero cambió. Revisa Box antes de reactivar todos."
@@ -274,7 +311,7 @@ changeBoard actor now change board =
                 Ok
                     { board
                         | opportunities = Dict.map (\_ -> reactivateIfBoxed now) board.opportunities
-                        , activities = Dict.map (\_ -> reactivateIfBoxed now) board.activities
+                        , activities = Dict.map (\_ -> reactivateActivityIfBoxed now) board.activities
                     }
                     |> Result.map normalizeAllPending
                     |> Result.map (advancePendingOrder board)
@@ -344,6 +381,18 @@ changeBoard actor now change board =
 
         MovePending reference shift ->
             movePending now reference shift board
+
+        MovePendingToPosition reference expectedOrderRevision targetPos ->
+            movePendingToPosition now reference expectedOrderRevision targetPos board
+
+        AssignDailySlot reference day hour ->
+            assignDailySlot reference day hour board
+
+        ClearDailySlot reference ->
+            clearDailySlot reference board
+
+        PurgeOldCompleted owner ->
+            purgeOldCompleted now owner board
 
         TogglePending reference ->
             togglePending actor now reference board
@@ -470,6 +519,7 @@ convertToWork actor now reference link count board =
                                 |> Result.map
                                     (\blocks ->
                                         { board | activities = Dict.insert item.id (touch now { item | modalidad = Trabajo link blocks, status = nextStatus }) board.activities }
+                                            |> removeDailySlot item.id
                                             |> normalizePending Rolando
                                             |> advancePendingOrder board
                                     )
@@ -505,8 +555,8 @@ convertToPending actor now reference board =
                         if (actor /= UserOne && actor /= UserTwo) || (item.status /= Approved && item.status /= AwaitingApproval UserOne) then
                             Err "Solo se puede convertir un trabajo abierto en pendiente."
 
-                        else if actor == UserTwo && hasHistory then
-                            Err "No se puede convertir un trabajo con bloques iniciados o realizados."
+                        else if hasHistory then
+                            Err "Un trabajo con bloques realizados no puede convertirse en pendiente."
 
                         else
                             let
@@ -727,6 +777,7 @@ saveExistingPending actor now fields move completionEdit item board =
 
                                     saved =
                                         (putPending edited board)
+                                            |> updateDailySlotOnTransition now item.id item.fields.content updatedFields.content
                                             |> normalizePending item.fields.owner
                                             |> normalizePending updatedFields.owner
                                 in
@@ -825,11 +876,11 @@ withApproval actor fields =
 editPendingFields : User -> PendingFields -> Pending -> PendingFields
 editPendingFields actor fields item =
     case ( fields.content, item.fields.content ) of
-        ( PendingTask title _, PendingTask _ status ) ->
+        ( PendingTask title _, PendingTask currentTitle status ) ->
             if fields.owner == item.fields.owner then
                 let
                     nextStatus =
-                        if actor == UserTwo && not (pendingIsComplete item.fields.content) then
+                        if actor == UserTwo && not (pendingIsComplete item.fields.content) && title /= currentTitle then
                             AwaitingApproval UserOne
 
                         else
@@ -986,9 +1037,11 @@ storePendingStatus now item title status board =
     if item.location == InBox then
         -- Completion changes no Box position or location.
         (putPending updated board)
+            |> updateDailySlotOnTransition now item.id fields.content content
 
     else
         (putPending updated board)
+            |> updateDailySlotOnTransition now item.id fields.content content
             |> normalizePending fields.owner
             |> advancePendingOrder board
 
@@ -1005,6 +1058,7 @@ discardPending now reference board =
                     PendingTask _ _ ->
                         Ok
                             (putPending (touch now { item | deleted = True }) board
+                                |> removeDailySlot item.id
                                 |> normalizePending item.fields.owner
                                 |> advancePendingOrder board
                             )
@@ -1102,6 +1156,7 @@ removePendingItem : Pending -> Board -> Board
 removePendingItem item board =
     -- Keep nextId unchanged: deleting a record never makes its identifier reusable.
     { board | activities = Dict.remove item.id board.activities, pendingOrderRevision = board.pendingOrderRevision + 1 }
+        |> removeDailySlot item.id
         |> normalizePending item.fields.owner
 
 
@@ -1228,6 +1283,378 @@ reactivateIfBoxed now item =
     else
         item
 
+
+
+reactivateActivityIfBoxed : String -> Actividad -> Actividad
+reactivateActivityIfBoxed now item =
+    if item.location == InBox then
+        let
+            updatedModalidad =
+                case item.modalidad of
+                    Trabajo link blocks ->
+                        Trabajo link (ensureUnscheduledBlock item.id item.version blocks)
+
+                    Cita link blocks ->
+                        Cita link (ensureUnscheduledBlock item.id item.version blocks)
+
+                    _ ->
+                        item.modalidad
+        in
+        touch now { item | location = OnBoard, modalidad = updatedModalidad }
+
+    else
+        item
+
+
+ensureUnscheduledBlock : String -> Int -> List WorkPlan.Block -> List WorkPlan.Block
+ensureUnscheduledBlock activityId version blocks =
+    if List.any (\block -> block.state == WorkPlan.Unscheduled) blocks then
+        blocks
+
+    else
+        let
+            highest =
+                blocks
+                    |> List.filterMap (.id >> String.split "-" >> List.reverse >> List.head >> Maybe.andThen String.toInt)
+                    |> List.maximum
+                    |> Maybe.withDefault 0
+
+            nextIdx =
+                max highest (version + List.length blocks) + 1
+        in
+        blocks ++ [ { id = activityId ++ "-block-" ++ String.fromInt nextIdx, state = WorkPlan.Unscheduled } ]
+
+
+clockDayAndHour : String -> Maybe ( WorkDate.Day, Int )
+clockDayAndHour now =
+    WorkDate.fromTimestamp now
+        |> Maybe.map (\clock -> ( clock.day, clamp 7 22 (clock.minute // 60) ))
+
+
+removeDailySlot : String -> Board -> Board
+removeDailySlot id board =
+    let
+        activity =
+            board.activity
+    in
+    { board | activity = { activity | dailySlots = Dict.remove id activity.dailySlots } }
+
+
+recordCompletionSlot : String -> String -> Board -> Board
+recordCompletionSlot now pendingId board =
+    case clockDayAndHour now of
+        Nothing ->
+            board
+
+        Just ( today, currentHour ) ->
+            let
+                activity =
+                    board.activity
+
+                keepExisting =
+                    case Dict.get pendingId activity.dailySlots of
+                        Just existing ->
+                            existing.day == today
+
+                        Nothing ->
+                            False
+            in
+            if keepExisting then
+                board
+
+            else
+                { board
+                    | activity =
+                        { activity
+                            | dailySlots = Dict.insert pendingId { day = today, hour = currentHour } activity.dailySlots
+                        }
+                }
+
+
+pruneStaleDailySlot : String -> String -> Board -> Board
+pruneStaleDailySlot now pendingId board =
+    case clockDayAndHour now of
+        Nothing ->
+            board
+
+        Just ( today, _ ) ->
+            case Dict.get pendingId board.activity.dailySlots of
+                Just slot ->
+                    if slot.day /= today then
+                        removeDailySlot pendingId board
+
+                    else
+                        board
+
+                Nothing ->
+                    board
+
+
+updateDailySlotOnTransition : String -> String -> PendingContent -> PendingContent -> Board -> Board
+updateDailySlotOnTransition now pendingId previous next board =
+    if (pendingCompletion previous == Just Todo && pendingCompletion next == Just Done) || (not (pendingIsComplete previous) && pendingIsComplete next) then
+        recordCompletionSlot now pendingId board
+
+    else if pendingCompletion previous == Just Done && pendingCompletion next == Just Todo then
+        pruneStaleDailySlot now pendingId board
+
+    else
+        board
+
+
+assignDailySlot : Ref -> WorkDate.Day -> Int -> Board -> Result String Board
+assignDailySlot reference day hour board =
+    if hour < 7 || hour > 22 then
+        Err "La hora debe estar entre 07:00 y 22:00."
+
+    else
+        active reference (pendings board)
+            |> Result.andThen
+                (\item ->
+                    if pendingCompletion item.fields.content == Nothing then
+                        Err "Un separador no puede asignarse a un horario diario."
+
+                    else if pendingIsComplete item.fields.content then
+                        Err "Reabre el pendiente completado antes de asignarle un horario diario."
+
+                    else
+                        let
+                            targetSlot =
+                                { day = day, hour = hour }
+
+                            occupiedCount =
+                                Dict.values (pendings board)
+                                    |> List.filter
+                                        (\other ->
+                                            other.id
+                                                /= item.id
+                                                && not other.deleted
+                                                && other.location
+                                                == OnBoard
+                                                && pendingCompletion other.fields.content
+                                                /= Nothing
+                                                && Dict.get other.id board.activity.dailySlots
+                                                == Just targetSlot
+                                        )
+                                    |> List.length
+                        in
+                        if occupiedCount >= 4 then
+                            Err "Esa hora ya tiene el máximo de 4 pendientes."
+
+                        else
+                            let
+                                activity =
+                                    board.activity
+                            in
+                            Ok
+                                { board
+                                    | activity =
+                                        { activity
+                                            | dailySlots = Dict.insert item.id targetSlot activity.dailySlots
+                                        }
+                                }
+                )
+
+
+clearDailySlot : Ref -> Board -> Result String Board
+clearDailySlot reference board =
+    current reference (pendings board)
+        |> Result.map (\item -> removeDailySlot item.id board)
+
+
+boxWork : String -> Ref -> Board -> Result String Board
+boxWork now reference board =
+    active reference board.activities
+        |> Result.andThen
+            (\item ->
+                let
+                    boxBlocks blocks =
+                        List.map
+                            (\block ->
+                                case block.state of
+                                    WorkPlan.Realized _ _ ->
+                                        block
+
+                                    WorkPlan.Started slot hist ->
+                                        { block | state = WorkPlan.Realized slot hist }
+
+                                    WorkPlan.Scheduled _ ->
+                                        { block | state = WorkPlan.Unscheduled }
+
+                                    WorkPlan.Unscheduled ->
+                                        block
+                            )
+                            blocks
+                in
+                if activityDone item then
+                    Err "No se puede enviar a Box un trabajo o cita terminado."
+
+                else
+                    case item.modalidad of
+                        Trabajo link blocks ->
+                            Ok
+                                { board
+                                    | activities =
+                                        Dict.insert item.id
+                                            (touch now { item | location = InBox, modalidad = Trabajo link (boxBlocks blocks) })
+                                            board.activities
+                                }
+
+                        Cita link blocks ->
+                            Ok
+                                { board
+                                    | activities =
+                                        Dict.insert item.id
+                                            (touch now { item | location = InBox, modalidad = Cita link (boxBlocks blocks) })
+                                            board.activities
+                                }
+
+                        _ ->
+                            Err "Solo se pueden enviar trabajos o citas a Box."
+            )
+
+
+reactivateWork : String -> Ref -> Board -> Result String Board
+reactivateWork now reference board =
+    current reference board.activities
+        |> Result.andThen
+            (\item ->
+                if item.deleted then
+                    Err "El registro está eliminado."
+
+                else if item.location /= InBox then
+                    Err "El elemento ya no está en Box."
+
+                else
+                    case item.modalidad of
+                        Trabajo link blocks ->
+                            Ok
+                                { board
+                                    | activities =
+                                        Dict.insert item.id
+                                            (touch now { item | location = OnBoard, modalidad = Trabajo link (ensureUnscheduledBlock item.id item.version blocks) })
+                                            board.activities
+                                }
+
+                        Cita link blocks ->
+                            Ok
+                                { board
+                                    | activities =
+                                        Dict.insert item.id
+                                            (touch now { item | location = OnBoard, modalidad = Cita link (ensureUnscheduledBlock item.id item.version blocks) })
+                                            board.activities
+                                }
+
+                        _ ->
+                            Err "Solo se pueden reactivar trabajos o citas desde Box."
+            )
+
+
+purgeOldCompleted : String -> Owner -> Board -> Result String Board
+purgeOldCompleted now owner board =
+    case WorkDate.fromTimestamp now of
+        Nothing ->
+            Err "No se pudo determinar la fecha actual."
+
+        Just clock ->
+            let
+                cutoffIso =
+                    WorkDate.iso (WorkDate.shift -30 clock.day)
+
+                isOldCompleted item =
+                    not item.deleted
+                        && item.location
+                        == OnBoard
+                        && item.fields.owner
+                        == owner
+                        && pendingIsComplete item.fields.content
+                        && (case WorkDate.fromTimestamp item.updatedAt of
+                                Just completedClock ->
+                                    WorkDate.iso completedClock.day < cutoffIso
+
+                                Nothing ->
+                                    False
+                           )
+
+                targets =
+                    Dict.values (pendings board)
+                        |> List.filter isOldCompleted
+                        |> List.map .id
+                        |> Set.fromList
+            in
+            if Set.isEmpty targets then
+                Err "No hay pendientes completados con más de un mes para borrar."
+
+            else
+                let
+                    activity =
+                        board.activity
+
+                    isTarget id =
+                        Set.member id targets
+
+                    cleanedActivity =
+                        { activity
+                            | requirements =
+                                List.filter
+                                    (\edge -> not (isTarget (activityId edge.dependent) || isTarget (activityId edge.requirement)))
+                                    activity.requirements
+                            , dailySlots =
+                                Dict.filter (\id _ -> not (isTarget id)) activity.dailySlots
+                        }
+                in
+                Ok
+                    ({ board
+                        | activities = Dict.filter (\id _ -> not (isTarget id)) board.activities
+                        , activity = cleanedActivity
+                        , pendingOrderRevision = board.pendingOrderRevision + 1
+                     }
+                        |> normalizePending owner
+                    )
+
+
+movePendingToPosition : String -> Ref -> Int -> Int -> Board -> Result String Board
+movePendingToPosition now reference expectedOrderRevision targetPos board =
+    if expectedOrderRevision /= board.pendingOrderRevision then
+        Err "El orden de pendientes cambió. Recarga antes de mover."
+
+    else
+        active reference (pendings board)
+            |> Result.andThen
+                (\item ->
+                    if pendingIsComplete item.fields.content then
+                        Err "Reabre el pendiente completado antes de moverlo."
+
+                    else
+                        let
+                            visible =
+                                visiblePending item.fields.owner board
+
+                            currentIndex =
+                                visible
+                                    |> List.indexedMap Tuple.pair
+                                    |> List.filter (\( _, row ) -> row.id == item.id)
+                                    |> List.head
+                                    |> Maybe.map Tuple.first
+                                    |> Maybe.withDefault 0
+
+                            clampedTarget =
+                                clamp 0 (List.length visible - 1) targetPos
+
+                            steps =
+                                currentIndex - clampedTarget
+
+                            moved =
+                                shiftPending item steps board
+                                    |> normalizePending item.fields.owner
+                                    |> advancePendingOrder board
+                        in
+                        if moved.pendingOrderRevision == board.pendingOrderRevision then
+                            Ok moved
+
+                        else
+                            Ok { moved | activities = Dict.update item.id (Maybe.map (touch now)) moved.activities }
+                )
 
 
 -- Reactivated completed records leave their Box slots; close gaps before the next append.
@@ -1633,10 +2060,21 @@ purgeProcess actor reference board =
                         Err "Termina o descarta los trabajos y pendientes vinculados antes de borrar el proceso."
 
                     else if process.status == CompletedProcess then
+                        let
+                            remainingActivities =
+                                Dict.filter (\_ item -> not (shouldPurge item)) board.activities
+
+                            activity =
+                                board.activity
+
+                            cleanedActivity =
+                                { activity | dailySlots = Dict.filter (\id _ -> Dict.member id remainingActivities) activity.dailySlots }
+                        in
                         Ok
                             ({ board
                                 | processes = Dict.remove process.id board.processes
-                                , activities = Dict.filter (\_ item -> not (shouldPurge item)) board.activities
+                                , activities = remainingActivities
+                                , activity = cleanedActivity
                              }
                                 |> normalizeAllPending
                                 |> advancePendingOrder board
@@ -2027,8 +2465,8 @@ linkedUnfinished link board =
     linkedActivities link board |> List.any (not << activityDone)
 
 
-setPendingLink : String -> Ref -> Maybe WorkPlan.Link -> Board -> Result String Board
-setPendingLink now reference link board =
+setPendingLink : User -> String -> Ref -> Maybe WorkPlan.Link -> Board -> Result String Board
+setPendingLink actor now reference link board =
     current reference (pendings board)
         |> Result.andThen
             (\pending ->
@@ -2052,7 +2490,23 @@ setPendingLink now reference link board =
                                 { board
                                     | activities =
                                         Dict.update pending.id
-                                            (Maybe.map (\item -> touch now (if item.modalidad == Separador then item else { item | modalidad = Simple link })))
+                                            (Maybe.map
+                                                (\item ->
+                                                    if item.modalidad == Separador || item.modalidad == Simple link then
+                                                        item
+
+                                                    else
+                                                        let
+                                                            nextStatus =
+                                                                if actor == UserTwo && not (activityDone item) then
+                                                                    AwaitingApproval UserOne
+
+                                                                else
+                                                                    item.status
+                                                        in
+                                                        touch now { item | modalidad = Simple link, status = nextStatus }
+                                                )
+                                            )
                                             board.activities
                                 }
             )
@@ -2069,7 +2523,7 @@ reactivateSection now revision section board =
         Err "El tablero cambió. Revisa Box antes de reactivar."
 
     else if section == PendingSection then
-        Ok { board | activities = Dict.map (\_ -> reactivateIfBoxed now) board.activities }
+        Ok { board | activities = Dict.map (\_ -> reactivateActivityIfBoxed now) board.activities }
             |> Result.map normalizeAllPending
             |> Result.map (advancePendingOrder board)
 

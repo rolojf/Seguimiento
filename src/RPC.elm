@@ -142,11 +142,29 @@ route endpoint =
         "completar-pendiente" ->
             Ok (WriteRoute BoardApi.DonePendingEndpoint)
 
+        "mover-pendiente" ->
+            Ok (WriteRoute BoardApi.MovePendingEndpoint)
+
+        "crear-separador" ->
+            Ok (WriteRoute BoardApi.NewSeparatorEndpoint)
+
+        "editar-separador" ->
+            Ok (WriteRoute BoardApi.EditSeparatorEndpoint)
+
+        "borrar-separador" ->
+            Ok (WriteRoute BoardApi.DeleteSeparatorEndpoint)
+
         "convertir-a-trabajo" ->
             Ok (WriteRoute BoardApi.ConvertToWorkEndpoint)
 
         "convertir-a-pendiente" ->
             Ok (WriteRoute BoardApi.ConvertToPendingEndpoint)
+
+        "mover-a-box" ->
+            Ok (WriteRoute BoardApi.BoxEndpoint)
+
+        "reactivar-box" ->
+            Ok (WriteRoute BoardApi.ReactivateBoxEndpoint)
 
         "crear-proceso" ->
             Ok (WriteRoute BoardApi.NewProcessEndpoint)

@@ -1,4 +1,4 @@
-module ActivityUi exposing (Model, Msg(..), action, activityTip, blockedTip, init, isModal, review, subscriptions, update, view, zones)
+module ActivityUi exposing (Model, Msg(..), action, activityTip, blockedTip, init, isModal, openConversion, review, subscriptions, update, view, zones)
 
 import Activity
 import Dict
@@ -57,6 +57,23 @@ isModal model =
 review : Int -> Change -> Impact -> Model -> Model
 review revision change impact model =
     { model | dialog = Review revision change impact, error = Nothing, drag = Nothing }
+
+
+openConversion : Ref -> String -> Model -> Model
+openConversion ref link model =
+    { model
+        | dialog = Conversion ref link "1"
+        , drag = Nothing
+        , error = Nothing
+        , relationSelect = RelationSelect.init
+    }
+
+
+workHasRealized : Board -> Ref -> Bool
+workHasRealized board ref =
+    Dict.get ref.id board.activities
+        |> Maybe.map Domain.activityHasRealized
+        |> Maybe.withDefault False
 
 
 targetRef : ActivityTarget -> ActivityRef
@@ -225,7 +242,11 @@ update user selected msg board model =
         ToPending ->
             let
                 toPending reference =
-                    send (ConvertToPending board.revision reference)
+                    if workHasRealized board reference then
+                        local { model | error = Just "No se puede convertir a pendiente porque ya tiene bloques realizados." }
+
+                    else
+                        send (ConvertToPending board.revision reference)
             in
             case model.dialog of
                 Requirements (WorkTarget ref) _ ->
@@ -418,8 +439,13 @@ view user board model =
                             PendingTarget _ ->
                                 button ToWork "Convertir en trabajo"
 
-                            WorkTarget _ ->
-                                button ToPending "Convertir en pendiente"
+                            WorkTarget ref ->
+                                if workHasRealized board ref then
+                                    Html.p [ A.class "text-xs text-slate-600" ]
+                                        [ Html.text "No se puede convertir a pendiente porque ya tiene bloques realizados." ]
+
+                                else
+                                    button ToPending "Convertir en pendiente"
 
                       else
                         Html.text ""

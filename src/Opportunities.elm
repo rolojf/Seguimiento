@@ -1,4 +1,4 @@
-module Opportunities exposing (Model, Msg, add, askComplete, edit, init, isAdd, isEditing, selection, settle, update, view, visibleIds)
+module Opportunities exposing (Model, Msg, add, askComplete, closePanel, edit, init, isAdd, isEditing, jumpFilter, selection, settle, update, view, visibleIds)
 
 import Box
 import Browser.Dom as Dom
@@ -97,6 +97,7 @@ type Msg
     | FilterKind (Maybe Kind)
     | FilterStatus ViewStatus
     | Select String
+    | OpenDetail String
     | Add
     | BoxAction Box.Msg
     | Edit String
@@ -196,7 +197,7 @@ visibleIds board model =
 
 
 
--- Only an intentional detail click selects; dragging and editor actions do not.
+-- Only an intentional click selects; double-click detail, dragging and editor actions do not.
 
 
 selection : Msg -> Model -> Maybe String
@@ -208,6 +209,21 @@ selection msg model =
 
             else
                 Nothing
+
+        _ ->
+            Nothing
+
+
+closePanel : Model -> Model
+closePanel model =
+    { model | panel = Closed, error = Nothing }
+
+
+jumpFilter : Msg -> Maybe String
+jumpFilter msg =
+    case msg of
+        Select id ->
+            Just id
 
         _ ->
             Nothing
@@ -275,6 +291,13 @@ updateReady user msg board model =
             unchanged { model | status = status, panel = Closed, drag = Still, error = Nothing, skipClick = Nothing }
 
         Select id ->
+            if model.skipClick == Just id then
+                unchanged { model | skipClick = Nothing }
+
+            else
+                unchanged { model | error = Nothing, skipClick = Nothing }
+
+        OpenDetail id ->
             if model.skipClick == Just id then
                 unchanged { model | skipClick = Nothing }
 
@@ -833,7 +856,7 @@ viewLabel : SaveState -> User -> Maybe String -> Maybe String -> Model -> Opport
 viewLabel state user opportunityFilter focusedItem model item =
     let
         description =
-            item.fields.title ++ ". " ++ Domain.kindLabel item.fields.kind ++ ". " ++ Domain.categoryLabel item.fields.category ++ ". Facilidad " ++ String.fromInt (Domain.rating item.fields.x) ++ ", cercanía " ++ String.fromInt (Domain.rating item.fields.y) ++ ", potencial " ++ String.fromInt (Domain.rating item.fields.z) ++ " de 5."
+            item.fields.title ++ ". " ++ Domain.kindLabel item.fields.kind ++ ". " ++ Domain.categoryLabel item.fields.category ++ ". Facilidad " ++ String.fromInt (Domain.rating item.fields.x) ++ ", caliente " ++ String.fromInt (Domain.rating item.fields.y) ++ ", potencial " ++ String.fromInt (Domain.rating item.fields.z) ++ " de 5."
 
         color =
             if Domain.rating item.fields.y == 5 then
@@ -912,6 +935,7 @@ viewLabel state user opportunityFilter focusedItem model item =
                        )
                 )
              , Events.onClick (Select item.id)
+             , Events.onDoubleClick (OpenDetail item.id)
              ]
                 ++ (if state == Ready then
                         [ Events.on "dragstart" (Decode.succeed (StartDrag item.id))
@@ -1177,7 +1201,7 @@ viewEditor state user fields =
             )
         , Html.div [ Attr.class "grid grid-cols-3 gap-2" ]
             [ ratingInput state Ease "Facilidad" fields.x
-            , ratingInput state Nearness "Cercanía" fields.y
+            , ratingInput state Nearness "Caliente" fields.y
             , ratingInput state Potential "Potencial" fields.z
             ]
         , Html.label [ Attr.class "flex items-center gap-2 text-sm text-stone-700" ]
@@ -1235,7 +1259,7 @@ viewDetail state user board id =
                         Html.text ""
                     ]
                 , Html.dl [ Attr.class "grid grid-cols-3 gap-1.5 rounded-sm border border-stone-200 bg-white p-2 text-center" ]
-                    [ score "Facilidad" item.fields.x, score "Cercanía" item.fields.y, score "Potencial" item.fields.z ]
+                    [ score "Facilidad" item.fields.x, score "Caliente" item.fields.y, score "Potencial" item.fields.z ]
                 , Html.p [ Attr.class "font-prose whitespace-pre-wrap break-words text-sm leading-relaxed text-stone-600" ] [ Html.text item.fields.notes ]
                 , detailActions state user item
                 ]
@@ -1279,22 +1303,24 @@ detailActions state user item =
         Html.div [ Attr.class "space-y-4" ]
             [ viewReview state user item
             , button state (Edit item.id) "Editar calificaciones y datos" (primary ++ " w-full")
-            , button state (SendBox (Domain.ref item)) "▣ Mover a Box" secondary
             , if Domain.completionSuggested item then
                 Html.p [ Attr.class "text-base font-medium text-emerald-700" ] [ Html.text "Dot sugiere completar este elemento." ]
 
               else
                 Html.text ""
-            , if user == UserOne then
-                button state (AskComplete (Domain.ref item)) "Completar" secondary
+            , Html.div [ Attr.class "flex flex-wrap gap-2" ]
+                [ button state (SendBox (Domain.ref item)) "▣ Mover a Box" secondary
+                , if user == UserOne then
+                    button state (AskComplete (Domain.ref item)) "Completar" secondary
 
-              else
-                Html.text ""
-            , if user == UserOne && item.review /= Reviewed then
-                Html.text ""
+                  else
+                    Html.text ""
+                , if user == UserOne && item.review /= Reviewed then
+                    Html.text ""
 
-              else
-                button state (Discard (Domain.ref item)) "Descartar" "text-sm text-red-700 underline"
+                  else
+                    button state (Discard (Domain.ref item)) "Descartar" discardButton
+                ]
             ]
 
 
@@ -1320,7 +1346,7 @@ viewReview state user item =
             NeedsReview _ ->
                 Html.div [ Attr.class "flex flex-wrap items-center gap-2" ]
                     [ button state (Confirm (Domain.ref item)) "Confirmar elemento" primary
-                    , button state (Discard (Domain.ref item)) "Descartar" "text-sm text-red-700 underline"
+                    , button state (Discard (Domain.ref item)) "Descartar" discardButton
                     ]
 
             Reviewed ->
@@ -1451,6 +1477,11 @@ primary =
 secondary : String
 secondary =
     "rounded-sm border border-stone-300 bg-white px-2.5 py-1 text-xs text-stone-700 hover:bg-stone-100"
+
+
+discardButton : String
+discardButton =
+    "rounded-sm border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
 
 
 keyEvent : Decode.Decoder Msg -> Decode.Decoder { message : Msg, stopPropagation : Bool, preventDefault : Bool }
